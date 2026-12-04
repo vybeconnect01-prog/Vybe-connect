@@ -1,0 +1,5888 @@
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  createUserWithEmailAndPassword,
+  onAuthStateChanged,
+  sendEmailVerification,
+  signInWithEmailAndPassword,
+  signInWithPopup,
+  signOut,
+  User as FirebaseUser,
+} from 'firebase/auth';
+import { ArrowLeft, Bell, Compass, Home, LayoutGrid, MessageCircle, Plus, Search, User, UserPlus } from 'lucide-react';
+import { CreatorStudioView } from './components/CreatorStudioView';
+import type {
+  KycSubmitPayload,
+  WithdrawalSubmitPayload,
+} from './components/CreatorEarningsWithdrawalPanel';
+import { DesktopCompanionPanel } from './components/DesktopCompanionPanel';
+import { DesktopSidebar } from './components/DesktopSidebar';
+import { DiscoverView } from './components/DiscoverView';
+import { FriendsView } from './components/FriendsView';
+import { GlobalSearchBar } from './components/GlobalSearchBar';
+import {
+  LeaderboardView,
+  PremiumView,
+  WalletAndGiftStoreView,
+} from './components/EconomyAndCreatorViews';
+import { FeedView } from './components/FeedView';
+import { GiftArtwork } from './components/GiftArtwork';
+import type { GiftCelebrationState } from './components/GiftCelebrationOverlay';
+
+const LazyGiftCelebrationOverlay = React.lazy(() =>
+  import('./components/GiftCelebrationOverlay').then((m) => ({
+    default: m.GiftCelebrationOverlay,
+  }))
+);
+import { InboxView } from './components/InboxView';
+import {
+  AdminDashboardView,
+  HelpAndSafetyView,
+  SettingsAndHelpView,
+} from './components/LegalSupportAdminViews';
+import { CommunitiesView, MatchView } from './components/MatchAndCommunities';
+import { CameraCreateStudio } from './components/CameraCreateStudio';
+import {
+  AuthOnboardingModal,
+  CommentsDrawer,
+  EditProfileModal,
+  GiftTrayModal,
+  MobileHubDrawer,
+  ReportModal,
+  TopUpModal,
+} from './components/Modals';
+import { ProfileView, ProfileViewerEntry } from './components/ProfileView';
+import {
+  BiometricChallengeModal,
+  BiometricSetupModal,
+} from './components/BiometricModals';
+import {
+  BiometricPurpose,
+  BiometricSecurityStatus,
+  DEFAULT_BIOMETRIC_STATUS,
+  fetchBiometricStatus,
+} from './lib/biometricAuth';
+import { OfflineIndicator } from './components/PWAInstallBanner';
+import { SoundsDiscoverView } from './components/SoundsDiscoverView';
+import {
+  COIN_PACKAGES,
+  DEFAULT_ECONOMY_CONFIG,
+  DEFAULT_GIFT_CATEGORY_CONFIGS,
+  INITIAL_GIFT_CATALOGUE,
+  calculateGiftCommission,
+  formatGiftValuation,
+  formatKesAmount,
+  formatUsdAmount,
+  usdToInternalUnit,
+} from './data/giftCatalogue';
+import {
+  INITIAL_COMMUNITIES,
+  INITIAL_MATCH_CANDIDATES,
+  INITIAL_MESSAGES,
+  INITIAL_NOTIFICATIONS,
+  INITIAL_POSTS,
+  INITIAL_USER,
+  SAMPLE_LIVE_MESSAGES,
+} from './data/seedData';
+import {
+  auth,
+  clearWorkspaceAccessToken,
+  createPhoneEmailAuthProvider,
+} from './lib/firebase';
+import {
+  addCommentIfRemoteVideo,
+  adminLogAction,
+  adminRemoveVideoInFirestore,
+  adminResolveReportInFirestore,
+  adminUpdateWithdrawalStatusInFirestore,
+  createCommunityInFirestore,
+  createReportInFirestore,
+  createSupportTicketInFirestore,
+  deleteThreadMessagesIfRemote,
+  deleteVideoIfRemote,
+  endLiveStreamInFirestore,
+  ensureUserDocuments,
+  incrementLiveStreamGiftsIfRemote,
+  loadGiftCatalogAndEconomyConfig,
+  loadReceivedGiftsForUser,
+  loadUserAccountCollections,
+  persistGiftEventAndWallet,
+  persistVerifiedPaystackPurchase,
+  publishVideoToFirestore,
+  reconcileTransactionInFirestore,
+  saveEconomyConfigToFirestore,
+  sendMessageToFirestore,
+  spendDiscoverCoinsInFirestore,
+  startLiveStreamInFirestore,
+  submitWithdrawalToFirestore,
+  subscribeToUserWallet,
+  syncAdminDemoCreditsToFirestore,
+  updatePrivatePreferencesInFirestore,
+  updatePublicProfileInFirestore,
+  updateVideoMetricsIfRemote,
+  upsertGiftCatalogItemToFirestore,
+  upsertMatchInFirestore,
+} from './lib/vybeFirestore';
+import {
+  ActiveLiveBroadcast,
+  AppSection,
+  CoinPackage,
+  CommunityItem,
+  CreatorEarningsDashboardData,
+  CreatorGiftDashboardData,
+  DirectMessageItem,
+  DirectMessageThread,
+  EarningsSummary,
+  EconomyConfig,
+  FeedMode,
+  GiftCategoryConfig,
+  GiftFundingSource,
+  GiftTier,
+  InboxNotification,
+  LedgerTransaction,
+  LegacyWithdrawalStatus,
+  LiveChatMessage,
+  MatchCandidate,
+  ModerationReport,
+  MonetizationOverview,
+  PaymentStatusBannerState,
+  ProfileTab,
+  ReceivedGiftRecord,
+  ServerPaymentTransactionRecord,
+  ServerWalletTransactionRecord,
+  StoredPlatformSound,
+  SupportTicket,
+  UserProfile,
+  VybePost,
+  WalletState,
+  WithdrawalChannelDetails,
+  WithdrawalRecord,
+  normalizeWithdrawalStatus,
+} from './types/vybe';
+import { copyTextToClipboard, formatNumber, getInitials } from './utils/formatters';
+import { vybeSoundEngine } from './utils/synthAudio';
+
+const EMPTY_WALLET: WalletState = {
+  purchasedCoins: 0,
+  bonusCoins: 0,
+  giftSpendingVc: 0,
+  bonusSpendingVc: 0,
+  totalEarningsKes: 0,
+  pendingEarningsKes: 0,
+  availableEarningsKes: 0,
+  withdrawnKes: 0,
+};
+
+const DEFAULT_LIVE_BROADCAST: ActiveLiveBroadcast = {
+  id: 'global-live',
+  hostHandle: '@dj_kairo_nbo',
+  hostInitials: 'DK',
+  title: 'Nairobi Rooftop Afro-Tech Session',
+  category: 'Music',
+  allowGifts: true,
+  isActive: true,
+};
+
+const ADMIN_EMAIL = 'vybeconnect01@gmail.com';
+const AVATAR_STORAGE_PREFIX = 'vybe_profile_avatar_v1:';
+
+function getSavedProfileAvatar(uid?: string | null): string | undefined {
+  try {
+    const key = `${AVATAR_STORAGE_PREFIX}${uid || 'guest-preview'}`;
+    const stored = localStorage.getItem(key);
+    return stored && stored.trim() ? stored : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function saveProfileAvatar(uid: string | null | undefined, avatarUrl: string): void {
+  try {
+    const key = `${AVATAR_STORAGE_PREFIX}${uid || 'guest-preview'}`;
+    localStorage.setItem(key, avatarUrl);
+  } catch {
+    // Ignore storage quota or private browsing errors
+  }
+}
+
+function encodeAvatarFileToDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Failed to read selected image file.'));
+    reader.onload = () => {
+      const rawResult = typeof reader.result === 'string' ? reader.result : '';
+      if (!rawResult) {
+        reject(new Error('Empty image data.'));
+        return;
+      }
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const maxDim = 512;
+          const scale = Math.min(1, maxDim / Math.max(img.width || maxDim, img.height || maxDim));
+          const targetW = Math.max(1, Math.round((img.width || maxDim) * scale));
+          const targetH = Math.max(1, Math.round((img.height || maxDim) * scale));
+          const canvas = document.createElement('canvas');
+          canvas.width = targetW;
+          canvas.height = targetH;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            resolve(rawResult);
+            return;
+          }
+          ctx.drawImage(img, 0, 0, targetW, targetH);
+          resolve(canvas.toDataURL('image/jpeg', 0.86));
+        } catch {
+          resolve(rawResult);
+        }
+      };
+      img.onerror = () => resolve(rawResult);
+      img.src = rawResult;
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+export default function App() {
+  const [fbUser, setFbUser] = useState<FirebaseUser | null>(null);
+  const [authInitialized, setAuthInitialized] = useState(false);
+  const [guestViewingLegal, setGuestViewingLegal] = useState(false);
+  const [authLoading, setAuthLoading] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [needsEmailVerification, setNeedsEmailVerification] = useState(false);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+
+  const [activeSection, setActiveSection] = useState<AppSection>('home');
+  const [feedMode, setFeedMode] = useState<FeedMode>('foryou');
+  const [profileTab, setProfileTab] = useState<ProfileTab>('posted');
+
+  const [user, setUser] = useState<UserProfile>(() => ({
+    ...INITIAL_USER,
+    avatarUrl: getSavedProfileAvatar(INITIAL_USER.uid),
+  }));
+  const [wallet, setWallet] = useState<WalletState>(EMPTY_WALLET);
+  const [earningsSummary, setEarningsSummary] = useState<EarningsSummary | null>(null);
+  const [paymentTransactions, setPaymentTransactions] = useState<ServerPaymentTransactionRecord[]>([]);
+  const [walletTransactions, setWalletTransactions] = useState<ServerWalletTransactionRecord[]>([]);
+  const [checkoutLoading, setCheckoutLoading] = useState(false);
+  const [paymentStatusBanner, setPaymentStatusBanner] = useState<PaymentStatusBannerState | null>(null);
+  const lastNonWalletSectionRef = useRef<AppSection>('home');
+  const [economyConfig, setEconomyConfig] = useState<EconomyConfig>(DEFAULT_ECONOMY_CONFIG);
+  const [coinPackages, setCoinPackages] = useState<CoinPackage[]>(COIN_PACKAGES);
+  const [giftCatalog, setGiftCatalog] = useState<GiftTier[]>(INITIAL_GIFT_CATALOGUE);
+  const [giftCategories, setGiftCategories] = useState<GiftCategoryConfig[]>(
+    DEFAULT_GIFT_CATEGORY_CONFIGS
+  );
+  const [creatorGiftDashboard, setCreatorGiftDashboard] =
+    useState<CreatorGiftDashboardData | null>(null);
+  const [earningsDashboard, setEarningsDashboard] =
+    useState<CreatorEarningsDashboardData | null>(null);
+  const [favoriteGiftIds, setFavoriteGiftIds] = useState<string[]>(() => {
+    try {
+      const saved = localStorage.getItem('vybe_favorite_gifts');
+      return saved ? (JSON.parse(saved) as string[]) : ['ak_dom_cat', 'ak_afr_lion', 'ak_leg_phoenix'];
+    } catch {
+      return ['ak_dom_cat', 'ak_afr_lion', 'ak_leg_phoenix'];
+    }
+  });
+  const [receivedGifts, setReceivedGifts] = useState<ReceivedGiftRecord[]>([]);
+  const [dailySpentVc, setDailySpentVc] = useState(0);
+  const [monthlySpentVc, setMonthlySpentVc] = useState(0);
+  const [transactions, setTransactions] = useState<LedgerTransaction[]>([]);
+  const [withdrawals, setWithdrawals] = useState<WithdrawalRecord[]>([]);
+  const [reports, setReports] = useState<ModerationReport[]>([]);
+  const [tickets, setTickets] = useState<SupportTicket[]>([]);
+  const [auditLogs, setAuditLogs] = useState<
+    { id: string; action: string; targetId: string; time: string }[]
+  >([]);
+
+  const [posts, setPosts] = useState<VybePost[]>(INITIAL_POSTS);
+  const [communities, setCommunities] = useState<CommunityItem[]>(INITIAL_COMMUNITIES);
+  const [matchCandidates, setMatchCandidates] = useState<MatchCandidate[]>(
+    INITIAL_MATCH_CANDIDATES
+  );
+  const [notifications, setNotifications] = useState<InboxNotification[]>(
+    INITIAL_NOTIFICATIONS
+  );
+  const [threads, setThreads] = useState<DirectMessageThread[]>(INITIAL_MESSAGES);
+
+  const [activePostId, setActivePostId] = useState<string>(INITIAL_POSTS[0]?.id ?? '');
+  const [discoverQuery, setDiscoverQuery] = useState('');
+  const [soundEnabled, setSoundEnabled] = useState(false);
+  const [paystackConfigured, setPaystackConfigured] = useState(false);
+  const [paypalConfigured, setPaypalConfigured] = useState(false);
+
+  // Live Stream state
+  const [liveBroadcast, setLiveBroadcast] = useState<ActiveLiveBroadcast>(
+    DEFAULT_LIVE_BROADCAST
+  );
+  const [liveDiamonds, setLiveDiamonds] = useState(0);
+  const [liveViewerCount, setLiveViewerCount] = useState(1);
+  const [liveFollowed, setLiveFollowed] = useState(false);
+  const [liveMessages, setLiveMessages] = useState<LiveChatMessage[]>(() =>
+    SAMPLE_LIVE_MESSAGES.slice(0, 3).map((m, idx) => ({
+      ...m,
+      id: `live-init-${idx}`,
+    }))
+  );
+
+  // Modals & Drawers
+  const [commentPostId, setCommentPostId] = useState<string | null>(null);
+  const [giftTarget, setGiftTarget] = useState<{
+    handle: string;
+    isLive: boolean;
+  } | null>(null);
+  const [confirmGiftPending, setConfirmGiftPending] = useState<{
+    gift: GiftTier;
+    recipientHandle: string;
+    isLive: boolean;
+    quantity: number;
+    fundingSource: GiftFundingSource;
+  } | null>(null);
+  const [createModalOpen, setCreateModalOpen] = useState(false);
+  const [createPrefillTag, setCreatePrefillTag] = useState('');
+  const [editProfileOpen, setEditProfileOpen] = useState(false);
+  const [topUpOpen, setTopUpOpen] = useState(false);
+  const [mobileHubOpen, setMobileHubOpen] = useState(false);
+  const [globalSearchOpen, setGlobalSearchOpen] = useState(false);
+  const [selectedCommunityId, setSelectedCommunityId] = useState<string | null>(null);
+  const [reportTarget, setReportTarget] = useState<{
+    type: 'video' | 'user' | 'comment' | 'stream' | 'community';
+    id: string;
+  } | null>(null);
+  const [profileViewHistoryEnabled, setProfileViewHistoryEnabled] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('vybe_profile_view_history_v1') !== 'off';
+    } catch {
+      return true;
+    }
+  });
+  const [profileViewers] = useState<ProfileViewerEntry[]>([]);
+  const [followedHandles, setFollowedHandles] = useState<string[]>([]);
+  const [followerHandles, setFollowerHandles] = useState<string[]>([]);
+  const [biometricStatus, setBiometricStatus] = useState<BiometricSecurityStatus>(
+    DEFAULT_BIOMETRIC_STATUS
+  );
+  const [biometricSetupOpen, setBiometricSetupOpen] = useState(false);
+  const [loginBiometricUnlocked, setLoginBiometricUnlocked] = useState(false);
+  const [pendingBiometricChallenge, setPendingBiometricChallenge] = useState<{
+    purpose: BiometricPurpose;
+    title: string;
+    description: string;
+    resolve: (proof: string | null) => void;
+  } | null>(null);
+  const prevAuthUidRef = useRef<string | null>(null);
+  const backgroundedAtRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!fbUser || !biometricStatus.enabled || !biometricStatus.protectLogin) {
+      backgroundedAtRef.current = null;
+      return;
+    }
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        backgroundedAtRef.current = Date.now();
+      } else if (document.visibilityState === 'visible') {
+        const hiddenAt = backgroundedAtRef.current;
+        backgroundedAtRef.current = null;
+        if (hiddenAt && Date.now() - hiddenAt >= 15_000) {
+          setLoginBiometricUnlocked(false);
+        }
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', handleVisibilityChange);
+  }, [fbUser, biometricStatus.enabled, biometricStatus.protectLogin]);
+
+  useEffect(() => {
+    const syncProtectedAdminRoute = () => {
+      if (window.location.pathname === '/admin' || window.location.hash === '#admin') {
+        setActiveSection('admin');
+      }
+    };
+    syncProtectedAdminRoute();
+    window.addEventListener('hashchange', syncProtectedAdminRoute);
+    window.addEventListener('popstate', syncProtectedAdminRoute);
+    return () => {
+      window.removeEventListener('hashchange', syncProtectedAdminRoute);
+      window.removeEventListener('popstate', syncProtectedAdminRoute);
+    };
+  }, []);
+
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem(`vybe_reposted_v1_${fbUser?.uid || 'guest'}`);
+      const repostIds = saved ? (JSON.parse(saved) as string[]) : [];
+      if (repostIds.length > 0) {
+        const set = new Set(repostIds);
+        setPosts((prev) => prev.map((p) => (set.has(p.id) ? { ...p, reposted: true } : p)));
+      }
+    } catch {
+      // ignore storage failure
+    }
+  }, [fbUser?.uid]);
+
+  // Toast & Celebration overlays
+  const [toast, setToast] = useState<{
+    visible: boolean;
+    text: string;
+    icon: string;
+  }>({ visible: false, text: '', icon: '✨' });
+  const toastTimerRef = useRef<number | null>(null);
+
+  const [celebration, setCelebration] = useState<GiftCelebrationState | null>(null);
+  const [queuedCelebrationCount, setQueuedCelebrationCount] = useState(0);
+  const celebrationQueueRef = useRef<GiftCelebrationState[]>([]);
+  const celebrationActiveRef = useRef<boolean>(false);
+  const celebTimerRef = useRef<number | null>(null);
+  const clientSessionIdRef = useRef<string>(
+    `cli_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+  );
+
+  const wsRef = useRef<WebSocket | null>(null);
+  const [wsSocket, setWsSocket] = useState<WebSocket | null>(null);
+  const verifiedPaystackRefHandled = useRef<string | null>(null);
+  const verifiedPayPalOrderHandled = useRef<string | null>(null);
+  const processedGiftIdsRef = useRef<Set<string>>(new Set());
+  const giftsVisibleRef = useRef<boolean>(economyConfig.giftsVisible);
+  const userHandleRef = useRef<string>(user.handle);
+  const giftCatalogRef = useRef<GiftTier[]>(giftCatalog);
+  useEffect(() => {
+    giftsVisibleRef.current = economyConfig.giftsVisible;
+  }, [economyConfig.giftsVisible]);
+  useEffect(() => {
+    userHandleRef.current = user.handle;
+  }, [user.handle]);
+  useEffect(() => {
+    giftCatalogRef.current = giftCatalog;
+  }, [giftCatalog]);
+
+  const playNextQueuedCelebration = useCallback(() => {
+    const next = celebrationQueueRef.current.shift();
+    setQueuedCelebrationCount(celebrationQueueRef.current.length);
+    if (!next) {
+      celebrationActiveRef.current = false;
+      setCelebration(null);
+      return;
+    }
+    celebrationActiveRef.current = true;
+    setCelebration(next);
+    const duration = next.durationMs ?? 3600;
+    if (celebTimerRef.current) window.clearTimeout(celebTimerRef.current);
+    celebTimerRef.current = window.setTimeout(() => {
+      playNextQueuedCelebration();
+    }, duration);
+  }, []);
+
+  const enqueueCelebration = useCallback(
+    (item: GiftCelebrationState) => {
+      if (!celebrationActiveRef.current) {
+        celebrationActiveRef.current = true;
+        setCelebration(item);
+        const duration = item.durationMs ?? 3600;
+        if (celebTimerRef.current) window.clearTimeout(celebTimerRef.current);
+        celebTimerRef.current = window.setTimeout(() => {
+          playNextQueuedCelebration();
+        }, duration);
+      } else {
+        celebrationQueueRef.current = [
+          ...celebrationQueueRef.current.slice(-7),
+          item,
+        ];
+        setQueuedCelebrationCount(celebrationQueueRef.current.length);
+      }
+    },
+    [playNextQueuedCelebration]
+  );
+
+  useEffect(() => {
+    return () => {
+      if (celebTimerRef.current) window.clearTimeout(celebTimerRef.current);
+    };
+  }, []);
+
+  const [systemNotifPermission, setSystemNotifPermission] = useState<
+    NotificationPermission | 'unsupported'
+  >(() =>
+    typeof window !== 'undefined' && 'Notification' in window
+      ? Notification.permission
+      : 'unsupported'
+  );
+  const [inboxDrawerRequest, setInboxDrawerRequest] = useState<{
+    mode: 'none' | 'activity' | 'system';
+    seq: number;
+  }>({ mode: 'none', seq: 0 });
+  const [customSounds, setCustomSounds] = useState<string[]>([]);
+  const [storedSounds, setStoredSounds] = useState<StoredPlatformSound[]>([]);
+  const [monetizationOverview, setMonetizationOverview] = useState<MonetizationOverview | null>(null);
+  const [activePhoneAudioUrl, setActivePhoneAudioUrl] = useState<string | null>(null);
+  const phoneAudioRef = useRef<HTMLAudioElement | null>(null);
+  const uploadedObjectUrlsRef = useRef<string[]>([]);
+
+  useEffect(() => {
+    return () => {
+      uploadedObjectUrlsRef.current.forEach((url) => URL.revokeObjectURL(url));
+    };
+  }, []);
+
+  const isAuthenticated = Boolean(fbUser);
+  const isAdmin =
+    Boolean(fbUser?.emailVerified) &&
+    fbUser?.email?.toLowerCase() === ADMIN_EMAIL;
+
+  const showToast = useCallback((text: string, icon = '✨') => {
+    setToast({ visible: true, text, icon });
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast((prev) => ({ ...prev, visible: false }));
+    }, 3200);
+  }, []);
+
+  const requestBiometricProof = useCallback(
+    (purpose: BiometricPurpose, title: string, description: string): Promise<string | null> => {
+      return new Promise((resolve) => {
+        setPendingBiometricChallenge({ purpose, title, description, resolve });
+      });
+    },
+    []
+  );
+
+  const pushSystemOsNotification = useCallback(
+    (title: string, body: string, tag?: string) => {
+      if (typeof window === 'undefined' || !('Notification' in window)) return;
+      if (Notification.permission !== 'granted') return;
+      try {
+        new Notification(title, { body, tag });
+      } catch {
+        // Ignore browsers blocking direct Notification constructor inside restricted contexts
+      }
+    },
+    []
+  );
+
+  const syncSystemNotifications = useCallback(
+    async (requestPermissionPrompt = false) => {
+      let permission: NotificationPermission | 'unsupported' =
+        typeof window !== 'undefined' && 'Notification' in window
+          ? Notification.permission
+          : 'unsupported';
+
+      if (
+        requestPermissionPrompt &&
+        typeof window !== 'undefined' &&
+        'Notification' in window &&
+        Notification.permission === 'default'
+      ) {
+        try {
+          permission = await Notification.requestPermission();
+        } catch {
+          permission = Notification.permission;
+        }
+      }
+      setSystemNotifPermission(permission);
+
+      try {
+        const res = await fetch('/api/system-notifications');
+        if (res.ok) {
+          const data = (await res.json()) as {
+            notifications?: InboxNotification[];
+          };
+          if (Array.isArray(data.notifications) && data.notifications.length > 0) {
+            const incoming = data.notifications;
+            setNotifications((prev) => {
+              const existingIds = new Set(prev.map((n) => n.id));
+              const fresh = incoming.filter((n) => !existingIds.has(n.id));
+              return fresh.length > 0 ? [...fresh, ...prev] : prev;
+            });
+            const topAlert = incoming[0];
+            if (permission === 'granted' && topAlert) {
+              pushSystemOsNotification(
+                'VYBE CONNECT · System Notification',
+                topAlert.text,
+                String(topAlert.id)
+              );
+            }
+          }
+        }
+      } catch {
+        // Keep existing local system notifications on offline fallback
+      }
+
+      if (permission === 'granted') {
+        showToast('Receiving live notifications from the system', '🔔');
+      } else if (permission === 'denied') {
+        showToast('System notifications opened (allow alerts in browser settings)', '🔔');
+      } else {
+        showToast('System notifications synced', '🔔');
+      }
+    },
+    [pushSystemOsNotification, showToast]
+  );
+
+  const handleOpenSystemNotifications = useCallback(() => {
+    void syncSystemNotifications(true);
+    setInboxDrawerRequest({ mode: 'system', seq: Date.now() });
+    setActiveSection('inbox');
+  }, [syncSystemNotifications]);
+
+  const handleOpenChatInbox = useCallback(() => {
+    setInboxDrawerRequest({ mode: 'none', seq: Date.now() });
+    setActiveSection('inbox');
+  }, []);
+
+  const refreshMonetizationOverview = useCallback(async (authUser: FirebaseUser | null = fbUser) => {
+    try {
+      const headers: Record<string, string> = {};
+      if (authUser) {
+        const token = await authUser.getIdToken();
+        headers.Authorization = `Bearer ${token}`;
+      }
+      const res = await fetch('/api/monetization/overview', { headers });
+      if (!res.ok) return;
+      const data = (await res.json()) as MonetizationOverview;
+      setMonetizationOverview(data);
+      if (Array.isArray(data.promotedPosts) && data.promotedPosts.length > 0) {
+        const promoSet = new Set(data.promotedPosts.map((p) => p.postId));
+        setPosts((prev) =>
+          prev.map((p) => (promoSet.has(p.id) ? { ...p, isPromoted: true } : p))
+        );
+      }
+    } catch {
+      // Keep cached monetization overview offline
+    }
+  }, [fbUser]);
+
+  const refreshServerWallet = useCallback(
+    async (authUser: FirebaseUser | null = fbUser, preferredHandle?: string) => {
+      if (!authUser) return;
+      try {
+        const token = await authUser.getIdToken();
+        const res = await fetch('/api/economy/wallet', {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!res.ok) return;
+        const data = (await res.json()) as {
+          wallet?: WalletState;
+          accountStatus?: 'active' | 'suspended';
+          paymentTransactions?: ServerPaymentTransactionRecord[];
+          walletTransactions?: ServerWalletTransactionRecord[];
+          giftTransactions?: Array<{
+            id: string;
+            senderHandle: string;
+            recipientHandle: string;
+            giftId: string;
+            giftName: string;
+            emoji: string;
+            quantity?: number;
+            totalVc: number;
+            grossKes: number;
+            creatorShareKes: number;
+            platformShareKes: number;
+            fundingSource?: GiftFundingSource;
+            contextType?: 'video' | 'live' | 'profile';
+            createdAt: string;
+          }>;
+          payoutReceipts?: Array<{
+            id: string;
+            amountKes: number;
+            feeKes?: number;
+            netAmountKes?: number;
+            channel: 'mpesa' | 'bank' | 'paypal';
+            destination: string;
+            channelDetails?: WithdrawalChannelDetails;
+            status: string;
+            reference: string;
+            providerMode?: string;
+            providerReference?: string;
+            providerStatus?: string;
+            fraudFlags?: string[];
+            failureReason?: string;
+            createdAt: string;
+            updatedAt?: string;
+          }>;
+          earningsSummary?: EarningsSummary;
+        };
+
+        if (data.wallet) {
+          setWallet(data.wallet);
+        }
+        if (data.accountStatus) {
+          setUser((prev) => ({ ...prev, accountStatus: data.accountStatus }));
+        }
+        if (data.earningsSummary) {
+          setEarningsSummary(data.earningsSummary);
+        }
+        const srvPayments = Array.isArray(data.paymentTransactions)
+          ? data.paymentTransactions
+          : [];
+        const srvWalletTxs = Array.isArray(data.walletTransactions)
+          ? data.walletTransactions
+          : [];
+        setPaymentTransactions(srvPayments);
+        setWalletTransactions(srvWalletTxs);
+
+        if (
+          authUser.emailVerified &&
+          authUser.email?.toLowerCase() === ADMIN_EMAIL
+        ) {
+          const demoGrants = srvWalletTxs.filter(
+            (wt) =>
+              wt.provider === 'admin_demo' &&
+              wt.status === 'successful' &&
+              (wt.coinAmount > 0 || wt.bonusCoinAmount > 0)
+          );
+          if (demoGrants.length > 0) {
+            const syncedWallet = await syncAdminDemoCreditsToFirestore(
+              authUser.uid,
+              demoGrants
+            );
+            if (syncedWallet) {
+              setWallet(syncedWallet);
+            }
+          }
+        }
+
+        // Map authoritative DB wallet + payment rows into unified LedgerTransaction[]
+        const seenRefs = new Set<string>();
+        const mappedLedger: LedgerTransaction[] = [];
+        for (const wt of srvWalletTxs) {
+          const txType =
+            wt.transactionType === 'refund'
+              ? 'refund'
+              : (wt.transactionType as LedgerTransaction['txType']);
+          const usdAmount =
+            wt.currency === 'USD'
+              ? wt.amount
+              : Math.round((wt.amount / Math.max(1, economyConfig.kesPerUsd)) * 100) / 100;
+          const kesAmount =
+            wt.currency === 'KES'
+              ? wt.amount
+              : Math.round(wt.amount * Math.max(1, economyConfig.kesPerUsd));
+          seenRefs.add(wt.reference);
+          mappedLedger.push({
+            id: wt.id,
+            txType,
+            amountVc: wt.coinAmount,
+            bonusVc: wt.bonusCoinAmount,
+            amountKes: kesAmount,
+            usdAmount,
+            reference: wt.reference,
+            provider: wt.provider,
+            status: wt.status,
+            createdAt: wt.createdAt,
+            description: wt.description,
+          });
+        }
+        for (const pt of srvPayments) {
+          if (seenRefs.has(pt.reference)) continue;
+          seenRefs.add(pt.reference);
+          mappedLedger.push({
+            id: pt.id,
+            txType: pt.kind === 'subscription' ? 'subscription' : 'coin_purchase',
+            amountVc: pt.baseCoins,
+            bonusVc: pt.bonusCoins,
+            amountKes: pt.amountKes,
+            usdAmount: pt.usdAmount,
+            reference: pt.reference,
+            provider: pt.provider,
+            status: pt.paymentStatus,
+            createdAt: pt.createdAt,
+            description:
+              pt.kind === 'subscription'
+                ? `VIP Subscription (${pt.packageId || 'VIP'})`
+                : `Coin Purchase (${pt.coinsPurchased.toLocaleString()} VC)`,
+          });
+        }
+        if (mappedLedger.length > 0) {
+          setTransactions((prev) => {
+            const extraLocal = prev.filter((item) => !seenRefs.has(item.reference));
+            return [...mappedLedger, ...extraLocal];
+          });
+        }
+
+        if (Array.isArray(data.payoutReceipts) && data.payoutReceipts.length > 0) {
+          const mappedPayouts: WithdrawalRecord[] = data.payoutReceipts.map((p) => ({
+            id: p.id,
+            amountKes: p.amountKes,
+            feeKes: p.feeKes,
+            netAmountKes: p.netAmountKes,
+            amountUsd:
+              Math.round((p.amountKes / Math.max(1, economyConfig.kesPerUsd)) * 100) / 100,
+            channel: p.channel,
+            destination: p.destination,
+            channelDetails: p.channelDetails,
+            status: normalizeWithdrawalStatus(p.status),
+            reference: p.reference,
+            providerMode: p.providerMode,
+            providerReference: p.providerReference,
+            providerStatus: p.providerStatus,
+            fraudFlags: p.fraudFlags,
+            failureReason: p.failureReason,
+            createdAt: p.createdAt,
+            updatedAt: p.updatedAt,
+          }));
+          setWithdrawals(mappedPayouts);
+        }
+
+        if (Array.isArray(data.giftTransactions)) {
+          const handleNorm = (preferredHandle || userHandleRef.current || '').toLowerCase();
+          const received = data.giftTransactions
+            .filter((g) => !handleNorm || g.recipientHandle.toLowerCase() === handleNorm)
+            .map((g) => ({
+              id: g.id,
+              senderHandle: g.senderHandle,
+              recipientHandle: g.recipientHandle,
+              giftId: g.giftId,
+              giftName: g.giftName,
+              emoji: g.emoji,
+              quantity: g.quantity,
+              costVc: g.totalVc,
+              grossKes: g.grossKes,
+              creatorShareKes: g.creatorShareKes,
+              platformShareKes: g.platformShareKes,
+              fundingSource: g.fundingSource,
+              contextType: g.contextType || 'video',
+              createdAt: g.createdAt,
+            }));
+          if (received.length > 0) {
+            setReceivedGifts(received);
+          }
+        }
+      } catch {
+        // Offline / server temporarily unavailable
+      }
+    },
+    [fbUser, economyConfig.kesPerUsd]
+  );
+
+  const refreshCreatorGiftDashboard = useCallback(
+    async (authUser: FirebaseUser | null = fbUser) => {
+      if (!authUser) {
+        setCreatorGiftDashboard(null);
+        return;
+      }
+      try {
+        const token = await authUser.getIdToken();
+        const res = await fetch('/api/creator/gift-dashboard', {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!res.ok) return;
+        const data = (await res.json()) as CreatorGiftDashboardData;
+        setCreatorGiftDashboard(data);
+      } catch {
+        // Keep cached creator gift stats offline
+      }
+    },
+    [fbUser]
+  );
+
+  const refreshEarningsDashboard = useCallback(
+    async (authUser: FirebaseUser | null = fbUser) => {
+      if (!authUser) {
+        setEarningsDashboard(null);
+        return;
+      }
+      try {
+        const token = await authUser.getIdToken();
+        const res = await fetch('/api/earnings/dashboard', {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!res.ok) return;
+        const data = (await res.json()) as { dashboard?: CreatorEarningsDashboardData };
+        if (data.dashboard) {
+          setEarningsDashboard(data.dashboard);
+          if (data.dashboard.wallet) {
+            setWallet(data.dashboard.wallet);
+          }
+          if (Array.isArray(data.dashboard.withdrawals)) {
+            setWithdrawals(
+              data.dashboard.withdrawals.map((w) => ({
+                ...w,
+                status: normalizeWithdrawalStatus(w.status),
+              }))
+            );
+          }
+        }
+      } catch {
+        // Keep cached earnings dashboard offline
+      }
+    },
+    [fbUser]
+  );
+
+  const handleUploadPhoneMusic = useCallback(
+    (file: File): string => {
+      const baseName = file.name.replace(/\.[^/.]+$/, '').replace(/[_-]+/g, ' ').trim();
+      const trackLabel = `${baseName || 'Uploaded Track'} — Phone Upload`;
+      const objectUrl = URL.createObjectURL(file);
+      uploadedObjectUrlsRef.current.push(objectUrl);
+
+      setCustomSounds((prev) => [trackLabel, ...prev.filter((s) => s !== trackLabel)]);
+      setActivePhoneAudioUrl(objectUrl);
+      setSoundEnabled(true);
+
+      setPosts((prev) =>
+        prev.map((p) => (p.id === activePostId ? { ...p, sound: trackLabel } : p))
+      );
+
+      if (!fbUser) {
+        showToast(`Playing "${baseName || file.name}" locally. Sign in to save to platform library!`, '🎵');
+        return trackLabel;
+      }
+
+      showToast(`Saving "${baseName || file.name}" to Vybe Sound Library...`, '🎵');
+      void (async () => {
+        try {
+          const token = await fbUser.getIdToken();
+          const safeFileName = file.name.replace(/[^\x20-\x7E]/g, '_') || 'upload.mp3';
+          const res = await fetch('/api/sounds/upload', {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${token}`,
+              'Content-Type': file.type || 'audio/mpeg',
+              'X-File-Name': safeFileName,
+            },
+            body: file,
+          });
+          if (!res.ok) {
+            const errJson = (await res.json().catch(() => ({}))) as { error?: string };
+            showToast(errJson.error || 'Could not persist uploaded track to server.', '⚠️');
+            return;
+          }
+          const data = (await res.json()) as { sound?: StoredPlatformSound };
+          if (data.sound) {
+            const savedSound = data.sound;
+            setStoredSounds((prev) => [
+              savedSound,
+              ...prev.filter((s) => s.id !== savedSound.id && s.label !== savedSound.label),
+            ]);
+            setCustomSounds((prev) => [
+              savedSound.label,
+              ...prev.filter((s) => s !== savedSound.label && s !== trackLabel),
+            ]);
+            setActivePhoneAudioUrl(savedSound.audioUrl);
+            setPosts((prev) =>
+              prev.map((p) => (p.id === activePostId ? { ...p, sound: savedSound.label } : p))
+            );
+            showToast(`"${savedSound.title}" stored in Vybe Music Library`, '✅');
+          }
+        } catch {
+          showToast(`Playing "${baseName || file.name}" locally (server offline).`, '🎵');
+        }
+      })();
+
+      return trackLabel;
+    },
+    [activePostId, fbUser, showToast]
+  );
+
+  const handleUploadProfileAvatar = useCallback(
+    async (file: File): Promise<void> => {
+      const isImage =
+        file.type.startsWith('image/') ||
+        /\.(png|jpe?g|webp|gif|heic|heif)$/i.test(file.name);
+      if (!isImage) {
+        showToast('Please select a valid image from your gallery.', '⚠️');
+        return;
+      }
+
+      try {
+        const dataUrl = await encodeAvatarFileToDataUrl(file);
+        const targetUid = fbUser?.uid || user.uid || 'guest-preview';
+        saveProfileAvatar(targetUid, dataUrl);
+        setUser((prev) => ({ ...prev, avatarUrl: dataUrl }));
+        showToast('Profile photo updated!', '📸');
+
+        if (fbUser) {
+          try {
+            const token = await fbUser.getIdToken();
+            const safeFileName = file.name.replace(/[^\x20-\x7E]/g, '_') || 'avatar.jpg';
+            const res = await fetch('/api/media/upload', {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${token}`,
+                'Content-Type': file.type || 'image/jpeg',
+                'X-File-Name': safeFileName,
+              },
+              body: file,
+            });
+            if (res.ok) {
+              const data = (await res.json()) as { url?: string };
+              if (data.url) {
+                saveProfileAvatar(targetUid, data.url);
+                setUser((prev) => ({ ...prev, avatarUrl: data.url }));
+              }
+            }
+          } catch {
+            // Keep local data URL avatar when server upload is unavailable
+          }
+        }
+      } catch {
+        showToast('Unable to load that photo. Please try another image.', '⚠️');
+      }
+    },
+    [fbUser, showToast, user.uid]
+  );
+
+  // 1. Check server health, load catalog/economy config & recommendation ranking
+  useEffect(() => {
+    fetch('/api/health')
+      .then((r) => r.json())
+      .then((data: { paystackConfigured?: boolean; paypalConfigured?: boolean }) => {
+        setPaystackConfigured(Boolean(data.paystackConfigured));
+        setPaypalConfigured(Boolean(data.paypalConfigured));
+      })
+      .catch(() => {
+        setPaystackConfigured(false);
+        setPaypalConfigured(false);
+      });
+
+    fetch('/api/catalog/economy')
+      .then((r) => r.json())
+      .then(
+        (data: {
+          coinPackages?: CoinPackage[];
+          giftCategories?: GiftCategoryConfig[];
+          gifts?: GiftTier[];
+        }) => {
+          if (Array.isArray(data.coinPackages) && data.coinPackages.length > 0) {
+            setCoinPackages(data.coinPackages);
+          }
+          if (Array.isArray(data.giftCategories) && data.giftCategories.length > 0) {
+            setGiftCategories(data.giftCategories);
+          }
+          if (Array.isArray(data.gifts) && data.gifts.length > 0) {
+            const overrideMap = new Map(data.gifts.map((g) => [g.id, g]));
+            const baseIds = new Set(INITIAL_GIFT_CATALOGUE.map((g) => g.id));
+            const merged = INITIAL_GIFT_CATALOGUE.map((g) => overrideMap.get(g.id) ?? g);
+            for (const custom of data.gifts) {
+              if (!baseIds.has(custom.id)) merged.unshift(custom);
+            }
+            setGiftCatalog(merged);
+          }
+        }
+      )
+      .catch(() => {
+        // Keep official default coin packages & gift universe
+      });
+
+    fetch('/api/sounds')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { sounds?: StoredPlatformSound[] } | null) => {
+        if (data && Array.isArray(data.sounds)) {
+          setStoredSounds(data.sounds);
+          const labels = data.sounds.map((s) => s.label).filter(Boolean);
+          if (labels.length > 0) {
+            setCustomSounds((prev) => Array.from(new Set([...labels, ...prev])));
+          }
+        }
+      })
+      .catch(() => {
+        // Keep default sounds offline
+      });
+
+    void refreshMonetizationOverview(null);
+
+    loadGiftCatalogAndEconomyConfig()
+      .then(({ economyConfig: remoteCfg, giftOverrides }) => {
+        if (remoteCfg) {
+          setEconomyConfig({
+            ...DEFAULT_ECONOMY_CONFIG,
+            ...remoteCfg,
+            minGiftVc: Math.max(1, remoteCfg.minGiftVc ?? 1),
+          });
+        }
+        if (giftOverrides.length > 0) {
+          const overrideMap = new Map(giftOverrides.map((g) => [g.id, g]));
+          const baseIds = new Set(INITIAL_GIFT_CATALOGUE.map((g) => g.id));
+          const merged = INITIAL_GIFT_CATALOGUE.map(
+            (g) => overrideMap.get(g.id) ?? g
+          );
+          for (const custom of giftOverrides) {
+            if (!baseIds.has(custom.id)) merged.unshift(custom);
+          }
+          setGiftCatalog(merged);
+        }
+      })
+      .catch(() => {
+        // Keep default master catalogue & config
+      });
+
+    fetch('/api/social/posts')
+      .then((r) => (r.ok ? r.json() : null))
+      .then(
+        (
+          data: {
+            posts?: Array<{
+              id: string;
+              authorUid: string;
+              authorHandle: string;
+              authorName?: string;
+              caption: string;
+              sound?: string;
+              visualTag?: string;
+              themeIndex?: number;
+              mediaUrl?: string;
+              posterUrl?: string;
+              mediaType?: 'image' | 'video';
+              category: string;
+              hashtags: string[];
+              likes: number;
+              views: number;
+              comments: Array<{
+                id: string;
+                userHandle: string;
+                text: string;
+                createdAt: string;
+              }>;
+              createdAt: string;
+            }>;
+          } | null
+        ) => {
+          if (!data || !Array.isArray(data.posts) || data.posts.length === 0) {
+            return;
+          }
+          const hydrated: VybePost[] = data.posts.map((sp) => ({
+            id: sp.id,
+            authorUid: sp.authorUid,
+            authorName: sp.authorName || 'Vybe Creator',
+            handle: sp.authorHandle,
+            avatarInitials: getInitials(sp.authorName || sp.authorHandle),
+            verified: false,
+            followed: false,
+            isMine: Boolean(
+              auth.currentUser?.uid && sp.authorUid === auth.currentUser.uid
+            ),
+            caption: sp.caption,
+            sound: sp.sound || 'Original Sound · Vybe Studio',
+            category: sp.category || 'Creators',
+            hashtags:
+              Array.isArray(sp.hashtags) && sp.hashtags.length > 0
+                ? sp.hashtags
+                : ['#VybeConnect'],
+            mediaUrl: sp.mediaUrl,
+            posterUrl: sp.posterUrl,
+            mediaType: sp.mediaType,
+            visualTag: sp.visualTag || `${sp.category || 'Creators'} · Community`,
+            themeIndex: typeof sp.themeIndex === 'number' ? sp.themeIndex : 0,
+            likes: sp.likes ?? 0,
+            liked: false,
+            saved: false,
+            saves: 0,
+            shares: 0,
+            views: sp.views ?? 0,
+            watchTimeScore: 90,
+            watchTimeMinutes: 1,
+            publishedAt: sp.createdAt,
+            status: 'published',
+            comments: Array.isArray(sp.comments)
+              ? sp.comments.map((c) => ({
+                  id: c.id,
+                  user: c.userHandle,
+                  text: c.text,
+                  time: 'Saved',
+                }))
+              : [],
+          }));
+          setPosts((prev) => {
+            const existingIds = new Set(prev.map((p) => p.id));
+            const uniqueNew = hydrated.filter((p) => !existingIds.has(p.id));
+            return uniqueNew.length > 0 ? [...uniqueNew, ...prev] : prev;
+          });
+        }
+      )
+      .catch(() => {
+        // Keep initial feed if server social posts endpoint is unreachable
+      });
+
+    fetch('/api/recommendations', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        userInterests: INITIAL_USER.interests,
+        videos: INITIAL_POSTS.map((p) => ({
+          id: p.id,
+          category: p.category,
+          watchTimeScore: p.watchTimeScore,
+          likes: p.likes,
+          shares: p.shares,
+          commentsCount: p.comments.length,
+          saves: p.saves,
+        })),
+      }),
+    })
+      .then((r) => r.json())
+      .then((data: { ranked?: { id: string }[] }) => {
+        if (!Array.isArray(data.ranked) || data.ranked.length === 0) return;
+        const order = new Map<string, number>();
+        data.ranked.forEach((item, idx) => order.set(item.id, idx));
+        setPosts((prev) =>
+          [...prev].sort(
+            (a, b) => (order.get(a.id) ?? 999) - (order.get(b.id) ?? 999)
+          )
+        );
+      })
+      .catch(() => {
+        // Keep default feed order if recommendation service is unreachable
+      });
+  }, []);
+
+  // 2. Firebase Auth state & Firestore account hydration
+  useEffect(() => {
+    let unsubWallet: (() => void) | undefined;
+
+    const unsubAuth = onAuthStateChanged(auth, async (currentUser) => {
+      const nextUid = currentUser?.uid ?? null;
+      if (prevAuthUidRef.current !== nextUid) {
+        prevAuthUidRef.current = nextUid;
+        setLoginBiometricUnlocked(false);
+      }
+      setFbUser(currentUser);
+      setAuthInitialized(true);
+      if (currentUser) {
+        setGuestViewingLegal(false);
+      }
+      if (unsubWallet) {
+        unsubWallet();
+        unsubWallet = undefined;
+      }
+
+      if (!currentUser) {
+        setNeedsEmailVerification(false);
+        setBiometricStatus(DEFAULT_BIOMETRIC_STATUS);
+        setBiometricSetupOpen(false);
+        setLoginBiometricUnlocked(false);
+        setUser({
+          ...INITIAL_USER,
+          avatarUrl: getSavedProfileAvatar(INITIAL_USER.uid),
+        });
+        setWallet(EMPTY_WALLET);
+        setEarningsSummary(null);
+        setPaymentTransactions([]);
+        setWalletTransactions([]);
+        setPaymentStatusBanner(null);
+        setReceivedGifts([]);
+        setCreatorGiftDashboard(null);
+        setEarningsDashboard(null);
+        setTransactions([]);
+        setWithdrawals([]);
+        setReports([]);
+        setTickets([]);
+        return;
+      }
+
+      if (!currentUser.emailVerified) {
+        setNeedsEmailVerification(true);
+        const displayName = (currentUser.displayName || 'Vybe Creator').slice(0, 60);
+        const rawBase =
+          (currentUser.email ? currentUser.email.split('@')[0] : displayName)
+            .toLowerCase()
+            .replace(/[^a-z0-9_]/g, '')
+            .slice(0, 24) || 'vybecreator';
+        const fallbackHandle = `@${rawBase}`;
+        setUser((prev) => ({
+          ...prev,
+          uid: currentUser.uid,
+          name: displayName,
+          handle: fallbackHandle,
+          avatarUrl: getSavedProfileAvatar(currentUser.uid) || prev.avatarUrl,
+        }));
+        try {
+          const token = await currentUser.getIdToken();
+          await fetch('/api/economy/profile-sync', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({
+              handle: fallbackHandle,
+              displayName,
+              ageVerified: true,
+            }),
+          });
+          const [followRes, msgRes, bioStat] = await Promise.all([
+            fetch('/api/social/follows', {
+              headers: { Authorization: `Bearer ${token}` },
+            }),
+            fetch(`/api/social/messages?handle=${encodeURIComponent(fallbackHandle)}`, {
+              headers: { Authorization: `Bearer ${token}` },
+            }),
+            fetchBiometricStatus(token),
+          ]);
+          setBiometricStatus(bioStat);
+          if (followRes.ok) {
+            const fData = (await followRes.json()) as {
+              followedHandles?: string[];
+              followerHandles?: string[];
+              followingCount?: number;
+              followersCount?: number;
+            };
+            if (Array.isArray(fData.followedHandles)) {
+              setFollowedHandles(fData.followedHandles);
+              const followedSet = new Set(fData.followedHandles.map((h) => h.toLowerCase()));
+              setPosts((prev) =>
+                prev.map((p) =>
+                  followedSet.has(p.handle.toLowerCase()) ? { ...p, followed: true } : p
+                )
+              );
+              setUser((prev) => ({
+                ...prev,
+                followingCount: fData.followedHandles?.length ?? prev.followingCount,
+              }));
+            }
+            if (Array.isArray(fData.followerHandles)) {
+              setFollowerHandles(fData.followerHandles);
+            }
+            if (typeof fData.followersCount === 'number' && fData.followersCount > 0) {
+              setUser((prev) => ({
+                ...prev,
+                followersCount: formatNumber(fData.followersCount!),
+              }));
+            }
+          }
+          if (msgRes.ok) {
+            const mData = (await msgRes.json()) as {
+              messages?: Array<{
+                id: string;
+                threadId: string;
+                senderUid: string;
+                senderHandle: string;
+                recipientHandle: string;
+                text: string;
+                createdAt: string;
+              }>;
+            };
+            if (Array.isArray(mData.messages) && mData.messages.length > 0) {
+              const ordered = [...mData.messages].reverse();
+              setThreads((prev) => {
+                const next = prev.map((t) => ({ ...t, messages: [...t.messages] }));
+                for (const m of ordered) {
+                  let thread = next.find((t) => t.id === m.threadId);
+                  if (!thread) {
+                    const peerHandle =
+                      m.senderUid === currentUser.uid ? m.recipientHandle : m.senderHandle;
+                    thread = {
+                      id: m.threadId,
+                      handle: peerHandle,
+                      name: peerHandle.replace(/^@/, ''),
+                      initials: getInitials(peerHandle.replace(/^@/, '') || 'VC'),
+                      preview: m.text,
+                      time: 'Saved',
+                      unread: m.senderUid !== currentUser.uid,
+                      messages: [],
+                    };
+                    next.unshift(thread);
+                  }
+                  const duplicate = thread.messages.some(
+                    (existing) =>
+                      existing.id === m.id ||
+                      (existing.text === m.text && existing.sender === m.senderHandle)
+                  );
+                  if (!duplicate) {
+                    thread.messages.push({
+                      id: m.id,
+                      sender: m.senderHandle,
+                      text: m.text,
+                      time: new Date(m.createdAt).toLocaleTimeString([], {
+                        hour: '2-digit',
+                        minute: '2-digit',
+                      }),
+                      isMe: m.senderUid === currentUser.uid,
+                      messageType: 'text',
+                    });
+                    thread.preview = m.text;
+                    thread.time = 'Saved';
+                    thread.needsWave = false;
+                  }
+                }
+                return next;
+              });
+            }
+          }
+        } catch {
+          // Server sync optional offline
+        }
+        await refreshServerWallet(currentUser, fallbackHandle);
+        void refreshCreatorGiftDashboard(currentUser);
+        void refreshEarningsDashboard(currentUser);
+        return;
+      }
+
+      setNeedsEmailVerification(false);
+
+      try {
+        const { profilePatch, wallet: loadedWallet } =
+          await ensureUserDocuments(currentUser, '1.0');
+        const resolvedHandle = profilePatch.handle || INITIAL_USER.handle;
+        setUser((prev) => ({
+          ...prev,
+          ...profilePatch,
+          uid: currentUser.uid,
+          avatarUrl:
+            profilePatch.avatarUrl ||
+            getSavedProfileAvatar(currentUser.uid) ||
+            prev.avatarUrl,
+        }));
+        setWallet(loadedWallet);
+
+        unsubWallet = subscribeToUserWallet(currentUser.uid, (nextWallet) => {
+          setWallet(nextWallet);
+        });
+
+        const adminUser =
+          Boolean(currentUser.emailVerified) &&
+          currentUser.email?.toLowerCase() === ADMIN_EMAIL;
+        const [collections, recv] = await Promise.all([
+          loadUserAccountCollections(currentUser.uid, adminUser),
+          loadReceivedGiftsForUser(resolvedHandle),
+        ]);
+        setTransactions(collections.transactions);
+        setWithdrawals(collections.withdrawals);
+        setReports(collections.reports);
+        setTickets(collections.tickets);
+        setReceivedGifts(recv);
+
+        try {
+          const token = await currentUser.getIdToken();
+          const syncRes = await fetch('/api/economy/profile-sync', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({
+              handle: resolvedHandle,
+              displayName: profilePatch.name || currentUser.displayName,
+              ageVerified: profilePatch.ageVerified !== false,
+            }),
+          });
+          if (syncRes.ok) {
+            const syncData = (await syncRes.json()) as {
+              account?: { accountStatus?: 'active' | 'suspended' };
+            };
+            if (syncData.account?.accountStatus) {
+              setUser((prev) => ({
+                ...prev,
+                accountStatus: syncData.account?.accountStatus,
+              }));
+            }
+          }
+          const [followRes, msgRes, bioStat] = await Promise.all([
+            fetch('/api/social/follows', {
+              headers: { Authorization: `Bearer ${token}` },
+            }),
+            fetch(`/api/social/messages?handle=${encodeURIComponent(resolvedHandle)}`, {
+              headers: { Authorization: `Bearer ${token}` },
+            }),
+            fetchBiometricStatus(token),
+          ]);
+          setBiometricStatus(bioStat);
+          if (followRes.ok) {
+            const fData = (await followRes.json()) as {
+              followedHandles?: string[];
+              followerHandles?: string[];
+              followingCount?: number;
+              followersCount?: number;
+            };
+            if (Array.isArray(fData.followedHandles)) {
+              setFollowedHandles(fData.followedHandles);
+              const followedSet = new Set(fData.followedHandles.map((h) => h.toLowerCase()));
+              setPosts((prev) =>
+                prev.map((p) =>
+                  followedSet.has(p.handle.toLowerCase()) ? { ...p, followed: true } : p
+                )
+              );
+              setUser((prev) => ({
+                ...prev,
+                followingCount: fData.followedHandles?.length ?? prev.followingCount,
+              }));
+            }
+            if (Array.isArray(fData.followerHandles)) {
+              setFollowerHandles(fData.followerHandles);
+            }
+            if (typeof fData.followersCount === 'number' && fData.followersCount > 0) {
+              setUser((prev) => ({
+                ...prev,
+                followersCount: formatNumber(fData.followersCount!),
+              }));
+            }
+          }
+          if (msgRes.ok) {
+            const mData = (await msgRes.json()) as {
+              messages?: Array<{
+                id: string;
+                threadId: string;
+                senderUid: string;
+                senderHandle: string;
+                recipientHandle: string;
+                text: string;
+                createdAt: string;
+              }>;
+            };
+            if (Array.isArray(mData.messages) && mData.messages.length > 0) {
+              const ordered = [...mData.messages].reverse();
+              setThreads((prev) => {
+                const next = prev.map((t) => ({ ...t, messages: [...t.messages] }));
+                for (const m of ordered) {
+                  let thread = next.find((t) => t.id === m.threadId);
+                  if (!thread) {
+                    const peerHandle =
+                      m.senderUid === currentUser.uid ? m.recipientHandle : m.senderHandle;
+                    thread = {
+                      id: m.threadId,
+                      handle: peerHandle,
+                      name: peerHandle.replace(/^@/, ''),
+                      initials: getInitials(peerHandle.replace(/^@/, '') || 'VC'),
+                      preview: m.text,
+                      time: 'Saved',
+                      unread: m.senderUid !== currentUser.uid,
+                      messages: [],
+                    };
+                    next.unshift(thread);
+                  }
+                  const duplicate = thread.messages.some(
+                    (existing) =>
+                      existing.id === m.id ||
+                      (existing.text === m.text && existing.sender === m.senderHandle)
+                  );
+                  if (!duplicate) {
+                    thread.messages.push({
+                      id: m.id,
+                      sender: m.senderHandle,
+                      text: m.text,
+                      time: new Date(m.createdAt).toLocaleTimeString([], {
+                        hour: '2-digit',
+                        minute: '2-digit',
+                      }),
+                      isMe: m.senderUid === currentUser.uid,
+                      messageType: 'text',
+                    });
+                    thread.preview = m.text;
+                    thread.time = 'Saved';
+                    thread.needsWave = false;
+                  }
+                }
+                return next;
+              });
+            }
+          }
+        } catch {
+          // Server profile sync optional offline
+        }
+
+        if (Object.keys(collections.remoteMatches).length > 0) {
+          setMatchCandidates((prev) =>
+            prev.map((m) => {
+              const rm = collections.remoteMatches[m.handle];
+              const mapped: typeof m.status =
+                rm === 'declined' ? 'none' : rm ?? m.status;
+              return { ...m, status: mapped };
+            })
+          );
+        }
+
+        if (collections.remoteVideos.length > 0) {
+          setPosts((prev) => {
+            const existingIds = new Set(prev.map((p) => p.id));
+            const merged = [...prev];
+            for (const rv of collections.remoteVideos) {
+              if (!existingIds.has(rv.id)) {
+                merged.unshift(rv);
+              }
+            }
+            return merged;
+          });
+        }
+
+        if (collections.remoteCommunities.length > 0) {
+          setCommunities((prev) => {
+            const existingIds = new Set(prev.map((c) => c.id));
+            const merged = [...prev];
+            for (const rc of collections.remoteCommunities) {
+              if (!existingIds.has(rc.id)) merged.push(rc);
+            }
+            return merged;
+          });
+        }
+        await refreshServerWallet(currentUser, resolvedHandle);
+        void refreshCreatorGiftDashboard(currentUser);
+        void refreshEarningsDashboard(currentUser);
+      } catch (err) {
+        console.error('Failed to sync authenticated profile:', err);
+      }
+    });
+
+    return () => {
+      unsubAuth();
+      if (unsubWallet) unsubWallet();
+    };
+  }, [refreshServerWallet, refreshCreatorGiftDashboard, refreshEarningsDashboard]);
+
+  useEffect(() => {
+    if (activeSection !== 'wallet' && activeSection !== 'giftstore') {
+      lastNonWalletSectionRef.current = activeSection;
+    }
+  }, [activeSection]);
+
+  useEffect(() => {
+    void refreshMonetizationOverview(fbUser);
+  }, [fbUser, refreshMonetizationOverview]);
+
+  // 3. Paystack Callback Verification (?paystack_ref=..., ?reference=..., ?trxref=...)
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const isPayPalCallback =
+      params.get('paypal_order') === '1' || params.get('paypal_cancel') === '1';
+    const ref = isPayPalCallback
+      ? null
+      : params.get('paystack_ref') || params.get('reference') || params.get('trxref');
+    if (!ref || !fbUser || verifiedPaystackRefHandled.current === ref) return;
+    verifiedPaystackRefHandled.current = ref;
+
+    setActiveSection('wallet');
+    setPaymentStatusBanner({
+      status: 'verifying',
+      provider: 'paystack',
+      reference: ref,
+      title: 'Verifying Paystack Payment',
+      message: `Confirming transaction ${ref} directly with Paystack...`,
+    });
+
+    (async () => {
+      try {
+        const token = await fbUser.getIdToken();
+        const res = await fetch(
+          `/api/payments/paystack/verify/${encodeURIComponent(ref)}`,
+          {
+            headers: { Authorization: `Bearer ${token}` },
+          }
+        );
+        const rawText = await res.text();
+        let data: {
+          verified?: boolean;
+          alreadyCredited?: boolean;
+          status?: 'pending' | 'successful' | 'failed' | 'cancelled';
+          paymentStatus?: 'pending' | 'successful' | 'failed' | 'cancelled';
+          amountKes?: number;
+          usdAmount?: number;
+          purchasedVc?: number;
+          bonusVc?: number;
+          reference?: string;
+          message?: string;
+          error?: string;
+          metadata?: {
+            kind?: string;
+            coinsVc?: number;
+            bonusVc?: number;
+            planId?: UserProfile['subscriptionTier'];
+          };
+        } = {};
+        try {
+          data = rawText ? (JSON.parse(rawText) as typeof data) : {};
+        } catch {
+          data = { error: `Unexpected verification response (HTTP ${res.status}).` };
+        }
+
+        const resolvedStatus = data.paymentStatus || data.status;
+
+        if (res.status === 202 || resolvedStatus === 'pending') {
+          setPaymentStatusBanner({
+            status: 'pending',
+            provider: 'paystack',
+            reference: data.reference || ref,
+            title: 'Payment Pending Confirmation',
+            message:
+              data.error ||
+              data.message ||
+              'Paystack has not finalized this charge yet. Tap Retry Verification in a few seconds.',
+          });
+          await refreshServerWallet(fbUser);
+          window.history.replaceState({}, '', window.location.pathname);
+          return;
+        }
+
+        if (!res.ok || !data.verified) {
+          const isCancelled = resolvedStatus === 'cancelled';
+          const msg =
+            data.error ||
+            data.message ||
+            (isCancelled
+              ? 'Paystack checkout was cancelled. No coins were credited.'
+              : 'Paystack could not confirm payment. No coins were credited.');
+          setPaymentStatusBanner({
+            status: isCancelled ? 'cancelled' : 'failed',
+            provider: 'paystack',
+            reference: data.reference || ref,
+            title: isCancelled ? 'Payment Cancelled' : 'Payment Verification Failed',
+            message: msg,
+          });
+          showToast(msg, '⚠️');
+          await refreshServerWallet(fbUser);
+          window.history.replaceState({}, '', window.location.pathname);
+          return;
+        }
+
+        const meta = data.metadata ?? {};
+        const verifiedKes = Number(data.amountKes ?? 0);
+        const verifiedUsd =
+          typeof data.usdAmount === 'number'
+            ? data.usdAmount
+            : Math.round((verifiedKes / economyConfig.kesPerUsd) * 100) / 100;
+
+        if (data.alreadyCredited) {
+          setPaymentStatusBanner({
+            status: 'successful',
+            provider: 'paystack',
+            reference: data.reference || ref,
+            title: 'Payment Already Verified',
+            message:
+              'This Paystack reference was already verified and credited earlier. Duplicate credit blocked.',
+            coinsCredited: Number(data.purchasedVc ?? meta.coinsVc ?? 0),
+            bonusCredited: Number(data.bonusVc ?? meta.bonusVc ?? 0),
+            amountKes: verifiedKes,
+          });
+          showToast('Duplicate payment reference ignored — coins already credited.', '🛡️');
+          await refreshServerWallet(fbUser);
+          window.history.replaceState({}, '', window.location.pathname);
+          return;
+        }
+
+        if (meta.kind === 'subscription' && meta.planId) {
+          const planId = meta.planId;
+          if (fbUser.emailVerified) {
+            await persistVerifiedPaystackPurchase({
+              uid: fbUser.uid,
+              txType: 'subscription',
+              amountVc: 0,
+              bonusVc: 0,
+              amountKes: verifiedKes,
+              usdAmount: verifiedUsd,
+              reference: data.reference || ref,
+              subscriptionTier: planId,
+            });
+          }
+          setUser((prev) => ({ ...prev, subscriptionTier: planId }));
+          setPaymentStatusBanner({
+            status: 'successful',
+            provider: 'paystack',
+            reference: data.reference || ref,
+            title: 'VIP Subscription Activated',
+            message: `Your Paystack payment was verified and ${planId.toUpperCase()} is now active.`,
+            amountKes: verifiedKes,
+          });
+          showToast(`Subscription upgraded to ${planId.toUpperCase()}!`, '👑');
+        } else {
+          const coinsToCredit = Number(data.purchasedVc ?? meta.coinsVc ?? 0);
+          const bonusToCredit = Number(data.bonusVc ?? meta.bonusVc ?? 0);
+          if (fbUser.emailVerified) {
+            await persistVerifiedPaystackPurchase({
+              uid: fbUser.uid,
+              txType: 'coin_purchase',
+              amountVc: coinsToCredit,
+              bonusVc: bonusToCredit,
+              amountKes: verifiedKes,
+              usdAmount: verifiedUsd,
+              reference: data.reference || ref,
+            });
+          }
+          setPaymentStatusBanner({
+            status: 'successful',
+            provider: 'paystack',
+            reference: data.reference || ref,
+            title: 'Payment Confirmed & Coins Credited',
+            message: `${coinsToCredit.toLocaleString()} Paid Coins${
+              bonusToCredit > 0 ? ` + ${bonusToCredit.toLocaleString()} Bonus Coins` : ''
+            } credited to your wallet.`,
+            coinsCredited: coinsToCredit,
+            bonusCredited: bonusToCredit,
+            amountKes: verifiedKes,
+          });
+          showToast(
+            `Verified +${coinsToCredit.toLocaleString()} VC${
+              bonusToCredit > 0 ? ` (+${bonusToCredit.toLocaleString()} Bonus VC)` : ''
+            } added!`,
+            '🪙'
+          );
+        }
+
+        await refreshServerWallet(fbUser);
+        window.history.replaceState({}, '', window.location.pathname);
+      } catch {
+        setPaymentStatusBanner({
+          status: 'pending',
+          provider: 'paystack',
+          reference: ref,
+          title: 'Verification Interrupted',
+          message:
+            'Network hiccup while verifying Paystack payment. Tap Retry Verification to re-check status.',
+        });
+        showToast('Unable to verify Paystack transaction.', '⚠️');
+      }
+    })();
+  }, [fbUser, economyConfig.kesPerUsd, showToast, refreshServerWallet]);
+
+  // 3b. PayPal Callback Capture (?paypal_order=1&token=<ORDER_ID> or ?paypal_cancel=1)
+  useEffect(() => {
+    if (!authInitialized) return;
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('paypal_cancel') === '1') {
+      const vybeRef = params.get('vybe_ref') || undefined;
+      const orderToken = params.get('token') || undefined;
+      setActiveSection('wallet');
+      setPaymentStatusBanner({
+        status: 'cancelled',
+        provider: 'paypal',
+        reference: vybeRef,
+        gatewayOrderId: orderToken,
+        title: 'PayPal Checkout Cancelled',
+        message: 'Checkout was cancelled before payment approval. No coins were credited.',
+      });
+      showToast('PayPal checkout cancelled.', 'ℹ️');
+      if (fbUser && (vybeRef || orderToken)) {
+        void (async () => {
+          try {
+            const token = await fbUser.getIdToken();
+            await fetch('/api/payments/cancel', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${token}`,
+              },
+              body: JSON.stringify({
+                reference: vybeRef,
+                gatewayOrderId: orderToken,
+                provider: 'paypal',
+              }),
+            });
+            await refreshServerWallet(fbUser);
+          } catch {
+            // ignore network error
+          }
+        })();
+      }
+      window.history.replaceState({}, '', window.location.pathname);
+      return;
+    }
+
+    const orderId = params.get('token');
+    const vybeRef = params.get('vybe_ref') || undefined;
+    if (params.get('paypal_order') !== '1' || !orderId) {
+      return;
+    }
+    if (!fbUser) {
+      setAuthModalOpen(true);
+      showToast('Sign in to complete PayPal payment verification.', '🔐');
+      return;
+    }
+    if (verifiedPayPalOrderHandled.current === orderId) {
+      return;
+    }
+    verifiedPayPalOrderHandled.current = orderId;
+    setActiveSection('wallet');
+    setPaymentStatusBanner({
+      status: 'verifying',
+      provider: 'paypal',
+      reference: vybeRef,
+      gatewayOrderId: orderId,
+      title: 'Confirming PayPal Payment',
+      message: 'Capturing and verifying your PayPal order on the server...',
+    });
+
+    (async () => {
+      try {
+        const token = await fbUser.getIdToken();
+        const res = await fetch(
+          `/api/payments/paypal/capture-order/${encodeURIComponent(orderId)}`,
+          {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${token}` },
+          }
+        );
+        const rawCaptureText = await res.text();
+        let data: {
+          verified?: boolean;
+          alreadyCredited?: boolean;
+          status?: 'pending' | 'successful' | 'failed' | 'cancelled';
+          paymentStatus?: 'pending' | 'successful' | 'failed' | 'cancelled';
+          amountKes?: number;
+          usdAmount?: number;
+          purchasedVc?: number;
+          bonusVc?: number;
+          reference?: string;
+          message?: string;
+          error?: string;
+          metadata?: {
+            kind?: string;
+            coinsVc?: number;
+            bonusVc?: number;
+            planId?: UserProfile['subscriptionTier'];
+          };
+        } = {};
+        try {
+          data = rawCaptureText ? (JSON.parse(rawCaptureText) as typeof data) : {};
+        } catch {
+          data = {
+            verified: false,
+            error: `Unexpected server response (HTTP ${res.status}) while verifying PayPal capture.`,
+          };
+        }
+
+        const resolvedStatus = data.paymentStatus || data.status;
+
+        if (res.status === 202 || resolvedStatus === 'pending') {
+          setPaymentStatusBanner({
+            status: 'pending',
+            provider: 'paypal',
+            reference: data.reference || vybeRef,
+            gatewayOrderId: orderId,
+            title: 'PayPal Order Pending',
+            message:
+              data.message ||
+              'PayPal capture is still pending settlement. Tap Retry Verification in a moment.',
+          });
+          await refreshServerWallet(fbUser);
+          window.history.replaceState({}, '', window.location.pathname);
+          return;
+        }
+
+        if (!res.ok || !data.verified) {
+          const msg = data.error || 'PayPal capture could not confirm payment. No coins credited.';
+          setPaymentStatusBanner({
+            status: resolvedStatus === 'cancelled' ? 'cancelled' : 'failed',
+            provider: 'paypal',
+            reference: data.reference || vybeRef,
+            gatewayOrderId: orderId,
+            title: 'PayPal Payment Failed',
+            message: msg,
+          });
+          showToast(msg, '⚠️');
+          await refreshServerWallet(fbUser);
+          window.history.replaceState({}, '', window.location.pathname);
+          return;
+        }
+
+        const meta = data.metadata ?? {};
+        const verifiedKes = Number(data.amountKes ?? 0);
+        const verifiedUsd =
+          typeof data.usdAmount === 'number'
+            ? data.usdAmount
+            : Math.round((verifiedKes / economyConfig.kesPerUsd) * 100) / 100;
+
+        if (data.alreadyCredited) {
+          setPaymentStatusBanner({
+            status: 'successful',
+            provider: 'paypal',
+            reference: data.reference || vybeRef || `PP_${orderId}`,
+            gatewayOrderId: orderId,
+            title: 'PayPal Payment Already Credited',
+            message:
+              'This PayPal order was already verified and credited. Duplicate credit blocked.',
+            coinsCredited: Number(data.purchasedVc ?? meta.coinsVc ?? 0),
+            bonusCredited: Number(data.bonusVc ?? meta.bonusVc ?? 0),
+            amountKes: verifiedKes,
+          });
+          showToast('Duplicate PayPal order ignored — coins already credited.', '🛡️');
+          await refreshServerWallet(fbUser);
+          window.history.replaceState({}, '', window.location.pathname);
+          return;
+        }
+
+        if (meta.kind === 'subscription' && meta.planId) {
+          const planId = meta.planId;
+          if (fbUser.emailVerified) {
+            await persistVerifiedPaystackPurchase({
+              uid: fbUser.uid,
+              txType: 'subscription',
+              amountVc: 0,
+              bonusVc: 0,
+              amountKes: verifiedKes,
+              usdAmount: verifiedUsd,
+              reference: data.reference || `PP_${orderId}`,
+              subscriptionTier: planId,
+              provider: 'paypal',
+            });
+          }
+          setUser((prev) => ({ ...prev, subscriptionTier: planId }));
+          setPaymentStatusBanner({
+            status: 'successful',
+            provider: 'paypal',
+            reference: data.reference || `PP_${orderId}`,
+            gatewayOrderId: orderId,
+            title: 'VIP Subscription Activated',
+            message: `PayPal confirmed your ${planId.toUpperCase()} plan.`,
+            amountKes: verifiedKes,
+          });
+          showToast(`PayPal subscription upgraded to ${planId.toUpperCase()}!`, '👑');
+        } else {
+          const coinsToCredit = Number(data.purchasedVc ?? meta.coinsVc ?? 0);
+          const bonusToCredit = Number(data.bonusVc ?? meta.bonusVc ?? 0);
+          if (fbUser.emailVerified) {
+            await persistVerifiedPaystackPurchase({
+              uid: fbUser.uid,
+              txType: 'coin_purchase',
+              amountVc: coinsToCredit,
+              bonusVc: bonusToCredit,
+              amountKes: verifiedKes,
+              usdAmount: verifiedUsd,
+              reference: data.reference || `PP_${orderId}`,
+              provider: 'paypal',
+            });
+          }
+          setPaymentStatusBanner({
+            status: 'successful',
+            provider: 'paypal',
+            reference: data.reference || `PP_${orderId}`,
+            gatewayOrderId: orderId,
+            title: 'PayPal Payment Confirmed!',
+            message: `${coinsToCredit.toLocaleString()} Paid Coins${
+              bonusToCredit > 0 ? ` + ${bonusToCredit.toLocaleString()} Bonus Coins` : ''
+            } credited to your wallet.`,
+            coinsCredited: coinsToCredit,
+            bonusCredited: bonusToCredit,
+            amountKes: verifiedKes,
+          });
+          showToast(
+            `PayPal verified +${coinsToCredit.toLocaleString()} VC${
+              bonusToCredit > 0 ? ` (+${bonusToCredit.toLocaleString()} Bonus VC)` : ''
+            } added!`,
+            '🪙'
+          );
+        }
+
+        await refreshServerWallet(fbUser);
+        window.history.replaceState({}, '', window.location.pathname);
+      } catch {
+        setPaymentStatusBanner({
+          status: 'pending',
+          provider: 'paypal',
+          reference: vybeRef,
+          gatewayOrderId: orderId,
+          title: 'PayPal Verification Interrupted',
+          message:
+            'Network hiccup while verifying PayPal capture. Tap Retry Verification to confirm.',
+        });
+        showToast('Unable to verify PayPal transaction.', '⚠️');
+      }
+    })();
+  }, [authInitialized, fbUser, economyConfig.kesPerUsd, showToast, refreshServerWallet]);
+
+  const handleRetryPaymentVerification = useCallback(
+    async (reference: string) => {
+      if (!fbUser || !reference) return;
+      const currentProvider = paymentStatusBanner?.provider || 'paystack';
+      setPaymentStatusBanner({
+        status: 'verifying',
+        provider: currentProvider,
+        reference,
+        title: 'Re-Checking Payment Status',
+        message: `Querying gateway status for ${reference}...`,
+      });
+      try {
+        const token = await fbUser.getIdToken();
+        const res = await fetch(
+          `/api/payments/verify-retry/${encodeURIComponent(reference)}`,
+          {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${token}` },
+          }
+        );
+        const rawText = await res.text();
+        let data: {
+          verified?: boolean;
+          alreadyCredited?: boolean;
+          status?: 'pending' | 'successful' | 'failed' | 'cancelled';
+          paymentStatus?: 'pending' | 'successful' | 'failed' | 'cancelled';
+          provider?: 'paystack' | 'paypal';
+          amountKes?: number;
+          purchasedVc?: number;
+          bonusVc?: number;
+          reference?: string;
+          message?: string;
+          error?: string;
+        } = {};
+        try {
+          data = rawText ? (JSON.parse(rawText) as typeof data) : {};
+        } catch {
+          data = { error: `Unexpected verification response (HTTP ${res.status}).` };
+        }
+        const resolvedStatus = data.paymentStatus || data.status;
+        if (res.status === 202 || resolvedStatus === 'pending') {
+          setPaymentStatusBanner({
+            status: 'pending',
+            provider: data.provider || currentProvider,
+            reference: data.reference || reference,
+            title: 'Still Pending Confirmation',
+            message:
+              data.error ||
+              data.message ||
+              'Gateway reports this transaction is still pending. Try again shortly.',
+          });
+        } else if (res.ok && data.verified) {
+          setPaymentStatusBanner({
+            status: 'successful',
+            provider: data.provider || currentProvider,
+            reference: data.reference || reference,
+            title: data.alreadyCredited ? 'Payment Already Credited' : 'Payment Verified!',
+            message: data.alreadyCredited
+              ? 'Coins for this transaction are already in your wallet.'
+              : `${(data.purchasedVc ?? 0).toLocaleString()} Paid Coins${
+                  (data.bonusVc ?? 0) > 0
+                    ? ` + ${(data.bonusVc ?? 0).toLocaleString()} Bonus Coins`
+                    : ''
+                } credited!`,
+            coinsCredited: data.purchasedVc,
+            bonusCredited: data.bonusVc,
+            amountKes: data.amountKes,
+          });
+          showToast('Payment verified and wallet synced!', '✅');
+        } else {
+          setPaymentStatusBanner({
+            status: resolvedStatus === 'cancelled' ? 'cancelled' : 'failed',
+            provider: data.provider || currentProvider,
+            reference: data.reference || reference,
+            title: resolvedStatus === 'cancelled' ? 'Payment Cancelled' : 'Payment Failed',
+            message: data.error || 'Payment was not completed. No coins credited.',
+          });
+        }
+        await refreshServerWallet(fbUser);
+      } catch {
+        setPaymentStatusBanner({
+          status: 'pending',
+          provider: currentProvider,
+          reference,
+          title: 'Retry Failed',
+          message: 'Unable to reach verification server. Please try again.',
+        });
+      }
+    },
+    [fbUser, paymentStatusBanner?.provider, refreshServerWallet, showToast]
+  );
+
+  // 4. Real-time WebSocket Connection (/ws) for Live Streams & Chat
+  useEffect(() => {
+    let closedByCleanup = false;
+    let reconnectTimer: number | null = null;
+
+    const connectWs = () => {
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const socket = new WebSocket(`${proto}//${window.location.host}/ws`);
+      wsRef.current = socket;
+
+      socket.onopen = () => {
+        setWsSocket(socket);
+        socket.send(
+          JSON.stringify({
+            type: 'room:join',
+            roomId: 'global-live',
+          })
+        );
+      };
+
+      socket.onmessage = (event) => {
+        try {
+          const msg = JSON.parse(event.data) as {
+            type?: string;
+            viewerCount?: number;
+            payload?: Record<string, unknown>;
+          };
+
+          if (msg.type === 'live:presence' && typeof msg.viewerCount === 'number') {
+            setLiveViewerCount(Math.max(1, msg.viewerCount));
+          } else if (msg.type === 'live:comment' && msg.payload) {
+            const sender = String(msg.payload.user || '@viewer');
+            const text = String(msg.payload.text || '');
+            if (!text) return;
+            setLiveMessages((prev) => [
+              ...prev.slice(-30),
+              {
+                id: `ws-cmt-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+                user: sender,
+                text,
+              },
+            ]);
+          } else if (msg.type === 'gift:delivered' && msg.payload) {
+            if (!giftsVisibleRef.current) return;
+            const eventId = String(msg.payload.id || '');
+            const clientReqId = String(msg.payload.clientRequestId || '');
+            if (
+              (eventId && processedGiftIdsRef.current.has(eventId)) ||
+              (clientReqId && processedGiftIdsRef.current.has(clientReqId))
+            ) {
+              return;
+            }
+            if (eventId) processedGiftIdsRef.current.add(eventId);
+            if (clientReqId) processedGiftIdsRef.current.add(clientReqId);
+
+            const sender = String(msg.payload.senderHandle || '@supporter');
+            const recipientHandle = String(msg.payload.recipientHandle || '@creator');
+            const giftId = String(msg.payload.giftId || '');
+            const giftName = String(msg.payload.giftName || '3D Virtual Gift');
+            const emoji = String(msg.payload.emoji || '🎁');
+            const costVc = Number(msg.payload.totalVc ?? 0);
+            const quantity = Math.max(1, Number(msg.payload.quantity ?? 1));
+            const contextType = String(msg.payload.contextType || 'video');
+
+            if (contextType === 'live' && costVc > 0) {
+              setLiveDiamonds((d) => d + costVc);
+              setLiveMessages((prev) => [
+                ...prev.slice(-30),
+                {
+                  id: `ws-gift-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+                  user: sender,
+                  text: `sent ${quantity > 1 ? `${quantity}x ` : ''}${emoji} ${giftName}! (${costVc.toLocaleString()} VC)`,
+                  highlight: true,
+                },
+              ]);
+            }
+
+            if (
+              recipientHandle.toLowerCase() === userHandleRef.current.toLowerCase()
+            ) {
+              void refreshServerWallet(auth.currentUser, userHandleRef.current);
+              void refreshCreatorGiftDashboard(auth.currentUser);
+            }
+
+            const matchedGift = giftCatalogRef.current.find((g) => g.id === giftId);
+            const animLevel =
+              matchedGift?.animationLevel ??
+              ((Number(msg.payload.animationLevel) ||
+                (costVc >= 50000 ? 5 : costVc >= 5000 ? 4 : costVc >= 1000 ? 3 : 2)) as
+                | 1
+                | 2
+                | 3
+                | 4
+                | 5);
+            const animType =
+              matchedGift?.animationType ??
+              ((typeof msg.payload.animationType === 'string'
+                ? msg.payload.animationType
+                : animLevel >= 5
+                ? 'ultra_fullscreen'
+                : animLevel >= 4
+                ? 'cinematic'
+                : 'vip_effects') as GiftTier['animationType']);
+            const soundEff =
+              matchedGift?.soundEffect ??
+              ((typeof msg.payload.soundEffect === 'string'
+                ? msg.payload.soundEffect
+                : 'fanfare') as GiftTier['soundEffect']);
+            const model3dUrl =
+              (typeof msg.payload.model3dUrl === 'string' && msg.payload.model3dUrl) ||
+              matchedGift?.model3dUrl;
+            const duration = animLevel >= 4 ? 4600 : 3600;
+
+            vybeSoundEngine.playGiftEffect(soundEff);
+            enqueueCelebration({
+              id: `delivered-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              emoji,
+              title: matchedGift?.name || giftName,
+              sub: `${costVc.toLocaleString()} VC 3D Gift`,
+              senderHandle: sender,
+              recipientHandle,
+              rarity: matchedGift?.rarity ?? ((msg.payload.rarity as GiftTier['rarity']) || 'VIP'),
+              animationType: animType,
+              animationLevel: animLevel,
+              quantity,
+              artworkUrl:
+                (typeof msg.payload.artworkUrl === 'string' && msg.payload.artworkUrl) ||
+                matchedGift?.artworkUrl,
+              model3dUrl,
+              category:
+                matchedGift?.category ||
+                String(msg.payload.category || 'Royal Collection'),
+              durationMs: duration,
+            });
+          } else if (msg.type === 'live:gift' && msg.payload) {
+            if (!giftsVisibleRef.current) return;
+            const clientReqId = String(msg.payload.clientRequestId || '');
+            if (clientReqId && processedGiftIdsRef.current.has(clientReqId)) return;
+            if (clientReqId) processedGiftIdsRef.current.add(clientReqId);
+
+            const sender = String(msg.payload.user || '@supporter');
+            const senderClientId = String(msg.payload.senderClientId || '');
+            const recipientHandle = String(msg.payload.recipientHandle || '@creator');
+            const giftId = String(msg.payload.giftId || '');
+            const giftName = String(msg.payload.giftName || 'Gift');
+            const emoji = String(msg.payload.emoji || '🎁');
+            const costVc = Number(msg.payload.costVc ?? 0);
+            const quantity = Math.max(1, Number(msg.payload.quantity ?? 1));
+
+            // Avoid double-applying diamonds/chat/3D overlay on the sender's own tab
+            if (senderClientId !== clientSessionIdRef.current) {
+              if (costVc > 0) {
+                setLiveDiamonds((d) => d + costVc);
+              }
+              setLiveMessages((prev) => [
+                ...prev.slice(-30),
+                {
+                  id: `ws-gift-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+                  user: sender,
+                  text: `sent ${emoji} ${giftName}! (${costVc.toLocaleString()} VC)`,
+                  highlight: true,
+                },
+              ]);
+
+              const matchedGift = giftCatalogRef.current.find((g) => g.id === giftId);
+              const animLevel =
+                matchedGift?.animationLevel ??
+                ((Number(msg.payload.animationLevel) || (costVc >= 5000 ? 5 : costVc >= 1000 ? 4 : costVc >= 200 ? 3 : 2)) as
+                  | 1
+                  | 2
+                  | 3
+                  | 4
+                  | 5);
+              const animType =
+                matchedGift?.animationType ??
+                ((typeof msg.payload.animationType === 'string'
+                  ? msg.payload.animationType
+                  : animLevel >= 5
+                  ? 'ultra_fullscreen'
+                  : animLevel >= 4
+                  ? 'cinematic'
+                  : 'vip_effects') as GiftTier['animationType']);
+              const soundEff =
+                matchedGift?.soundEffect ??
+                ((typeof msg.payload.soundEffect === 'string'
+                  ? msg.payload.soundEffect
+                  : 'fanfare') as GiftTier['soundEffect']);
+              const duration = animLevel >= 4 ? 4600 : 3600;
+
+              vybeSoundEngine.playGiftEffect(soundEff);
+              enqueueCelebration({
+                id: `recv-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                emoji,
+                title: matchedGift?.name || giftName,
+                sub: `${costVc.toLocaleString()} VC Live Gift`,
+                senderHandle: sender,
+                recipientHandle,
+                rarity: matchedGift?.rarity ?? ((msg.payload.rarity as GiftTier['rarity']) || 'VIP'),
+                animationType: animType,
+                animationLevel: animLevel,
+                quantity,
+                artworkUrl: matchedGift?.artworkUrl,
+                model3dUrl: matchedGift?.model3dUrl,
+                category: matchedGift?.category || String(msg.payload.category || 'Royal Collection'),
+                durationMs: duration,
+              });
+            }
+          } else if (msg.type === 'live:start' && msg.payload) {
+            const hostHandle = String(msg.payload.hostHandle || '@creator');
+            const streamTitle = String(msg.payload.title || 'Live Creator Broadcast');
+            setLiveBroadcast({
+              id: String(msg.payload.streamId || `live_${Date.now()}`),
+              hostHandle,
+              hostInitials: String(
+                msg.payload.hostInitials || hostHandle.replace('@', '').slice(0, 2).toUpperCase()
+              ),
+              title: streamTitle,
+              category: String(msg.payload.category || 'Music'),
+              allowGifts: Boolean(msg.payload.allowGifts ?? true),
+              isActive: true,
+            });
+            setLiveDiamonds(0);
+            setLiveMessages((prev) => [
+              ...prev.slice(-25),
+              {
+                id: `ws-live-start-${Date.now()}`,
+                user: hostHandle,
+                text: `is now LIVE: ${String(msg.payload?.title || 'Creator Stream')}`,
+              },
+            ]);
+            const sysText = `${hostHandle} just went LIVE: ${streamTitle}`;
+            setNotifications((prev) => [
+              {
+                id: Date.now(),
+                text: sysText,
+                time: 'Just now',
+                unread: true,
+                category: 'system',
+              },
+              ...prev,
+            ]);
+            pushSystemOsNotification('VYBE CONNECT · Live Alert', sysText);
+          } else if (msg.type === 'system:notification' && msg.payload) {
+            const sysText = String(msg.payload.text || 'New system update on VYBE CONNECT');
+            setNotifications((prev) => [
+              {
+                id: Date.now() + 1,
+                text: sysText,
+                time: 'Just now',
+                unread: true,
+                category: 'system',
+              },
+              ...prev,
+            ]);
+            pushSystemOsNotification('VYBE CONNECT · System Alert', sysText);
+          } else if (msg.type === 'live:end') {
+            setLiveBroadcast(DEFAULT_LIVE_BROADCAST);
+          } else if (msg.type === 'live:system' && msg.payload) {
+            const sysMsg = String(msg.payload.message || '');
+            if (sysMsg) showToast(sysMsg, '🛡️');
+          } else if (msg.type === 'live:moderate' && msg.payload) {
+            const action = String(msg.payload.action || '');
+            const targetHandle = String(msg.payload.targetHandle || '').toLowerCase();
+            if (action === 'kick' && targetHandle && targetHandle === userHandleRef.current.toLowerCase()) {
+              setFeedMode('foryou');
+              showToast('You were removed from the current live room by the host.', '🛡️');
+            }
+          }
+        } catch {
+          // Ignore malformed WS events
+        }
+      };
+
+      socket.onclose = () => {
+        setWsSocket((prev) => (prev === socket ? null : prev));
+        if (!closedByCleanup) {
+          reconnectTimer = window.setTimeout(connectWs, 3500);
+        }
+      };
+    };
+
+    connectWs();
+    return () => {
+      closedByCleanup = true;
+      if (reconnectTimer) window.clearTimeout(reconnectTimer);
+      wsRef.current?.close();
+      setWsSocket(null);
+    };
+  }, [pushSystemOsNotification, showToast]);
+
+  // 5. Web Audio Synth Engine & Uploaded Phone Music Sync
+  const activePost = useMemo(
+    () => posts.find((p) => p.id === activePostId) ?? posts[0],
+    [posts, activePostId]
+  );
+
+  useEffect(() => {
+    const audioEl = phoneAudioRef.current;
+    const matchedStoredSound = storedSounds.find(
+      (s) => s.label === activePost?.sound || s.title === activePost?.sound
+    );
+    const resolvedAudioUrl = activePhoneAudioUrl || matchedStoredSound?.audioUrl || null;
+
+    if (resolvedAudioUrl && audioEl) {
+      vybeSoundEngine.stop();
+      if (audioEl.src !== resolvedAudioUrl && !audioEl.src.endsWith(resolvedAudioUrl)) {
+        audioEl.src = resolvedAudioUrl;
+      }
+      if (soundEnabled) {
+        void audioEl.play().catch(() => {
+          // Playback waiting for user gesture
+        });
+      } else {
+        audioEl.pause();
+      }
+      return;
+    }
+
+    if (audioEl) {
+      audioEl.pause();
+    }
+
+    if (soundEnabled && activeSection === 'home') {
+      const themeIdx = feedMode === 'live' ? 1 : activePost?.themeIndex ?? 0;
+      vybeSoundEngine.start(themeIdx);
+      vybeSoundEngine.setTheme(themeIdx);
+    } else {
+      vybeSoundEngine.stop();
+    }
+  }, [
+    soundEnabled,
+    activeSection,
+    feedMode,
+    activePost?.themeIndex,
+    activePost?.sound,
+    activePhoneAudioUrl,
+    storedSounds,
+  ]);
+
+  useEffect(() => {
+    return () => vybeSoundEngine.stop();
+  }, []);
+
+  // 5b. Track active video watch time in minutes while watching Home Feed
+  useEffect(() => {
+    if (activeSection !== 'home' || feedMode === 'live' || !activePostId) return;
+    const timer = window.setInterval(() => {
+      setPosts((prev) =>
+        prev.map((p) =>
+          p.id === activePostId
+            ? { ...p, watchTimeMinutes: (p.watchTimeMinutes ?? 0) + 0.25 }
+            : p
+        )
+      );
+    }, 15000);
+    return () => window.clearInterval(timer);
+  }, [activeSection, feedMode, activePostId]);
+
+  const handleTrackWatchSeconds = useCallback((postId: string, seconds: number) => {
+    if (!postId || seconds <= 0) return;
+    setPosts((prev) =>
+      prev.map((p) =>
+        p.id === postId
+          ? {
+              ...p,
+              watchTimeMinutes: Math.round(((p.watchTimeMinutes ?? 0) + seconds / 60) * 100) / 100,
+              watchTimeScore: Math.min(100, Math.round((p.watchTimeScore ?? 80) + seconds * 0.2)),
+            }
+          : p
+      )
+    );
+  }, []);
+
+  const handleRegisterView = useCallback(
+    (postId: string) => {
+      if (!postId) return;
+      setPosts((prev) =>
+        prev.map((p) => {
+          if (p.id !== postId) return p;
+          const nextViews = (p.views ?? 0) + 1;
+          if (fbUser?.emailVerified) {
+            void updateVideoMetricsIfRemote(postId, { viewsCount: nextViews });
+          }
+          return { ...p, views: nextViews };
+        })
+      );
+      void fetch(`/api/social/posts/${encodeURIComponent(postId)}/interact`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'view' }),
+      }).catch(() => {
+        // Seed posts may not live on server store
+      });
+    },
+    [fbUser]
+  );
+
+  const handleToggleFavoriteGift = useCallback((giftId: string) => {
+    setFavoriteGiftIds((prev) => {
+      const next = prev.includes(giftId)
+        ? prev.filter((id) => id !== giftId)
+        : [giftId, ...prev];
+      try {
+        localStorage.setItem('vybe_favorite_gifts', JSON.stringify(next));
+      } catch {
+        // ignore storage quota errors
+      }
+      return next;
+    });
+  }, []);
+
+  const formatFirebaseAuthError = (err: unknown): string => {
+    const code =
+      typeof err === 'object' && err !== null && 'code' in err
+        ? String((err as { code?: unknown }).code || '')
+        : '';
+    if (code === 'auth/operation-not-allowed') {
+      return 'Email/Password sign-in is disabled on Firebase project gen-lang-client-0003053036. Enable it in Firebase Console → Authentication → Sign-in method → Email/Password.';
+    }
+    if (code === 'auth/email-already-in-use') {
+      return 'An account with this email already exists. Switch to Sign In.';
+    }
+    if (
+      code === 'auth/invalid-credential' ||
+      code === 'auth/wrong-password' ||
+      code === 'auth/user-not-found'
+    ) {
+      return 'Incorrect email or password. Try again or use Reset.';
+    }
+    if (code === 'auth/invalid-email') {
+      return 'Please enter a valid email address.';
+    }
+    if (code === 'auth/weak-password') {
+      return 'Password must be at least 6 characters long.';
+    }
+    if (code === 'auth/too-many-requests') {
+      return 'Too many attempts. Please wait a moment and try again.';
+    }
+    return err instanceof Error ? err.message : 'Unable to authenticate right now.';
+  };
+
+  // Auth Actions
+  const handlePhoneEmailAuth = async (emailHint?: string) => {
+    setAuthLoading(true);
+    setAuthError(null);
+    try {
+      const provider = createPhoneEmailAuthProvider(emailHint);
+      await signInWithPopup(auth, provider);
+      try {
+        localStorage.setItem('vybe_terms_accepted_v1', 'true');
+      } catch {
+        // ignore storage restrictions
+      }
+      setUser((prev) => ({ ...prev, ageVerified: true }));
+      setAuthModalOpen(false);
+      showToast('Signed in to VYBE CONNECT!', '🎉');
+    } catch (err) {
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code?: unknown }).code || '')
+          : '';
+      if (code === 'auth/popup-closed-by-user') {
+        setAuthError('Email selection was cancelled. Tap the button again to choose your email.');
+      } else if (code === 'auth/popup-blocked') {
+        setAuthError('Browser blocked the email selector popup. Please allow popups for this site and try again.');
+      } else {
+        setAuthError(formatFirebaseAuthError(err));
+      }
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleEmailAuth = async (email: string, password: string) => {
+    setAuthLoading(true);
+    setAuthError(null);
+    try {
+      await signInWithEmailAndPassword(auth, email, password);
+      try {
+        localStorage.setItem('vybe_terms_accepted_v1', 'true');
+      } catch {
+        // ignore storage restrictions
+      }
+      setUser((prev) => ({ ...prev, ageVerified: true }));
+      setAuthModalOpen(false);
+      showToast('Welcome back to VYBE CONNECT!', '🎉');
+    } catch (err) {
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code?: unknown }).code || '')
+          : '';
+      if (code === 'auth/user-not-found' || code === 'auth/invalid-credential') {
+        try {
+          const cred = await createUserWithEmailAndPassword(auth, email, password);
+          try {
+            await sendEmailVerification(cred.user);
+          } catch {
+            // Non-fatal if verification email throttled
+          }
+          try {
+            localStorage.setItem('vybe_terms_accepted_v1', 'true');
+          } catch {
+            // ignore storage restrictions
+          }
+          setUser((prev) => ({ ...prev, ageVerified: true }));
+          setAuthModalOpen(false);
+          showToast(
+            'Account created! Check your inbox to verify your email for full cloud sync.',
+            '✉️'
+          );
+          return;
+        } catch (signupErr) {
+          const signupCode =
+            typeof signupErr === 'object' && signupErr !== null && 'code' in signupErr
+              ? String((signupErr as { code?: unknown }).code || '')
+              : '';
+          if (signupCode === 'auth/email-already-in-use') {
+            setAuthError('Incorrect email or password.');
+          } else {
+            setAuthError(formatFirebaseAuthError(signupErr));
+          }
+          return;
+        }
+      }
+      setAuthError(formatFirebaseAuthError(err));
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleSignOut = async () => {
+    clearWorkspaceAccessToken();
+    setBiometricStatus(DEFAULT_BIOMETRIC_STATUS);
+    setLoginBiometricUnlocked(false);
+    setBiometricSetupOpen(false);
+    setGuestViewingLegal(false);
+    await signOut(auth);
+    showToast('Signed out safely', '👋');
+  };
+
+  // Paystack & PayPal Checkout Starter (Strict backend verification, zero fake credits)
+  const handleStartCheckout = async (
+    packageId: string,
+    kind: 'coin_package' | 'subscription',
+    provider: 'paystack' | 'paypal' = 'paystack',
+    options?: { customAmountUsd?: number; customAmountKes?: number }
+  ) => {
+    if (!fbUser) {
+      setTopUpOpen(false);
+      setAuthModalOpen(true);
+      showToast(
+        `Please sign in first to proceed with ${
+          provider === 'paypal' ? 'PayPal' : 'Paystack'
+        } checkout.`,
+        '🔐'
+      );
+      return;
+    }
+
+    setCheckoutLoading(true);
+    try {
+      const token = await fbUser.getIdToken();
+      let biometricProof: string | null = null;
+      if (biometricStatus.enabled && biometricStatus.protectDeposit) {
+        biometricProof = await requestBiometricProof(
+          'deposit',
+          'Authorize Wallet Deposit',
+          `Confirm biometrics or Security PIN before launching ${
+            provider === 'paypal' ? 'PayPal' : 'Paystack'
+          } checkout.`
+        );
+        if (!biometricProof) {
+          showToast('Deposit cancelled — biometric confirmation required.', '🛡️');
+          return;
+        }
+      }
+
+      const checkoutBody = {
+        packageId,
+        kind,
+        ...(options?.customAmountUsd !== undefined
+          ? { customAmountUsd: options.customAmountUsd }
+          : {}),
+        ...(options?.customAmountKes !== undefined
+          ? { customAmountKes: options.customAmountKes }
+          : {}),
+      };
+
+      const runCheckoutRequest = async (proofToken: string | null) => {
+        const endpoint =
+          provider === 'paypal'
+            ? '/api/payments/paypal/initialize'
+            : '/api/payments/paystack/initialize';
+        const res = await fetch(endpoint, {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: {
+            Accept: 'application/json',
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+            ...(proofToken ? { 'X-Biometric-Proof': proofToken } : {}),
+          },
+          body: JSON.stringify(checkoutBody),
+        });
+        const rawText = await res.text();
+        const contentType = res.headers.get('content-type') || '';
+        let data: {
+          success?: boolean;
+          orderId?: string;
+          approvalUrl?: string;
+          approveUrl?: string;
+          authorizationUrl?: string;
+          authorization_url?: string;
+          reference?: string;
+          error?: string;
+          code?: string;
+        } = {};
+        try {
+          data = rawText ? (JSON.parse(rawText) as typeof data) : {};
+        } catch {
+          const looksLikeHtml =
+            contentType.includes('text/html') || /^\s*</.test(rawText);
+          const titleMatch = rawText.match(/<title>([^<]{1,80})<\/title>/i);
+          const pageTitle = titleMatch?.[1]?.trim();
+          data = {
+            success: false,
+            error: looksLikeHtml
+              ? res.url.includes('__cookie_check') || res.url.includes('applet-auth-bridge')
+                ? 'Preview session cookie expired before reaching the backend. Please reload the page and try PayPal again.'
+                : `Checkout endpoint returned HTML (${pageTitle || 'unexpected page'}, HTTP ${res.status}). Refresh the page or verify backend configuration.`
+              : `Unexpected server response (HTTP ${res.status}) while initializing checkout.`,
+          };
+        }
+        return { res, data };
+      };
+
+      let { res, data } = await runCheckoutRequest(biometricProof);
+      if ((res.status === 403 || res.status === 428) && data.code === 'BIOMETRIC_REQUIRED') {
+        const latestBio = await fetchBiometricStatus(token);
+        setBiometricStatus(latestBio);
+        const retryProof = await requestBiometricProof(
+          'deposit',
+          'Authorize Wallet Deposit',
+          `Biometric confirmation is required by your security settings before ${
+            provider === 'paypal' ? 'PayPal' : 'Paystack'
+          } checkout.`
+        );
+        if (!retryProof) {
+          showToast('Deposit cancelled — biometric confirmation required.', '🛡️');
+          return;
+        }
+        ({ res, data } = await runCheckoutRequest(retryProof));
+      }
+
+      const redirectUrl =
+        provider === 'paypal'
+          ? data.approvalUrl || data.approveUrl
+          : data.authorization_url || data.authorizationUrl;
+      let hasValidRedirect = Boolean(redirectUrl && /^https:\/\//i.test(redirectUrl));
+      if (hasValidRedirect && redirectUrl && provider === 'paypal') {
+        try {
+          const parsedHost = new URL(redirectUrl).hostname.toLowerCase();
+          hasValidRedirect =
+            parsedHost === 'paypal.com' || parsedHost.endsWith('.paypal.com');
+        } catch {
+          hasValidRedirect = false;
+        }
+      }
+      if (
+        !res.ok ||
+        (provider === 'paypal' && data.success === false) ||
+        !hasValidRedirect ||
+        !redirectUrl
+      ) {
+        const errMsg =
+          data.error ||
+          (provider === 'paypal'
+            ? 'PayPal checkout is temporarily unavailable. Check credentials or use Paystack.'
+            : 'Paystack checkout is temporarily unavailable. Check credentials or use PayPal.');
+        setPaymentStatusBanner({
+          status: 'failed',
+          provider,
+          reference: data.reference,
+          title: `${provider === 'paypal' ? 'PayPal' : 'Paystack'} Initialization Failed`,
+          message: errMsg,
+        });
+        showToast(errMsg, '💳');
+        await refreshServerWallet(fbUser);
+        return;
+      }
+
+      if (provider === 'paypal' && window.top && window.top !== window.self) {
+        try {
+          window.top.location.href = redirectUrl;
+          return;
+        } catch {
+          // Fall back to current frame navigation when top-frame access is restricted
+        }
+      }
+      window.location.href = redirectUrl;
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : 'Network error';
+      console.error(`[Checkout] ${provider} initialization error:`, reason);
+      const fallbackMsg = `Unable to initialize ${
+        provider === 'paypal' ? 'PayPal' : 'Paystack'
+      } checkout right now.`;
+      setPaymentStatusBanner({
+        status: 'failed',
+        provider,
+        title: `${provider === 'paypal' ? 'PayPal' : 'Paystack'} Initialization Failed`,
+        message: fallbackMsg,
+      });
+      showToast(fallbackMsg, '⚠️');
+    } finally {
+      setCheckoutLoading(false);
+    }
+  };
+
+  // Feed Interactions
+  const handleToggleLike = (postId: string) => {
+    let shouldSyncLike = false;
+    let deltaForOwnPost = 0;
+    setPosts((prev) =>
+      prev.map((p) => {
+        if (p.id !== postId) return p;
+        const nextLiked = !p.liked;
+        shouldSyncLike = nextLiked;
+        const delta = nextLiked ? 1 : -1;
+        if (p.isMine || (fbUser?.uid && p.authorUid === fbUser.uid)) {
+          deltaForOwnPost = delta;
+        }
+        const nextLikes = Math.max(0, p.likes + delta);
+        if (fbUser?.emailVerified) {
+          void updateVideoMetricsIfRemote(postId, { likesCount: nextLikes });
+        }
+        return { ...p, liked: nextLiked, likes: nextLikes };
+      })
+    );
+    if (deltaForOwnPost !== 0) {
+      setUser((prev) => {
+        const currentNumeric = Number(prev.likesCount);
+        if (!Number.isNaN(currentNumeric)) {
+          return {
+            ...prev,
+            likesCount: formatNumber(Math.max(0, currentNumeric + deltaForOwnPost)),
+          };
+        }
+        return prev;
+      });
+    }
+    if (shouldSyncLike) {
+      void fetch(`/api/social/posts/${encodeURIComponent(postId)}/interact`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'like' }),
+      }).catch(() => {
+        // ignore if seed post
+      });
+    }
+  };
+
+  const handleDoubleTapLike = (postId: string) => {
+    let shouldSyncLike = false;
+    let isOwnPost = false;
+    setPosts((prev) =>
+      prev.map((p) => {
+        if (p.id !== postId || p.liked) return p;
+        shouldSyncLike = true;
+        if (p.isMine || (fbUser?.uid && p.authorUid === fbUser.uid)) {
+          isOwnPost = true;
+        }
+        const nextLikes = p.likes + 1;
+        if (fbUser?.emailVerified) {
+          void updateVideoMetricsIfRemote(postId, { likesCount: nextLikes });
+        }
+        return { ...p, liked: true, likes: nextLikes };
+      })
+    );
+    if (isOwnPost) {
+      setUser((prev) => {
+        const currentNumeric = Number(prev.likesCount);
+        if (!Number.isNaN(currentNumeric)) {
+          return {
+            ...prev,
+            likesCount: formatNumber(Math.max(0, currentNumeric + 1)),
+          };
+        }
+        return prev;
+      });
+    }
+    if (shouldSyncLike) {
+      void fetch(`/api/social/posts/${encodeURIComponent(postId)}/interact`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'like' }),
+      }).catch(() => {
+        // ignore if seed post
+      });
+    }
+  };
+
+  const handleToggleSave = (postId: string) => {
+    setPosts((prev) =>
+      prev.map((p) => {
+        if (p.id !== postId) return p;
+        const nextSaved = !p.saved;
+        const nextSaves = p.saves + (nextSaved ? 1 : -1);
+        if (fbUser?.emailVerified) {
+          void updateVideoMetricsIfRemote(postId, { savesCount: nextSaves });
+        }
+        showToast(nextSaved ? 'Saved to Profile bookmarks' : 'Removed from Saved', '🔖');
+        return { ...p, saved: nextSaved, saves: nextSaves };
+      })
+    );
+  };
+
+  const handleToggleRepost = (postId: string) => {
+    let addedRepost = false;
+    setPosts((prev) => {
+      const nextPosts = prev.map((p) => {
+        if (p.id !== postId) return p;
+        const nextReposted = !p.reposted;
+        addedRepost = nextReposted;
+        const nextReposts = Math.max(0, (p.reposts ?? 0) + (nextReposted ? 1 : -1));
+        return { ...p, reposted: nextReposted, reposts: nextReposts };
+      });
+      try {
+        const ids = nextPosts.filter((p) => p.reposted).map((p) => p.id);
+        localStorage.setItem(
+          `vybe_reposted_v1_${fbUser?.uid || 'guest'}`,
+          JSON.stringify(ids)
+        );
+      } catch {
+        // ignore storage error
+      }
+      return nextPosts;
+    });
+    showToast(
+      addedRepost ? 'Reposted to your Profile' : 'Removed from Profile Reposts',
+      '🔁'
+    );
+    if (addedRepost) {
+      void fetch(`/api/social/posts/${encodeURIComponent(postId)}/interact`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'repost' }),
+      }).catch(() => {
+        // ignore if seed post
+      });
+    }
+  };
+
+  const handleToggleFollowByHandle = (rawHandle: string, explicitDesired?: boolean) => {
+    const cleanHandle = rawHandle.trim();
+    if (!cleanHandle) return;
+    const targetNorm = cleanHandle.toLowerCase();
+    const currentlyFollowed =
+      followedHandles.some((h) => h.toLowerCase() === targetNorm) ||
+      posts.some((p) => p.handle.toLowerCase() === targetNorm && p.followed);
+    const nextFollowed =
+      typeof explicitDesired === 'boolean' ? explicitDesired : !currentlyFollowed;
+    const delta = nextFollowed === currentlyFollowed ? 0 : nextFollowed ? 1 : -1;
+
+    setPosts((prev) =>
+      prev.map((p) =>
+        p.handle.toLowerCase() === targetNorm ? { ...p, followed: nextFollowed } : p
+      )
+    );
+    setFollowedHandles((prev) => {
+      const filtered = prev.filter((h) => h.toLowerCase() !== targetNorm);
+      return nextFollowed ? [...filtered, cleanHandle] : filtered;
+    });
+    if (delta !== 0) {
+      setUser((prev) => ({
+        ...prev,
+        followingCount: Math.max(0, (prev.followingCount || 0) + delta),
+      }));
+    }
+    showToast(
+      nextFollowed ? `Following ${cleanHandle}` : `Unfollowed ${cleanHandle}`,
+      nextFollowed ? '🔥' : '👋'
+    );
+    if (fbUser) {
+      void fbUser
+        .getIdToken()
+        .then((token) =>
+          fetch('/api/social/follows/toggle', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({
+              targetHandle: cleanHandle,
+              desiredFollowing: nextFollowed,
+            }),
+          })
+        )
+        .then(async (res) => {
+          if (!res.ok) return;
+          const payload = (await res.json()) as {
+            followedHandles?: string[];
+            followingCount?: number;
+          };
+          if (Array.isArray(payload.followedHandles)) {
+            setFollowedHandles(payload.followedHandles);
+            setUser((prev) => ({
+              ...prev,
+              followingCount: payload.followingCount ?? payload.followedHandles?.length ?? prev.followingCount,
+            }));
+          }
+        })
+        .catch(() => {
+          // keep optimistic state
+        });
+    }
+  };
+
+  const handleToggleFollow = (postId: string) => {
+    const target = posts.find((p) => p.id === postId);
+    if (!target) return;
+    handleToggleFollowByHandle(target.handle, !target.followed);
+  };
+
+  const handleSharePost = async (postId: string) => {
+    const post = posts.find((p) => p.id === postId);
+    if (!post) return;
+    const nextShares = post.shares + 1;
+    setPosts((prev) =>
+      prev.map((p) => (p.id === postId ? { ...p, shares: nextShares } : p))
+    );
+    if (fbUser?.emailVerified) {
+      void updateVideoMetricsIfRemote(postId, { sharesCount: nextShares });
+    }
+    const shareUrl = `${window.location.origin}/?v=${post.id}`;
+    if (navigator.share) {
+      try {
+        await navigator.share({
+          title: `VYBE CONNECT — ${post.handle}`,
+          text: post.caption,
+          url: shareUrl,
+        });
+        return;
+      } catch {
+        // Fallback to clipboard copy
+      }
+    }
+    await copyTextToClipboard(shareUrl);
+    showToast('Vybe link copied to clipboard!', '🔗');
+  };
+
+  const handleAddComment = (postId: string, text: string) => {
+    setPosts((prev) =>
+      prev.map((p) => {
+        if (p.id !== postId) return p;
+        const nextComments = [
+          {
+            id: `c-${Date.now()}`,
+            user: user.handle,
+            text,
+            time: 'Just now',
+          },
+          ...p.comments,
+        ];
+        if (fbUser?.emailVerified) {
+          void addCommentIfRemoteVideo(postId, fbUser.uid, user.handle, text);
+          void updateVideoMetricsIfRemote(postId, {
+            commentsCount: nextComments.length,
+          });
+        }
+        return { ...p, comments: nextComments };
+      })
+    );
+    void fetch(`/api/social/posts/${encodeURIComponent(postId)}/interact`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: 'comment',
+        userHandle: user.handle,
+        text,
+      }),
+    }).catch(() => {
+      // ignore if seed post
+    });
+  };
+
+  // Virtual Gifting (THE VYBE ANIMAL KINGDOM: Multi-qty, Bonus vs Paid, 70/30 Ledger, Anti-abuse)
+  const executeSendGift = async (
+    recipientHandle: string,
+    giftId: string,
+    isLive: boolean,
+    bypassConfirm = false,
+    options?: { quantity?: number; fundingSource?: GiftFundingSource }
+  ) => {
+    if (!economyConfig.giftsVisible && !isLive) return;
+    if (user.accountStatus === 'suspended') {
+      showToast('This account is suspended from sending virtual gifts.', '🛡️');
+      return;
+    }
+
+    const gift = giftCatalog.find((g) => g.id === giftId);
+    if (!gift || !gift.active) {
+      showToast('This virtual gift is currently unavailable.', '⚠️');
+      return;
+    }
+
+    const quantity = Math.max(1, Math.min(99, Math.floor(options?.quantity ?? 1)));
+    const fundingSource: GiftFundingSource =
+      options?.fundingSource === 'bonus' ? 'bonus' : 'purchased';
+    const totalCostVc = Math.round(gift.costVc * quantity);
+
+    const maxAllowedVc = Math.round(
+      (economyConfig.maxGiftUsd * economyConfig.kesPerUsd) /
+        Math.max(0.01, economyConfig.coinToKesRate)
+    );
+    if (gift.costVc < economyConfig.minGiftVc || gift.costVc > maxAllowedVc) {
+      showToast('Gift amount falls outside configured platform limits.', '⚠️');
+      return;
+    }
+
+    const availableSourceBalance =
+      fundingSource === 'bonus' ? wallet.bonusCoins ?? 0 : wallet.purchasedCoins;
+    if (availableSourceBalance < totalCostVc) {
+      setGiftTarget(null);
+      showToast(
+        fundingSource === 'bonus'
+          ? 'Insufficient Promotional Bonus Coins for this gift.'
+          : 'Insufficient Purchased Vybe Coins (VC). Top up via Paystack or PayPal.',
+        '🪙'
+      );
+      if (fundingSource === 'purchased') setTopUpOpen(true);
+      return;
+    }
+
+    if (dailySpentVc + totalCostVc > economyConfig.dailySpendingLimitVc) {
+      showToast('Daily gift spending safety limit reached. Try again later.', '🛡️');
+      return;
+    }
+    const monthlyLimit = economyConfig.monthlySpendingLimitVc ?? 10000000;
+    if (monthlySpentVc + totalCostVc > monthlyLimit) {
+      showToast('Monthly gift spending safety limit reached.', '🛡️');
+      return;
+    }
+
+    if (!bypassConfirm && totalCostVc >= economyConfig.highValueConfirmVc) {
+      setGiftTarget(null);
+      setConfirmGiftPending({
+        gift,
+        recipientHandle,
+        isLive,
+        quantity,
+        fundingSource,
+      });
+      return;
+    }
+
+    const split = calculateGiftCommission({
+      unitCostVc: gift.costVc,
+      quantity,
+      fundingSource,
+      config: economyConfig,
+    });
+    const val = formatGiftValuation(totalCostVc, economyConfig);
+
+    setGiftTarget(null);
+    setConfirmGiftPending(null);
+
+    const clientRequestId = `gift_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    processedGiftIdsRef.current.add(clientRequestId);
+    let txRef = `DEMO_${Date.now().toString().slice(-6)}`;
+    if (fbUser) {
+      // Authoritative backend gift validation, 70/30 credit, minor check, and leaderboard sync
+      try {
+        const token = await fbUser.getIdToken();
+        const srvRes = await fetch('/api/economy/gift/send', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            clientRequestId,
+            senderHandle: user.handle,
+            recipientHandle,
+            giftId: gift.id,
+            quantity,
+            fundingSource,
+            contextType: isLive ? 'live' : 'video',
+            contextId: isLive ? liveBroadcast.id : activePost?.id || 'profile',
+          }),
+        });
+        if (!srvRes.ok) {
+          const errJson = (await srvRes.json().catch(() => ({}))) as { error?: string };
+          showToast(errJson.error || 'Gift blocked by server validation.', '🛡️');
+          return;
+        }
+        const srvJson = (await srvRes.json().catch(() => ({}))) as {
+          senderWallet?: WalletState;
+          giftEvent?: { id?: string; reference?: string };
+        };
+        if (srvJson.giftEvent?.id) {
+          processedGiftIdsRef.current.add(srvJson.giftEvent.id);
+        }
+        if (srvJson.giftEvent?.reference) {
+          txRef = srvJson.giftEvent.reference;
+        }
+        if (srvJson.senderWallet) {
+          setWallet(srvJson.senderWallet);
+        }
+      } catch {
+        showToast('Unable to verify gift with server. Please check connection and retry.', '⚠️');
+        return;
+      }
+
+      if (fbUser.emailVerified) {
+        const persisted = await persistGiftEventAndWallet({
+          senderUid: fbUser.uid,
+          senderHandle: user.handle,
+          recipientHandle,
+          gift,
+          quantity,
+          fundingSource,
+          contextType: isLive ? 'live' : 'video',
+          contextId: isLive ? liveBroadcast.id : activePost?.id || 'profile',
+          config: economyConfig,
+        });
+
+        if (persisted.ok && persisted.wallet) {
+          setWallet(persisted.wallet);
+        }
+        if (persisted.reference) {
+          txRef = persisted.reference;
+        }
+      }
+      void refreshServerWallet(fbUser);
+      void refreshCreatorGiftDashboard(fbUser);
+    } else {
+      setWallet((prev) => ({
+        ...prev,
+        purchasedCoins:
+          fundingSource === 'purchased'
+            ? Math.max(0, prev.purchasedCoins - totalCostVc)
+            : prev.purchasedCoins,
+        bonusCoins:
+          fundingSource === 'bonus'
+            ? Math.max(0, (prev.bonusCoins ?? 0) - totalCostVc)
+            : prev.bonusCoins ?? 0,
+        giftSpendingVc:
+          fundingSource === 'purchased'
+            ? prev.giftSpendingVc + totalCostVc
+            : prev.giftSpendingVc,
+        bonusSpendingVc:
+          fundingSource === 'bonus'
+            ? (prev.bonusSpendingVc ?? 0) + totalCostVc
+            : prev.bonusSpendingVc ?? 0,
+      }));
+    }
+    setDailySpentVc((prev) => prev + totalCostVc);
+    setMonthlySpentVc((prev) => prev + totalCostVc);
+
+    const newTx: LedgerTransaction = {
+      id: `tx_${Date.now()}`,
+      txType: 'gift_sent',
+      amountVc: totalCostVc,
+      amountKes: split.grossKes,
+      usdAmount: split.usdValue,
+      creatorEarningsKes: split.creatorShareKes,
+      platformCommissionKes: split.platformShareKes,
+      fundingSource,
+      quantity,
+      recipientHandle,
+      reference: txRef,
+      provider: fundingSource === 'bonus' ? 'vybe_bonus_wallet' : 'vybe_wallet',
+      status: 'completed',
+      createdAt: 'Just now',
+      description: `Sent ${quantity}x ${gift.emoji} ${gift.name} to ${recipientHandle}${
+        fundingSource === 'bonus' ? ' (Bonus VC)' : ''
+      }`,
+    };
+    setTransactions((prev) => [newTx, ...prev]);
+
+    if (isLive) {
+      const nextDiamonds = liveDiamonds + totalCostVc;
+      setLiveDiamonds(nextDiamonds);
+      setLiveMessages((prev) => [
+        ...prev.slice(-30),
+        {
+          id: `gift-${Date.now()}`,
+          user: user.handle,
+          text: `sent ${quantity}x ${gift.emoji} ${gift.name}! (${totalCostVc.toLocaleString()} VC)`,
+          highlight: true,
+        },
+      ]);
+      if (wsRef.current?.readyState === WebSocket.OPEN) {
+        wsRef.current.send(
+          JSON.stringify({
+            type: 'live:gift',
+            roomId: 'global-live',
+            payload: {
+              clientRequestId,
+              senderClientId: clientSessionIdRef.current,
+              streamId: liveBroadcast.id,
+              recipientHandle,
+              user: user.handle,
+              giftId: gift.id,
+              giftName: gift.name,
+              emoji: gift.emoji,
+              quantity,
+              costVc: totalCostVc,
+              rarity: gift.rarity,
+              animationType: gift.animationType,
+              animationLevel: gift.animationLevel,
+              category: gift.category,
+              soundEffect: gift.soundEffect,
+              model3dUrl: gift.model3dUrl,
+            },
+          })
+        );
+      }
+      if (liveBroadcast.id !== 'global-live') {
+        void incrementLiveStreamGiftsIfRemote(
+          liveBroadcast.id,
+          nextDiamonds,
+          liveViewerCount
+        );
+      }
+    }
+
+    vybeSoundEngine.playGiftEffect(gift.soundEffect);
+    const duration = gift.animationLevel === 5 || gift.animationLevel === 4 ? 4600 : 3600;
+    enqueueCelebration({
+      id: `celeb-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      emoji: gift.emoji,
+      title: gift.name,
+      sub:
+        fundingSource === 'bonus'
+          ? `${totalCostVc.toLocaleString()} Bonus VC · Non-cashable promotional gift`
+          : `${totalCostVc.toLocaleString()} VC (${val.formattedUsd} USD) · Creator ${formatKesAmount(
+              split.creatorShareKes
+            )}`,
+      senderHandle: user.handle,
+      recipientHandle,
+      rarity: gift.rarity,
+      animationType: gift.animationType,
+      animationLevel: gift.animationLevel,
+      quantity,
+      artworkUrl: gift.artworkUrl,
+      model3dUrl: gift.model3dUrl,
+      category: gift.category,
+      durationMs: duration,
+    });
+  };
+
+  // Create Vybe
+  const handlePublishVybe = async ({
+    caption,
+    sound,
+    category,
+    themeIndex,
+    mediaUrl,
+    posterUrl,
+    mediaType,
+    asDraft,
+  }: {
+    caption: string;
+    sound: string;
+    category: string;
+    themeIndex: number;
+    mediaUrl?: string;
+    posterUrl?: string;
+    mediaType?: 'image' | 'video';
+    asDraft?: boolean;
+  }) => {
+    if (asDraft) {
+      setCreateModalOpen(false);
+      setCreatePrefillTag('');
+      showToast('Vybe draft saved locally in Studio', '💾');
+      return;
+    }
+
+    const hashtags = caption
+      .split(/\s+/)
+      .filter((w) => w.startsWith('#') && w.length > 1)
+      .slice(0, 6);
+
+    const newPost: VybePost = {
+      id: `v_${Date.now()}`,
+      authorUid: fbUser?.uid || user.uid,
+      authorName: user.name,
+      handle: user.handle,
+      avatarInitials: getInitials(user.name),
+      verified: user.verified,
+      followed: false,
+      isMine: true,
+      caption,
+      sound,
+      category,
+      hashtags: hashtags.length > 0 ? hashtags : ['#VybeConnect'],
+      mediaUrl,
+      posterUrl,
+      mediaType,
+      visualTag: `${category} · New Release`,
+      themeIndex,
+      likes: 1,
+      liked: true,
+      saved: false,
+      saves: 0,
+      shares: 0,
+      watchTimeScore: 90,
+      watchTimeMinutes: 1,
+      publishedAt: new Date().toISOString(),
+      status: 'published',
+      comments: [],
+    };
+
+    setPosts((prev) => [newPost, ...prev]);
+    setActivePostId(newPost.id);
+    setCreateModalOpen(false);
+    setCreatePrefillTag('');
+    setActiveSection('home');
+    setFeedMode('foryou');
+    showToast('Your Vybe is published to For You!', '🚀');
+
+    if (fbUser) {
+      if (fbUser.emailVerified) {
+        await publishVideoToFirestore(fbUser.uid, newPost);
+      }
+      try {
+        const token = await fbUser.getIdToken();
+        const safeMediaUrl =
+          newPost.mediaUrl &&
+          !newPost.mediaUrl.startsWith('blob:') &&
+          newPost.mediaUrl.length < 400_000
+            ? newPost.mediaUrl
+            : undefined;
+        const safePosterUrl =
+          newPost.posterUrl &&
+          !newPost.posterUrl.startsWith('blob:') &&
+          newPost.posterUrl.length < 250_000
+            ? newPost.posterUrl
+            : undefined;
+        await fetch('/api/social/posts', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            id: newPost.id,
+            authorHandle: newPost.handle,
+            authorName: newPost.authorName,
+            caption: newPost.caption,
+            sound: newPost.sound,
+            visualTag: newPost.visualTag,
+            themeIndex: newPost.themeIndex,
+            mediaUrl: safeMediaUrl,
+            posterUrl: safePosterUrl,
+            mediaType: newPost.mediaType,
+            category: newPost.category,
+            hashtags: newPost.hashtags,
+          }),
+        });
+      } catch {
+        // Firestore persistence already succeeded
+      }
+    }
+  };
+
+  const handleSpendDiscoverCoins = async (
+    costVc: number,
+    meta?: { callSeconds?: number; sessionId?: string }
+  ): Promise<boolean> => {
+    if (!fbUser) {
+      setAuthModalOpen(true);
+      showToast('Sign in and top up coins to use live Discovery video calls (5 VC/min).', '🔐');
+      return false;
+    }
+
+    const totalAvailable = wallet.purchasedCoins + (wallet.bonusCoins ?? 0);
+    if (totalAvailable < costVc) {
+      showToast(`Need ${costVc} VC to continue video call. Deposit coins in Wallet.`, '🪙');
+      return false;
+    }
+
+    try {
+      const token = await fbUser.getIdToken();
+      const res = await fetch('/api/economy/video-call/charge', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          costVc,
+          callSeconds: meta?.callSeconds ?? 0,
+          sessionId: meta?.sessionId,
+        }),
+      });
+      if (!res.ok) {
+        const errJson = (await res.json().catch(() => ({}))) as { error?: string };
+        showToast(errJson.error || 'Insufficient coins for Discovery video call.', '🪙');
+        return false;
+      }
+      const data = (await res.json()) as {
+        wallet?: WalletState;
+        reference?: string;
+        deductedVc?: number;
+      };
+      if (data.wallet) {
+        setWallet(data.wallet);
+      }
+      setTransactions((prev) => [
+        {
+          id: `vcall_${Date.now()}`,
+          txType: 'video_call',
+          amountVc: data.deductedVc ?? costVc,
+          amountKes: data.deductedVc ?? costVc,
+          usdAmount:
+            Math.round(((data.deductedVc ?? costVc) / Math.max(1, economyConfig.kesPerUsd)) * 100) /
+            100,
+          reference: data.reference || `VCALL_${Date.now()}`,
+          provider: 'vybe_wallet',
+          status: 'completed',
+          createdAt: 'Just now',
+          description: `Discovery Video Call (${costVc} VC · 5 VC/min)`,
+        },
+        ...prev,
+      ]);
+      return true;
+    } catch {
+      if (fbUser.emailVerified) {
+        const persisted = await spendDiscoverCoinsInFirestore({
+          uid: fbUser.uid,
+          costVc,
+        });
+        if (!persisted.ok) {
+          showToast(persisted.error || 'Insufficient coins for Discovery.', '🪙');
+          return false;
+        }
+        if (persisted.wallet) {
+          setWallet(persisted.wallet);
+        }
+        return true;
+      }
+      showToast('Unable to verify video call balance with server.', '⚠️');
+      return false;
+    }
+  };
+
+  // Match & Communities Handlers
+  const handleMatchConnect = async (candidateId: string) => {
+    if (!fbUser) {
+      setAuthModalOpen(true);
+      showToast('Sign in to send mutual connection requests.', '🔐');
+      return;
+    }
+    const target = matchCandidates.find((c) => c.id === candidateId);
+    if (!target) return;
+    const nextStatus = target.status === 'none' ? 'pending' : target.status;
+    setMatchCandidates((prev) =>
+      prev.map((c) => (c.id === candidateId ? { ...c, status: nextStatus } : c))
+    );
+    showToast(`Mutual connect request sent to ${target.handle}`, '🤝');
+    await upsertMatchInFirestore(fbUser.uid, target, nextStatus);
+  };
+
+  const handleMatchBlock = async (candidateId: string) => {
+    const target = matchCandidates.find((c) => c.id === candidateId);
+    if (!target) return;
+    setMatchCandidates((prev) =>
+      prev.map((c) => (c.id === candidateId ? { ...c, status: 'blocked' } : c))
+    );
+    showToast(`Blocked ${target.handle}`, '🛡️');
+    if (fbUser) {
+      await upsertMatchInFirestore(fbUser.uid, target, 'blocked');
+    }
+  };
+
+  const handleCreateCommunity = async (payload: {
+    name: string;
+    category: string;
+    description: string;
+    visibility: 'public' | 'private';
+  }) => {
+    const newComm: CommunityItem = {
+      id: `comm_${Date.now()}`,
+      name: payload.name,
+      category: payload.category,
+      description: payload.description,
+      visibility: payload.visibility,
+      membersCount: 1,
+      joined: true,
+      announcement: `Welcome to ${payload.name}! Keep conversations respectful.`,
+      posts: [],
+    };
+    setCommunities((prev) => [newComm, ...prev]);
+    showToast(`${payload.name} launched!`, '🌐');
+    if (fbUser) {
+      await createCommunityInFirestore(fbUser.uid, newComm);
+    }
+  };
+
+  const handleToggleCommunityJoin = (communityId: string) => {
+    setCommunities((prev) =>
+      prev.map((c) => {
+        if (c.id !== communityId) return c;
+        const nextJoined = !c.joined;
+        return {
+          ...c,
+          joined: nextJoined,
+          membersCount: c.membersCount + (nextJoined ? 1 : -1),
+        };
+      })
+    );
+  };
+
+  const handlePostInCommunity = (communityId: string, text: string) => {
+    setCommunities((prev) =>
+      prev.map((c) =>
+        c.id === communityId
+          ? {
+              ...c,
+              posts: [
+                ...c.posts,
+                {
+                  id: `cp_${Date.now()}`,
+                  author: user.handle,
+                  text,
+                  time: 'Just now',
+                },
+              ],
+            }
+          : c
+      )
+    );
+    showToast('Posted to community discussion', '💬');
+  };
+
+  // Inbox Handlers
+  const visibleNotifications = useMemo(
+    () =>
+      economyConfig.giftsVisible
+        ? notifications
+        : notifications.filter((n) => n.category !== 'gift'),
+    [notifications, economyConfig.giftsVisible]
+  );
+
+  const unreadNotificationsCount =
+    visibleNotifications.filter((n) => n.unread).length +
+    threads.filter((t) => t.unread).length;
+
+  const handleMarkAllRead = () => {
+    setNotifications((prev) => prev.map((n) => ({ ...n, unread: false })));
+    setThreads((prev) => prev.map((t) => ({ ...t, unread: false })));
+    showToast('All notifications marked as read', '✓');
+  };
+
+  const handleMarkThreadRead = (threadId: string) => {
+    setThreads((prev) =>
+      prev.map((t) => (t.id === threadId ? { ...t, unread: false } : t))
+    );
+  };
+
+  const handleSendDirectMessage = async (
+    threadId: string,
+    text: string,
+    messageType: DirectMessageItem['messageType'] = 'text'
+  ) => {
+    const thread = threads.find((t) => t.id === threadId);
+    if (!thread) return;
+
+    setThreads((prev) =>
+      prev.map((t) =>
+        t.id === threadId
+          ? {
+              ...t,
+              preview: text,
+              time: 'Just now',
+              unread: false,
+              needsWave: false,
+              messages: [
+                ...t.messages,
+                {
+                  id: `dm-${Date.now()}`,
+                  sender: user.handle,
+                  text,
+                  time: 'Just now',
+                  isMe: true,
+                  messageType,
+                },
+              ],
+            }
+          : t
+      )
+    );
+
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(
+        JSON.stringify({
+          type: 'chat:message',
+          roomId: threadId,
+          payload: { sender: user.handle, text, messageType },
+        })
+      );
+    }
+
+    if (fbUser) {
+      try {
+        const token = await fbUser.getIdToken();
+        await fetch('/api/social/messages', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            threadId,
+            senderHandle: user.handle,
+            recipientHandle: thread.handle,
+            text,
+          }),
+        });
+      } catch {
+        // Server DM fallback handled offline
+      }
+      if (fbUser.emailVerified) {
+        await sendMessageToFirestore({
+          senderUid: fbUser.uid,
+          threadId,
+          senderHandle: user.handle,
+          recipientHandle: thread.handle,
+          text,
+          messageType: messageType || 'text',
+        });
+      }
+    }
+  };
+
+  const handleDeleteThread = async (threadId: string) => {
+    setThreads((prev) => prev.filter((t) => t.id !== threadId));
+    showToast('Chat deleted from Inbox', '🗑️');
+    if (fbUser) {
+      await deleteThreadMessagesIfRemote(fbUser.uid, threadId);
+    }
+  };
+
+  const handleDeletePost = async (postId: string) => {
+    const target = posts.find((p) => p.id === postId);
+    if (target?.mediaUrl && target.mediaUrl.startsWith('blob:')) {
+      URL.revokeObjectURL(target.mediaUrl);
+    }
+    setPosts((prev) => {
+      const next = prev.filter((p) => p.id !== postId);
+      if (activePostId === postId) {
+        const nextPublished = next.find((p) => p.status === 'published');
+        setActivePostId(nextPublished?.id ?? '');
+      }
+      return next;
+    });
+    showToast('Uploaded content deleted', '🗑️');
+    if (fbUser) {
+      await deleteVideoIfRemote(postId);
+    }
+  };
+
+  // TikTok-Style Creator Monetization Actions (USD Income Without Changing Vybe Coin Scale)
+  const handleClaimCreatorRewards = async (): Promise<boolean> => {
+    if (!fbUser) {
+      setAuthModalOpen(true);
+      showToast('Sign in to claim Creator Rewards Program USD earnings.', '🔐');
+      return false;
+    }
+    try {
+      const token = await fbUser.getIdToken();
+      const clientTotalViews = posts.reduce((sum, p) => sum + (p.views ?? 0), 0);
+      const res = await fetch('/api/monetization/claim-rewards', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ clientTotalViews, handle: user.handle }),
+      });
+      const json = (await res.json()) as {
+        error?: string;
+        claimedUsd?: number;
+        claimedInternalUnits?: number;
+        overview?: MonetizationOverview;
+      };
+      if (!res.ok) {
+        showToast(json.error || 'No new qualified views ready to claim yet.', '📊');
+        return false;
+      }
+      if (json.overview) setMonetizationOverview(json.overview);
+      const deltaUnits =
+        json.claimedInternalUnits ??
+        usdToInternalUnit(json.claimedUsd ?? 0, economyConfig);
+      if (deltaUnits > 0) {
+        setWallet((prev) => ({
+          ...prev,
+          totalEarningsKes: (prev.totalEarningsKes ?? 0) + deltaUnits,
+          availableEarningsKes: prev.availableEarningsKes + deltaUnits,
+        }));
+      }
+      showToast(
+        `+${formatUsdAmount(json.claimedUsd ?? 0)} USD claimed from Creator Rewards!`,
+        '💵'
+      );
+      return true;
+    } catch {
+      showToast('Unable to claim Creator Rewards right now.', '⚠️');
+      return false;
+    }
+  };
+
+  const handlePromotePost = async (postId: string, tierId: string): Promise<boolean> => {
+    if (!fbUser) {
+      setAuthModalOpen(true);
+      showToast('Sign in to promote videos with Vybe Coins.', '🔐');
+      return false;
+    }
+    try {
+      const token = await fbUser.getIdToken();
+      const res = await fetch('/api/monetization/promote', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ postId, tierId }),
+      });
+      const json = (await res.json()) as {
+        error?: string;
+        costVc?: number;
+        estimatedViews?: number;
+        overview?: MonetizationOverview;
+      };
+      if (!res.ok) {
+        showToast(json.error || 'Could not launch video promotion.', '⚠️');
+        return false;
+      }
+      const spentVc = json.costVc ?? 0;
+      const boostViews = json.estimatedViews ?? 0;
+      if (spentVc > 0) {
+        setWallet((prev) => ({
+          ...prev,
+          purchasedCoins: Math.max(0, prev.purchasedCoins - spentVc),
+        }));
+      }
+      setPosts((prev) =>
+        prev.map((p) =>
+          p.id === postId
+            ? { ...p, isPromoted: true, promotedViewsBoost: (p.promotedViewsBoost ?? 0) + boostViews }
+            : p
+        )
+      );
+      if (json.overview) setMonetizationOverview(json.overview);
+      showToast(`Video Boost active! +${boostViews.toLocaleString()} estimated For You views.`, '🚀');
+      return true;
+    } catch {
+      showToast('Unable to promote video right now.', '⚠️');
+      return false;
+    }
+  };
+
+  const handleCreateShopItem = async (payload: {
+    title: string;
+    category: string;
+    priceUsd: number;
+    mediaEmoji: string;
+  }): Promise<boolean> => {
+    if (!fbUser) {
+      setAuthModalOpen(true);
+      showToast('Sign in to publish products in Creator Shop.', '🔐');
+      return false;
+    }
+    try {
+      const token = await fbUser.getIdToken();
+      const res = await fetch('/api/monetization/shop/create', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(payload),
+      });
+      const json = (await res.json()) as { error?: string; overview?: MonetizationOverview };
+      if (!res.ok) {
+        showToast(json.error || 'Unable to list shop product.', '⚠️');
+        return false;
+      }
+      if (json.overview) setMonetizationOverview(json.overview);
+      showToast(`Listed "${payload.title}" in Vybe Creator Shop!`, '🛍️');
+      return true;
+    } catch {
+      showToast('Unable to publish shop item right now.', '⚠️');
+      return false;
+    }
+  };
+
+  const handlePurchaseShopItem = async (itemId: string): Promise<boolean> => {
+    if (!fbUser) {
+      setAuthModalOpen(true);
+      showToast('Sign in to buy Creator Shop items with Vybe Coins.', '🔐');
+      return false;
+    }
+    try {
+      const token = await fbUser.getIdToken();
+      const res = await fetch('/api/monetization/shop/buy', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ itemId }),
+      });
+      const json = (await res.json()) as {
+        error?: string;
+        spentVc?: number;
+        itemTitle?: string;
+        overview?: MonetizationOverview;
+      };
+      if (!res.ok) {
+        showToast(json.error || 'Could not complete Creator Shop purchase.', '⚠️');
+        return false;
+      }
+      if (json.spentVc) {
+        setWallet((prev) => ({
+          ...prev,
+          purchasedCoins: Math.max(0, prev.purchasedCoins - (json.spentVc ?? 0)),
+        }));
+      }
+      if (json.overview) setMonetizationOverview(json.overview);
+      showToast(`Purchased "${json.itemTitle || 'Shop Item'}"! Creator received 80% USD share.`, '🛍️');
+      return true;
+    } catch {
+      showToast('Unable to purchase shop item right now.', '⚠️');
+      return false;
+    }
+  };
+
+  const handleSubscribeFanClub = async (creatorHandle: string): Promise<boolean> => {
+    if (!fbUser) {
+      setAuthModalOpen(true);
+      showToast('Sign in to join Creator Fan Clubs.', '🔐');
+      return false;
+    }
+    try {
+      const token = await fbUser.getIdToken();
+      const res = await fetch('/api/monetization/fan-subscribe', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ creatorHandle }),
+      });
+      const json = (await res.json()) as {
+        error?: string;
+        spentVc?: number;
+        overview?: MonetizationOverview;
+      };
+      if (!res.ok) {
+        showToast(json.error || 'Unable to join Fan Club.', '⚠️');
+        return false;
+      }
+      if (json.spentVc) {
+        setWallet((prev) => ({
+          ...prev,
+          purchasedCoins: Math.max(0, prev.purchasedCoins - (json.spentVc ?? 0)),
+        }));
+      }
+      if (json.overview) setMonetizationOverview(json.overview);
+      showToast(`Subscribed to ${creatorHandle} Fan Club ($3.99 USD/mo)!`, '👑');
+      return true;
+    } catch {
+      showToast('Unable to join Fan Club right now.', '⚠️');
+      return false;
+    }
+  };
+
+  const handleSubmitBrandDeal = async (campaignId: string, postId: string): Promise<boolean> => {
+    if (!fbUser) {
+      setAuthModalOpen(true);
+      showToast('Sign in to submit branded content deliverables.', '🔐');
+      return false;
+    }
+    try {
+      const token = await fbUser.getIdToken();
+      const res = await fetch('/api/monetization/brand-submit', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ campaignId, postId }),
+      });
+      const json = (await res.json()) as {
+        error?: string;
+        creatorNetUsd?: number;
+        creatorNetInternalUnits?: number;
+        overview?: MonetizationOverview;
+      };
+      if (!res.ok) {
+        showToast(json.error || 'Unable to submit brand campaign deliverable.', '⚠️');
+        return false;
+      }
+      if (json.overview) setMonetizationOverview(json.overview);
+      const deltaUnits =
+        json.creatorNetInternalUnits ??
+        usdToInternalUnit(json.creatorNetUsd ?? 0, economyConfig);
+      if (deltaUnits > 0) {
+        setWallet((prev) => ({
+          ...prev,
+          totalEarningsKes: (prev.totalEarningsKes ?? 0) + deltaUnits,
+          availableEarningsKes: prev.availableEarningsKes + deltaUnits,
+        }));
+      }
+      showToast(
+        `Brand deal approved! +${formatUsdAmount(json.creatorNetUsd ?? 0)} USD added to earnings.`,
+        '🤝'
+      );
+      return true;
+    } catch {
+      showToast('Unable to submit brand deal right now.', '⚠️');
+      return false;
+    }
+  };
+
+  const handleSubmitKyc = async (
+    payload: KycSubmitPayload
+  ): Promise<{ ok: boolean; error?: string }> => {
+    if (!fbUser) {
+      setAuthModalOpen(true);
+      showToast('Sign in to submit creator KYC verification.', '🔐');
+      return { ok: false, error: 'Sign in required.' };
+    }
+    try {
+      const token = await fbUser.getIdToken();
+      const res = await fetch('/api/creator/kyc', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(payload),
+      });
+      const json = (await res.json()) as { error?: string };
+      if (!res.ok) {
+        return { ok: false, error: json.error || 'KYC submission failed.' };
+      }
+      await refreshEarningsDashboard(fbUser);
+      showToast('KYC verification details submitted for compliance review', '🛡️');
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'Unable to reach KYC verification service.' };
+    }
+  };
+
+  const handleReconcileWithdrawal = async (reference: string) => {
+    if (!fbUser) return;
+    try {
+      const token = await fbUser.getIdToken();
+      const res = await fetch(`/api/payouts/reconcile/${encodeURIComponent(reference)}`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const json = (await res.json()) as {
+        reconciled?: boolean;
+        message?: string;
+        error?: string;
+        receipt?: WithdrawalRecord;
+      };
+      if (!res.ok) {
+        showToast(json.error || 'Payout reconciliation check failed.', '⚠️');
+        return;
+      }
+      if (json.receipt) {
+        showToast(
+          `Payout ${reference}: ${normalizeWithdrawalStatus(json.receipt.status).replace('_', ' ').toUpperCase()}`,
+          '🔄'
+        );
+      } else if (json.message) {
+        showToast(json.message, 'ℹ️');
+      }
+      await Promise.all([refreshServerWallet(fbUser), refreshEarningsDashboard(fbUser)]);
+    } catch {
+      showToast('Unable to reconcile payout right now.', '⚠️');
+    }
+  };
+
+  // Withdrawal Handler (KES primary — M-Pesa, Kenyan Bank & PayPal)
+  const handleRequestWithdrawal = async ({
+    amountKes,
+    amountUsd,
+    channel,
+    destination,
+    bankCode,
+    bankName,
+    accountName,
+    clientRequestId,
+  }: WithdrawalSubmitPayload): Promise<boolean> => {
+    if (!fbUser) {
+      setAuthModalOpen(true);
+      showToast('Sign in to submit creator withdrawal requests.', '🔐');
+      return false;
+    }
+
+    const effectiveKes = Math.round(amountKes * 100) / 100;
+    const effectiveUsd =
+      typeof amountUsd === 'number' && amountUsd > 0
+        ? Math.round(amountUsd * 100) / 100
+        : Math.round((effectiveKes / Math.max(1, economyConfig.kesPerUsd)) * 100) / 100;
+
+    if (effectiveKes > wallet.availableEarningsKes + 0.001) {
+      showToast(
+        'Insufficient available creator earnings (KES) for this withdrawal request.',
+        '⚠️'
+      );
+      return false;
+    }
+
+    let createdReceipt: WithdrawalRecord | null = null;
+    let serverWallet: WalletState | null = null;
+    let resolvedRef = `WD_${Date.now().toString().slice(-6)}`;
+    let resolvedDestination = destination.trim();
+    try {
+      const token = await fbUser.getIdToken();
+      let biometricProof: string | null = null;
+      if (biometricStatus.enabled && biometricStatus.protectWithdrawal) {
+        biometricProof = await requestBiometricProof(
+          'withdrawal',
+          'Authorize Creator Withdrawal',
+          `Verify biometrics or Security PIN before requesting KES ${effectiveKes.toLocaleString()} payout via ${channel.toUpperCase()}.`
+        );
+        if (!biometricProof) {
+          showToast('Withdrawal cancelled — biometric verification required.', '🛡️');
+          return false;
+        }
+      }
+
+      const runWithdrawRequest = async (proofToken: string | null) => {
+        const res = await fetch('/api/payouts/withdraw', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+            ...(proofToken ? { 'X-Biometric-Proof': proofToken } : {}),
+          },
+          body: JSON.stringify({
+            amountKes: effectiveKes,
+            amountUsd: effectiveUsd,
+            channel,
+            destination,
+            bankCode,
+            bankName,
+            accountName,
+            clientRequestId,
+            ageVerified: user.ageVerified,
+            fullName: user.name,
+          }),
+        });
+        const json = (await res.json()) as {
+          error?: string;
+          code?: string;
+          duplicate?: boolean;
+          dispatchNote?: string;
+          wallet?: WalletState;
+          receipt?: WithdrawalRecord;
+        };
+        return { res, json };
+      };
+
+      let { res, json } = await runWithdrawRequest(biometricProof);
+      if (res.status === 403 && json.code === 'BIOMETRIC_REQUIRED') {
+        const latestBio = await fetchBiometricStatus(token);
+        setBiometricStatus(latestBio);
+        const retryProof = await requestBiometricProof(
+          'withdrawal',
+          'Authorize Creator Withdrawal',
+          `Biometric verification is required before requesting KES ${effectiveKes.toLocaleString()} via ${channel.toUpperCase()}.`
+        );
+        if (!retryProof) {
+          showToast('Withdrawal cancelled — biometric verification required.', '🛡️');
+          return false;
+        }
+        ({ res, json } = await runWithdrawRequest(retryProof));
+      }
+
+      if (!res.ok) {
+        showToast(json.error || 'Payout validation failed.', '⚠️');
+        return false;
+      }
+      if (json.receipt) {
+        createdReceipt = {
+          ...json.receipt,
+          status: normalizeWithdrawalStatus(json.receipt.status),
+        };
+        resolvedRef = json.receipt.reference || resolvedRef;
+        resolvedDestination = json.receipt.destination || resolvedDestination;
+      }
+      if (json.wallet) {
+        serverWallet = json.wallet;
+      }
+      if (json.duplicate) {
+        showToast(`Existing withdrawal ${resolvedRef} preserved (duplicate blocked).`, '🛡️');
+        await Promise.all([refreshServerWallet(fbUser), refreshEarningsDashboard(fbUser)]);
+        return true;
+      }
+    } catch {
+      showToast('Unable to reach payout verification service. Try again shortly.', '⚠️');
+      return false;
+    }
+
+    const nextWallet: WalletState = serverWallet ?? {
+      ...wallet,
+      availableEarningsKes: Math.max(0, wallet.availableEarningsKes - effectiveKes),
+      pendingEarningsKes: wallet.pendingEarningsKes + effectiveKes,
+    };
+    setWallet(nextWallet);
+    const receiptToInsert: WithdrawalRecord = createdReceipt ?? {
+      id: `wd_${Date.now()}`,
+      amountKes: effectiveKes,
+      amountUsd: effectiveUsd,
+      channel,
+      destination: resolvedDestination,
+      status: 'pending',
+      reference: resolvedRef,
+      createdAt: 'Just now',
+    };
+    setWithdrawals((prev) => [
+      receiptToInsert,
+      ...prev.filter((w) => w.reference !== receiptToInsert.reference),
+    ]);
+    showToast(
+      `Withdrawal ${resolvedRef} (KES ${effectiveKes.toLocaleString()}) · ${receiptToInsert.status.replace('_', ' ')}`,
+      '🏦'
+    );
+    await submitWithdrawalToFirestore({
+      uid: fbUser.uid,
+      amountKes: effectiveKes,
+      channel,
+      destination: resolvedDestination,
+      reference: resolvedRef,
+      nextWallet,
+    });
+    await Promise.all([refreshServerWallet(fbUser), refreshEarningsDashboard(fbUser)]);
+    return true;
+  };
+
+  // Safety Reports & Support Tickets
+  const handleSubmitReport = async (reason: string) => {
+    if (!reportTarget) return;
+    if (!fbUser) {
+      setReportTarget(null);
+      setAuthModalOpen(true);
+      showToast('Sign in to file an official moderation report.', '🔐');
+      return;
+    }
+
+    const newReport: ModerationReport = {
+      id: `rep_${Date.now()}`,
+      targetType: reportTarget.type,
+      targetId: reportTarget.id,
+      reason,
+      status: 'open',
+      createdAt: 'Just now',
+    };
+    setReports((prev) => [newReport, ...prev]);
+    setReportTarget(null);
+    showToast('Safety report submitted for moderation review.', '🛡️');
+    try {
+      const token = await fbUser.getIdToken();
+      await fetch('/api/moderation/reports', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          targetType: reportTarget.type,
+          targetId: reportTarget.id,
+          reason,
+          reporterHandle: user.handle,
+        }),
+      });
+    } catch {
+      // Offline/fallback continues to Firestore write
+    }
+    await createReportInFirestore({
+      reporterUid: fbUser.uid,
+      targetType: reportTarget.type,
+      targetId: reportTarget.id,
+      reason,
+    });
+  };
+
+  const handleSubmitTicket = async (payload: {
+    category: string;
+    subject: string;
+    message: string;
+  }) => {
+    if (!fbUser) {
+      setAuthModalOpen(true);
+      showToast('Sign in to create a reference-tracked support ticket.', '🔐');
+      return;
+    }
+
+    const referenceCode = `VYBE-SUP-${Math.floor(100000 + Math.random() * 900000)}`;
+    setTickets((prev) => [
+      {
+        id: `tkt_${Date.now()}`,
+        referenceCode,
+        category: payload.category,
+        subject: payload.subject,
+        message: payload.message,
+        status: 'open',
+        createdAt: 'Just now',
+      },
+      ...prev,
+    ]);
+    showToast(`Support ticket ${referenceCode} created`, '📩');
+    await createSupportTicketInFirestore({
+      uid: fbUser.uid,
+      referenceCode,
+      ...payload,
+    });
+  };
+
+  // Admin Handlers
+  const handleAdminResolveReport = async (reportId: string) => {
+    setReports((prev) =>
+      prev.map((r) => (r.id === reportId ? { ...r, status: 'resolved' } : r))
+    );
+    setAuditLogs((prev) => [
+      { id: `log_${Date.now()}`, action: 'Resolved Report', targetId: reportId, time: 'Just now' },
+      ...prev,
+    ]);
+    showToast('Report marked resolved', '✓');
+    if (fbUser && isAdmin) {
+      await adminResolveReportInFirestore(reportId);
+      await adminLogAction(fbUser.uid, fbUser.email || ADMIN_EMAIL, 'resolve_report', reportId);
+    }
+  };
+
+  const handleAdminRemoveVideo = async (videoId: string) => {
+    setPosts((prev) =>
+      prev.map((p) => (p.id === videoId ? { ...p, status: 'removed' } : p))
+    );
+    setAuditLogs((prev) => [
+      { id: `log_${Date.now()}`, action: 'Removed Video', targetId: videoId, time: 'Just now' },
+      ...prev,
+    ]);
+    showToast('Video removed from public feed', '🛡️');
+    if (fbUser && isAdmin) {
+      await adminRemoveVideoInFirestore(videoId);
+      await adminLogAction(fbUser.uid, fbUser.email || ADMIN_EMAIL, 'remove_video', videoId);
+    }
+  };
+
+  const handleAdminUpdateWithdrawalStatus = async (
+    withdrawalId: string,
+    status: LegacyWithdrawalStatus
+  ) => {
+    const normalized = normalizeWithdrawalStatus(status);
+    const targetWd = withdrawals.find((w) => w.id === withdrawalId);
+    setWithdrawals((prev) =>
+      prev.map((w) => (w.id === withdrawalId ? { ...w, status: normalized } : w))
+    );
+    setAuditLogs((prev) => [
+      { id: `log_${Date.now()}`, action: `Withdrawal ${normalized}`, targetId: withdrawalId, time: 'Just now' },
+      ...prev,
+    ]);
+    showToast(`Withdrawal marked ${normalized.replace('_', ' ')}`, '💸');
+    if (fbUser && isAdmin) {
+      if (targetWd?.reference) {
+        const token = await fbUser.getIdToken();
+        void fetch(`/api/admin/payouts/${encodeURIComponent(targetWd.reference)}`, {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ status: normalized }),
+        });
+      }
+      await adminUpdateWithdrawalStatusInFirestore(withdrawalId, normalized);
+      await adminLogAction(fbUser.uid, fbUser.email || ADMIN_EMAIL, `withdrawal_${normalized}`, withdrawalId);
+      void refreshEarningsDashboard(fbUser);
+    }
+  };
+
+  const handleAdminSaveEconomyConfig = async (nextConfig: EconomyConfig) => {
+    setEconomyConfig(nextConfig);
+    setAuditLogs((prev) => [
+      { id: `log_${Date.now()}`, action: 'Updated Economy Config', targetId: 'economyConfig/global', time: 'Just now' },
+      ...prev,
+    ]);
+    showToast('Global economy & fraud settings saved', '⚙️');
+    if (fbUser && isAdmin) {
+      const token = await fbUser.getIdToken();
+      void fetch('/api/admin/economy-config', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(nextConfig),
+      });
+      await saveEconomyConfigToFirestore(nextConfig);
+      await adminLogAction(fbUser.uid, fbUser.email || ADMIN_EMAIL, 'save_economy_config', 'economyConfig/global');
+    }
+  };
+
+  const handleAdminUpsertGift = async (gift: GiftTier, isNew = false) => {
+    setGiftCatalog((prev) => {
+      const exists = prev.some((g) => g.id === gift.id);
+      if (exists) return prev.map((g) => (g.id === gift.id ? gift : g));
+      return [gift, ...prev];
+    });
+    setAuditLogs((prev) => [
+      {
+        id: `log_${Date.now()}`,
+        action: isNew ? 'Created Gift' : 'Updated Gift',
+        targetId: gift.id,
+        time: 'Just now',
+      },
+      ...prev,
+    ]);
+    showToast(isNew ? `Created ${gift.name}` : `Updated ${gift.name}`, '🎁');
+    if (fbUser && isAdmin) {
+      const token = await fbUser.getIdToken();
+      void fetch('/api/admin/gift-catalog', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ gift }),
+      });
+      await upsertGiftCatalogItemToFirestore(gift);
+      await adminLogAction(
+        fbUser.uid,
+        fbUser.email || ADMIN_EMAIL,
+        isNew ? 'create_gift' : 'update_gift',
+        gift.id
+      );
+    }
+  };
+
+  const handleAdminSaveGiftCategory = async (category: GiftCategoryConfig) => {
+    setGiftCategories((prev) => {
+      const exists = prev.some((c) => c.id === category.id);
+      const next = exists
+        ? prev.map((c) => (c.id === category.id ? category : c))
+        : [...prev, category];
+      return [...next].sort((a, b) => a.sortOrder - b.sortOrder);
+    });
+    setAuditLogs((prev) => [
+      { id: `log_${Date.now()}`, action: 'Saved Gift Category', targetId: category.name, time: 'Just now' },
+      ...prev,
+    ]);
+    showToast(`Collection "${category.name}" saved`, '✨');
+    if (fbUser && isAdmin) {
+      try {
+        const token = await fbUser.getIdToken();
+        const res = await fetch('/api/admin/gift-categories', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ category }),
+        });
+        if (res.ok) {
+          const data = (await res.json()) as { categories?: GiftCategoryConfig[] };
+          if (Array.isArray(data.categories)) setGiftCategories(data.categories);
+        }
+      } catch {
+        // Keep local optimistic update
+      }
+    }
+  };
+
+  const handleAdminDeleteGiftCategory = async (categoryId: string) => {
+    setGiftCategories((prev) => prev.filter((c) => c.id !== categoryId));
+    setAuditLogs((prev) => [
+      { id: `log_${Date.now()}`, action: 'Deleted Gift Category', targetId: categoryId, time: 'Just now' },
+      ...prev,
+    ]);
+    showToast('Gift collection removed', '🗑️');
+    if (fbUser && isAdmin) {
+      try {
+        const token = await fbUser.getIdToken();
+        const res = await fetch(
+          `/api/admin/gift-categories/${encodeURIComponent(categoryId)}`,
+          {
+            method: 'DELETE',
+            headers: { Authorization: `Bearer ${token}` },
+          }
+        );
+        if (res.ok) {
+          const data = (await res.json()) as { categories?: GiftCategoryConfig[] };
+          if (Array.isArray(data.categories)) setGiftCategories(data.categories);
+        }
+      } catch {
+        // Ignore offline fallback
+      }
+    }
+  };
+
+  const handleAdminReconcileTransaction = async (
+    txId: string,
+    status: 'refunded' | 'chargeback'
+  ) => {
+    const targetTx = transactions.find((t) => t.id === txId);
+    setTransactions((prev) =>
+      prev.map((t) => (t.id === txId ? { ...t, status } : t))
+    );
+    setAuditLogs((prev) => [
+      { id: `log_${Date.now()}`, action: `Reconciled ${status}`, targetId: txId, time: 'Just now' },
+      ...prev,
+    ]);
+    showToast(`Transaction marked ${status}`, '🧾');
+    if (fbUser && isAdmin) {
+      if (targetTx?.reference) {
+        const token = await fbUser.getIdToken();
+        void fetch('/api/payments/reconcile', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            reference: targetTx.reference,
+            action: status,
+          }),
+        });
+      }
+      await reconcileTransactionInFirestore(txId, status);
+      await adminLogAction(fbUser.uid, fbUser.email || ADMIN_EMAIL, `reconcile_${status}`, txId);
+    }
+  };
+
+  const handleHashtagClick = (tag: string) => {
+    setDiscoverQuery(tag);
+    setActiveSection('sounds');
+  };
+
+  const activeCommentPost = posts.find((p) => p.id === commentPostId) ?? null;
+
+  const sectionLabel: Record<AppSection, string> = {
+    home: 'Feed',
+    discover: 'Discover',
+    friends: 'Friends',
+    sounds: 'Sounds & Music',
+    recommendations: 'Discover',
+    match: 'Match',
+    communities: 'Communities',
+    inbox: 'Chat & Inbox',
+    profile: 'Profile',
+    wallet: 'Wallet & Ledger',
+    giftstore: 'Gift Store',
+    creator: 'Creator Studio',
+    insights: 'Creator Studio',
+    leaderboard: 'Leaderboard',
+    premium: 'Premium',
+    settings: 'Settings',
+    help: 'Help & Safety',
+    legal: 'Help & Safety',
+    admin: 'Admin Dashboard',
+    calendar: 'Discover',
+    meet: 'Match',
+    contacts: 'Discover',
+    google_search: 'Discover',
+  };
+
+  if (!authInitialized) {
+    return (
+      <div className="relative flex h-[100dvh] w-screen items-center justify-center bg-[#10101B] text-white overflow-hidden">
+        <div className="flex flex-col items-center gap-3 animate-pulse">
+          <div className="flex items-center gap-1.5">
+            <span className="font-display font-extrabold italic text-2xl text-white">
+              VYBE
+            </span>
+            <span className="font-display font-extrabold text-xl text-vybeCyan">
+              CONNECT
+            </span>
+          </div>
+          <p className="text-xs text-zinc-400 tracking-wide">
+            Preparing your session...
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  if (!fbUser) {
+    return (
+      <div className="relative flex flex-col h-[100dvh] w-screen bg-[#10101B] text-white overflow-hidden">
+        {/* Toast Notification Banner */}
+        <div
+          aria-live="polite"
+          className={`fixed top-5 left-1/2 -translate-x-1/2 z-[90] pointer-events-none transition-all duration-300 ${
+            toast.visible
+              ? 'opacity-100 translate-y-0'
+              : 'opacity-0 -translate-y-3'
+          }`}
+        >
+          <div className="glass px-4 py-2.5 rounded-2xl shadow-xl flex items-center gap-2.5 border border-vybeCyan/35 max-w-[90vw]">
+            <span aria-hidden="true" className="text-base shrink-0">
+              {toast.icon}
+            </span>
+            <span className="text-xs font-semibold text-white tracking-wide">
+              {toast.text}
+            </span>
+          </div>
+        </div>
+        <OfflineIndicator />
+
+        {guestViewingLegal ? (
+          <div className="flex flex-col h-full w-full overflow-hidden">
+            <header className="shrink-0 h-13 bg-[#10101B] border-b border-white/10 px-4 flex items-center justify-between">
+              <button
+                type="button"
+                onClick={() => setGuestViewingLegal(false)}
+                className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-bold text-white cursor-pointer"
+              >
+                <ArrowLeft className="w-4 h-4 text-vybeCyan" />
+                <span>Back to Sign In</span>
+              </button>
+              <div className="flex items-center gap-1.5">
+                <span className="font-display font-extrabold italic text-sm text-white">
+                  VYBE
+                </span>
+                <span className="font-display font-extrabold text-xs text-vybeCyan">
+                  LEGAL &amp; SAFETY
+                </span>
+              </div>
+            </header>
+            <div className="flex-1 overflow-hidden">
+              <HelpAndSafetyView
+                initialTab="legal"
+                tickets={[]}
+                onSubmitTicket={() => {
+                  showToast('Please sign in first to submit a support ticket.', '🔐');
+                  setGuestViewingLegal(false);
+                }}
+              />
+            </div>
+          </div>
+        ) : (
+          <AuthOnboardingModal
+            open
+            required
+            loading={authLoading}
+            errorMsg={authError}
+            onClose={() => {}}
+            onClearError={() => setAuthError(null)}
+            onEmailAuth={(email, password) => void handleEmailAuth(email, password)}
+            onPhoneEmailAuth={(emailHint) => void handlePhoneEmailAuth(emailHint)}
+            onOpenLegalPortal={() => setGuestViewingLegal(true)}
+          />
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <div className="relative flex h-[100dvh] w-screen bg-[#10101B] text-white overflow-hidden">
+      {/* Toast Notification Banner */}
+      <div
+        aria-live="polite"
+        className={`fixed top-5 left-1/2 -translate-x-1/2 z-[90] pointer-events-none transition-all duration-300 ${
+          toast.visible
+            ? 'opacity-100 translate-y-0'
+            : 'opacity-0 -translate-y-3'
+        }`}
+      >
+        <div className="glass px-4 py-2.5 rounded-2xl shadow-xl flex items-center gap-2.5 border border-vybeCyan/35 max-w-[90vw]">
+          <span aria-hidden="true" className="text-base shrink-0">
+            {toast.icon}
+          </span>
+          <span className="text-xs font-semibold text-white tracking-wide">
+            {toast.text}
+          </span>
+        </div>
+      </div>
+
+      {/* Tiered 3D Video-Style Gift Celebration Overlay (Starter -> Ultra-Exclusive) */}
+      {celebration && (
+        <Suspense fallback={null}>
+          <LazyGiftCelebrationOverlay
+            celebration={celebration}
+            queueCount={queuedCelebrationCount}
+          />
+        </Suspense>
+      )}
+      <OfflineIndicator />
+
+      {/* Hidden HTML5 Audio Player for Direct Phone Music Uploads */}
+      <audio ref={phoneAudioRef} loop className="hidden" />
+
+      {/* Desktop Left Navigation Rail */}
+      <DesktopSidebar
+        activeSection={activeSection}
+        feedMode={feedMode}
+        unreadCount={unreadNotificationsCount}
+        purchasedCoins={wallet.purchasedCoins}
+        bonusCoins={wallet.bonusCoins ?? 0}
+        availableEarningsKes={wallet.availableEarningsKes}
+        user={user}
+        isAdmin={isAdmin}
+        giftsVisible={economyConfig.giftsVisible}
+        onNavigate={(sec) => {
+          if (sec === 'inbox') {
+            handleOpenChatInbox();
+          } else {
+            setActiveSection(sec);
+          }
+        }}
+        onSwitchFeedMode={setFeedMode}
+        onOpenCreate={() => {
+          setCreatePrefillTag('');
+          setCreateModalOpen(true);
+        }}
+        onOpenTopUp={() => setTopUpOpen(true)}
+      />
+
+      {/* Main Content Area */}
+      <div className="flex-1 flex flex-col min-w-0 h-full overflow-hidden">
+        {/* Persistent Desktop Top Navigation Bar with Search Toggle */}
+        <header className="hidden lg:flex shrink-0 h-13 bg-[#10101B] border-b border-white/10 px-6 items-center justify-between gap-4">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <span className="font-display font-extrabold text-sm text-white truncate">
+              {sectionLabel[activeSection]}
+            </span>
+            <span className="text-xs text-zinc-500">·</span>
+            <span className="text-[11px] font-semibold text-zinc-400 truncate">
+              WATCH + MATCH + CHAT + CREATE + EARN
+            </span>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setGlobalSearchOpen((s) => !s)}
+              aria-label="Toggle platform search"
+              aria-expanded={globalSearchOpen}
+              className={`min-h-[36px] px-3.5 py-1.5 rounded-xl border text-xs font-semibold inline-flex items-center gap-2 transition cursor-pointer ${
+                globalSearchOpen
+                  ? 'bg-vybePurple/20 border-vybePurple text-white'
+                  : 'bg-[#1C1C2B] border-white/10 hover:border-vybePurple/60 text-zinc-300 hover:text-white'
+              }`}
+            >
+              <Search className="w-3.5 h-3.5" />
+              <span>Search users, #hashtags, communities...</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleOpenSystemNotifications}
+              aria-label="Receive system notifications"
+              title="System Notifications"
+              className="relative w-9 h-9 rounded-xl bg-[#1C1C2B] border border-white/10 hover:border-white/25 flex items-center justify-center text-zinc-200 hover:text-white transition cursor-pointer"
+            >
+              <Bell className="w-4 h-4" />
+              {unreadNotificationsCount > 0 && (
+                <span className="absolute -top-1 -right-1 min-w-[17px] h-[17px] px-1 rounded-full bg-vybePurple text-white text-[10px] font-extrabold flex items-center justify-center leading-none border-2 border-[#10101B] font-mono tabular-nums">
+                  {unreadNotificationsCount > 9 ? '9+' : unreadNotificationsCount}
+                </span>
+              )}
+            </button>
+          </div>
+        </header>
+
+        {needsEmailVerification && fbUser && (
+          <div className="shrink-0 bg-vybeCyan/10 border-b border-vybeCyan/25 px-4 py-2 flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-100">
+            <span>
+              Verify <strong className="text-vybeCyan">{fbUser.email}</strong> to enable full Firestore cloud sync across devices.
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    await sendEmailVerification(fbUser);
+                    showToast('Verification link sent to your email!', '✉️');
+                  } catch {
+                    showToast('Please wait a moment before resending.', '⏳');
+                  }
+                }}
+                className="px-2.5 py-1 rounded-lg bg-vybeCyan/20 hover:bg-vybeCyan/30 text-vybeCyan font-bold cursor-pointer"
+              >
+                Resend Email
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  await fbUser.reload();
+                  if (fbUser.emailVerified) {
+                    setNeedsEmailVerification(false);
+                    showToast('Email verified! Syncing your cloud account...', '✅');
+                    window.location.reload();
+                  } else {
+                    showToast('Not verified yet—check your inbox or spam folder.', '📩');
+                  }
+                }}
+                className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-white font-bold cursor-pointer"
+              >
+                I Verified, Refresh
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Compact Mobile Top Bar on Secondary Sections */}
+        {activeSection !== 'home' &&
+          activeSection !== 'inbox' &&
+          activeSection !== 'profile' &&
+          activeSection !== 'discover' &&
+          activeSection !== 'sounds' && (
+          <div className="lg:hidden shrink-0 h-12 bg-[#10101B] border-b border-white/10 px-4 flex items-center justify-between">
+            <div className="flex items-center gap-2 min-w-0">
+              <button
+                type="button"
+                onClick={() => setActiveSection(lastNonWalletSectionRef.current || 'home')}
+                aria-label="Go back"
+                className="w-8 h-8 -ml-1 rounded-full hover:bg-white/10 flex items-center justify-center text-zinc-200 hover:text-vybeCyan cursor-pointer shrink-0"
+              >
+                <ArrowLeft className="w-4 h-4" />
+              </button>
+              <span className="font-display font-extrabold italic text-sm text-white">
+                VYBE
+              </span>
+              <span className="text-xs text-zinc-500">·</span>
+              <span className="text-xs font-bold text-vybeCyan truncate">
+                {sectionLabel[activeSection]}
+              </span>
+            </div>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => setGlobalSearchOpen((s) => !s)}
+                aria-label="Toggle platform search"
+                aria-expanded={globalSearchOpen}
+                className="w-9 h-9 rounded-full hover:bg-white/10 flex items-center justify-center text-zinc-200 hover:text-vybeCyan cursor-pointer"
+              >
+                <Search className="w-4.5 h-4.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setMobileHubOpen(true)}
+                aria-label="Open platform sections menu"
+                className="w-9 h-9 rounded-full hover:bg-white/10 flex items-center justify-center text-zinc-200 hover:text-vybeCyan cursor-pointer"
+              >
+                <LayoutGrid className="w-4.5 h-4.5" />
+              </button>
+            </div>
+          </div>
+        )}
+
+        <main className="relative flex-1 w-full overflow-hidden flex items-center justify-center">
+          {activeSection === 'home' && (
+            <div className="w-full h-full lg:flex lg:items-center lg:justify-center">
+              <div className="w-full h-full lg:max-w-[540px] lg:border-x lg:border-white/8 overflow-hidden">
+                <FeedView
+                  posts={posts.filter((p) => p.status === 'published')}
+                  feedMode={feedMode}
+                  activePostId={activePostId}
+                  soundEnabled={soundEnabled}
+                  unreadCount={unreadNotificationsCount}
+                  liveHostHandle={liveBroadcast.hostHandle}
+                  liveHostInitials={liveBroadcast.hostInitials}
+                  liveTitle={liveBroadcast.title}
+                  liveCategory={liveBroadcast.category}
+                  liveAllowGifts={liveBroadcast.allowGifts}
+                  giftsVisible={economyConfig.giftsVisible}
+                  giftCatalog={giftCatalog}
+                  liveDiamonds={liveDiamonds}
+                  liveViewerCount={liveViewerCount}
+                  liveFollowed={liveFollowed}
+                  coins={wallet.purchasedCoins}
+                  liveMessages={liveMessages}
+                  ws={wsSocket}
+                  userHandle={user.handle}
+                  onTrackWatchSeconds={handleTrackWatchSeconds}
+                  onRegisterView={handleRegisterView}
+                  onSwitchFeedMode={setFeedMode}
+                  onActivePostChange={setActivePostId}
+                  onToggleSound={() => setSoundEnabled((s) => !s)}
+                  onToggleLike={handleToggleLike}
+                  onDoubleTapLike={handleDoubleTapLike}
+                  onToggleSave={handleToggleSave}
+                  onToggleFollow={handleToggleFollow}
+                  onOpenComments={(id) => setCommentPostId(id)}
+                  onOpenGiftTray={(handle, isLive) => {
+                    if (economyConfig.giftsVisible || isLive) setGiftTarget({ handle, isLive });
+                  }}
+                  onSendQuickGift={(handle, giftId, isLive) =>
+                    void executeSendGift(handle, giftId, isLive)
+                  }
+                  onOpenTopUp={() => setTopUpOpen(true)}
+                  onSharePost={handleSharePost}
+                  onToggleRepost={handleToggleRepost}
+                  onReportTarget={(targetType, targetId) =>
+                    setReportTarget({ type: targetType, id: targetId })
+                  }
+                  onHashtagClick={handleHashtagClick}
+                  onOpenDiscover={() => setGlobalSearchOpen((s) => !s)}
+                  onOpenNotifications={handleOpenSystemNotifications}
+                  onOpenHub={() => setMobileHubOpen(true)}
+                  onToggleLiveFollow={() => setLiveFollowed((f) => !f)}
+                  onUploadPhoneMusic={(file) => {
+                    void handleUploadPhoneMusic(file);
+                  }}
+                  onPromoteVideo={() => setActiveSection('creator')}
+                  onOpenMusicDiscover={() => {
+                    setDiscoverQuery('');
+                    setActiveSection('sounds');
+                  }}
+                  onSendLiveChat={(text) => {
+                    setLiveMessages((prev) => [
+                      ...prev.slice(-30),
+                      {
+                        id: `live-me-${Date.now()}`,
+                        user: user.handle,
+                        text,
+                      },
+                    ]);
+                    if (wsRef.current?.readyState === WebSocket.OPEN) {
+                      wsRef.current.send(
+                        JSON.stringify({
+                          type: 'live:comment',
+                          roomId: 'global-live',
+                          payload: { user: user.handle, text },
+                        })
+                      );
+                    }
+                  }}
+                />
+              </div>
+            </div>
+          )}
+
+          {(activeSection === 'discover' || activeSection === 'recommendations') && (
+            <DiscoverView
+              initialTab={activeSection === 'recommendations' ? 'recommendations' : 'lounge'}
+              user={user}
+              posts={posts}
+              communities={communities}
+              matchCandidates={matchCandidates}
+              unreadCount={unreadNotificationsCount}
+              userInitials={getInitials(user.name)}
+              giftsVisible={economyConfig.giftsVisible}
+              isSignedIn={Boolean(fbUser)}
+              termsAccepted={Boolean(fbUser && user.ageVerified)}
+              userUid={fbUser?.uid}
+              availableCoins={fbUser ? wallet.purchasedCoins + (wallet.bonusCoins ?? 0) : 0}
+              onSpendDiscoverCoins={handleSpendDiscoverCoins}
+              onRequestSignIn={() => setAuthModalOpen(true)}
+              onSendGiftToCreator={(handle) => {
+                if (economyConfig.giftsVisible) setGiftTarget({ handle, isLive: false });
+              }}
+              onOpenSection={setActiveSection}
+              onMatchConnect={handleMatchConnect}
+              onOpenNotifications={handleOpenSystemNotifications}
+              onJumpToPost={(postId) => {
+                setActivePostId(postId);
+                setActiveSection('home');
+                setFeedMode('foryou');
+              }}
+              onToggleFollowPost={handleToggleFollow}
+              onToggleJoinCommunity={handleToggleCommunityJoin}
+              onOpenCommunity={(communityId) => {
+                setSelectedCommunityId(communityId);
+                setActiveSection('communities');
+              }}
+              onJoinChallenge={(tag) => {
+                setCreatePrefillTag(tag);
+                setCreateModalOpen(true);
+              }}
+              onTuneInterests={() => setEditProfileOpen(true)}
+              onSearchCreator={(handle) => {
+                setDiscoverQuery(handle);
+                setActiveSection('sounds');
+              }}
+            />
+          )}
+
+          {activeSection === 'friends' && (
+            <FriendsView
+              user={user}
+              getAuthToken={async () => (fbUser ? fbUser.getIdToken() : null)}
+              onShowToast={showToast}
+              onReportUser={(handle) => setReportTarget({ type: 'user', id: handle })}
+              onOpenChatWithUser={(target) => {
+                const cleanHandle = target.handle.startsWith('@')
+                  ? target.handle
+                  : `@${target.handle}`;
+                setThreads((prev) => {
+                  const exists = prev.some(
+                    (t) => t.handle.toLowerCase() === cleanHandle.toLowerCase()
+                  );
+                  if (exists) return prev;
+                  return [
+                    {
+                      id: `dm-${cleanHandle.replace(/[^a-zA-Z0-9]/g, '').toLowerCase()}`,
+                      handle: cleanHandle,
+                      name: target.name || cleanHandle.replace(/^@/, ''),
+                      initials: getInitials(target.name || cleanHandle.replace(/^@/, '') || 'VC'),
+                      needsWave: true,
+                      preview: `Say hi to ${cleanHandle}`,
+                      time: 'Just now',
+                      unread: false,
+                      messages: [],
+                    },
+                    ...prev,
+                  ];
+                });
+                handleOpenChatInbox();
+              }}
+            />
+          )}
+
+          {activeSection === 'sounds' && (
+            <SoundsDiscoverView
+              searchQuery={discoverQuery}
+              communities={communities}
+              giftsVisible={economyConfig.giftsVisible}
+              customSounds={customSounds}
+              storedSounds={storedSounds}
+              onSearchChange={setDiscoverQuery}
+              onJoinChallenge={(tag) => {
+                setCreatePrefillTag(tag);
+                setCreateModalOpen(true);
+              }}
+              onOpenSection={setActiveSection}
+              onOpenCommunity={(communityId) => {
+                setSelectedCommunityId(communityId);
+                setActiveSection('communities');
+              }}
+              onUploadPhoneMusic={(file) => {
+                void handleUploadPhoneMusic(file);
+              }}
+              onSelectSound={(title, themeIdx, audioUrl, soundId) => {
+                setActivePhoneAudioUrl(audioUrl ?? null);
+                setSoundEnabled(true);
+                if (!audioUrl && typeof themeIdx === 'number') {
+                  vybeSoundEngine.start(themeIdx);
+                  vybeSoundEngine.setTheme(themeIdx);
+                }
+                if (soundId) {
+                  void fetch(`/api/sounds/${encodeURIComponent(soundId)}/use`, {
+                    method: 'POST',
+                  }).catch(() => {
+                    // ignore non-critical counter increment error
+                  });
+                }
+                setPosts((prev) =>
+                  prev.map((p) => (p.id === activePostId ? { ...p, sound: title } : p))
+                );
+                showToast(`Selected sound: ${title}`, '🎵');
+              }}
+              onBackToFeed={() => setActiveSection('home')}
+            />
+          )}
+
+          {activeSection === 'match' && (
+            <MatchView
+              candidates={matchCandidates}
+              userInterests={user.interests}
+              onConnect={handleMatchConnect}
+              onBlock={handleMatchBlock}
+              onReport={(handle) => setReportTarget({ type: 'user', id: handle })}
+              onOpenPrivacySettings={() => setActiveSection('settings')}
+            />
+          )}
+
+          {activeSection === 'communities' && (
+            <CommunitiesView
+              communities={communities}
+              initialCommunityId={selectedCommunityId}
+              onToggleJoin={handleToggleCommunityJoin}
+              onCreateCommunity={handleCreateCommunity}
+              onPostInCommunity={handlePostInCommunity}
+              onReportCommunity={(id) =>
+                setReportTarget({ type: 'community', id })
+              }
+            />
+          )}
+
+          {activeSection === 'inbox' && (
+            <InboxView
+              user={user}
+              notifications={visibleNotifications}
+              threads={threads}
+              giftsVisible={economyConfig.giftsVisible}
+              onMarkAllRead={handleMarkAllRead}
+              onSendDirectMessage={handleSendDirectMessage}
+              onMarkThreadRead={handleMarkThreadRead}
+              onBlockThread={(threadId) => {
+                setThreads((prev) => prev.filter((t) => t.id !== threadId));
+                showToast('Conversation blocked and removed', '🛡️');
+              }}
+              onDeleteThread={(threadId) => void handleDeleteThread(threadId)}
+              onReportThread={(handle) =>
+                setReportTarget({ type: 'user', id: handle })
+              }
+              onOpenCreate={() => {
+                setCreatePrefillTag('');
+                          setCreateModalOpen(true);
+              }}
+              onOpenMatch={() => setActiveSection('match')}
+              requestedDrawerMode={inboxDrawerRequest}
+              systemPermission={systemNotifPermission}
+              onSyncSystemNotifications={() => void syncSystemNotifications(true)}
+            />
+          )}
+
+          {activeSection === 'profile' && (
+            <ProfileView
+              user={user}
+              posts={posts}
+              profileTab={profileTab}
+              profileViewers={profileViewers}
+              profileViewHistoryEnabled={profileViewHistoryEnabled}
+              followedHandles={followedHandles}
+              followerHandles={followerHandles}
+              onToggleFollowHandle={(handle) => handleToggleFollowByHandle(handle)}
+              onToggleLikePost={handleToggleLike}
+              onToggleProfileViewHistory={(enabled) => {
+                setProfileViewHistoryEnabled(enabled);
+                try {
+                  localStorage.setItem(
+                    'vybe_profile_view_history_v1',
+                    enabled ? 'on' : 'off'
+                  );
+                } catch {
+                  // ignore
+                }
+                showToast(
+                  enabled
+                    ? 'Profile view history turned on'
+                    : 'Profile view history turned off',
+                  '👣'
+                );
+              }}
+              onSwitchProfileTab={setProfileTab}
+              onOpenEditProfile={() => setEditProfileOpen(true)}
+              onOpenHub={() => setMobileHubOpen(true)}
+              onOpenSearch={() => setGlobalSearchOpen((s) => !s)}
+              onJumpToPost={(postId) => {
+                setActivePostId(postId);
+                setActiveSection('home');
+                setFeedMode('foryou');
+              }}
+              onDeletePost={(postId) => void handleDeletePost(postId)}
+              onUploadAvatar={(file) => void handleUploadProfileAvatar(file)}
+            />
+          )}
+
+          {(activeSection === 'wallet' || activeSection === 'giftstore') && (
+            <WalletAndGiftStoreView
+              mode={activeSection}
+              user={user}
+              wallet={wallet}
+              earningsSummary={earningsSummary}
+              earningsDashboard={earningsDashboard}
+              paymentTransactions={paymentTransactions}
+              walletTransactions={walletTransactions}
+              transactions={transactions}
+              withdrawals={withdrawals}
+              receivedGifts={receivedGifts}
+              giftCatalog={giftCatalog}
+              giftCategories={giftCategories}
+              coinPackages={coinPackages}
+              favoriteGiftIds={favoriteGiftIds}
+              config={economyConfig}
+              paystackConfigured={paystackConfigured}
+              paypalConfigured={paypalConfigured}
+              checkoutLoading={checkoutLoading}
+              paymentStatusBanner={paymentStatusBanner}
+              getAuthToken={fbUser ? () => fbUser.getIdToken() : undefined}
+              onRetryPaymentVerification={(ref) => void handleRetryPaymentVerification(ref)}
+              onDismissPaymentBanner={() => setPaymentStatusBanner(null)}
+              onBack={() => setActiveSection(lastNonWalletSectionRef.current || 'home')}
+              onStartCheckout={(pkgId, kind, provider, opts) =>
+                void handleStartCheckout(pkgId, kind, provider, opts)
+              }
+              onRequestWithdrawal={handleRequestWithdrawal}
+              onSubmitKyc={handleSubmitKyc}
+              onReconcileWithdrawal={handleReconcileWithdrawal}
+              onToggleFavorite={handleToggleFavoriteGift}
+              onSendGiftFromStore={(giftId, recipient, options) =>
+                void executeSendGift(recipient, giftId, false, false, options)
+              }
+              onOpenCreatorCentre={() => setActiveSection('creator')}
+              onOpenInsights={() => setActiveSection('insights')}
+              onOpenLeaderboard={() => setActiveSection('leaderboard')}
+            />
+          )}
+
+          {(activeSection === 'creator' || activeSection === 'insights') && (
+            <CreatorStudioView
+              initialTab={activeSection === 'insights' ? 'insights' : 'studio'}
+              user={user}
+              wallet={wallet}
+              posts={posts}
+              withdrawals={withdrawals}
+              receivedGifts={receivedGifts}
+              giftCatalog={giftCatalog}
+              economyConfig={economyConfig}
+              monetizationOverview={monetizationOverview}
+              creatorGiftDashboard={creatorGiftDashboard}
+              earningsDashboard={earningsDashboard}
+              getAuthToken={fbUser ? () => fbUser.getIdToken() : undefined}
+              onClaimRewards={handleClaimCreatorRewards}
+              onPromotePost={handlePromotePost}
+              onCreateShopItem={handleCreateShopItem}
+              onPurchaseShopItem={handlePurchaseShopItem}
+              onSubscribeFanClub={handleSubscribeFanClub}
+              onSubmitBrandDeal={handleSubmitBrandDeal}
+              onRequestWithdrawal={handleRequestWithdrawal}
+              onSubmitKyc={handleSubmitKyc}
+              onReconcileWithdrawal={handleReconcileWithdrawal}
+              onOpenCreate={() => {
+                setCreatePrefillTag('');
+                setCreateModalOpen(true);
+              }}
+              onJumpToPost={(postId) => {
+                setActivePostId(postId);
+                setActiveSection('home');
+                setFeedMode('foryou');
+              }}
+            />
+          )}
+
+          {activeSection === 'leaderboard' && (
+            <LeaderboardView giftsVisible={economyConfig.giftsVisible} />
+          )}
+
+          {activeSection === 'premium' && (
+            <PremiumView
+              currentTier={user.subscriptionTier}
+              onSubscribe={(planId, provider) =>
+                void handleStartCheckout(planId, 'subscription', provider)
+              }
+            />
+          )}
+
+          {activeSection === 'settings' && (
+            <SettingsAndHelpView
+              mode="settings"
+              user={user}
+              isAuthenticated={isAuthenticated}
+              userEmail={fbUser?.email ?? null}
+              tickets={tickets}
+              onUpdatePrivacy={async (patch) => {
+                setUser((prev) => ({ ...prev, ...patch }));
+                showToast('Privacy & language preferences saved', '✓');
+                if (fbUser) {
+                  await updatePrivatePreferencesInFirestore(fbUser.uid, {
+                    allowMessagesFrom: patch.allowMessagesFrom,
+                    profileVisibility: patch.profileVisibility,
+                  });
+                }
+              }}
+              onSubmitTicket={handleSubmitTicket}
+              onOpenLegal={() => setActiveSection('legal')}
+              onOpenHelpAndSafety={() => setActiveSection('help')}
+              onOpenAuth={() => setAuthModalOpen(true)}
+              onSignOut={() => void handleSignOut()}
+            />
+          )}
+
+          {(activeSection === 'help' || activeSection === 'legal') && (
+            <HelpAndSafetyView
+              initialTab={activeSection === 'legal' ? 'legal' : 'support'}
+              tickets={tickets}
+              onSubmitTicket={handleSubmitTicket}
+            />
+          )}
+
+          {activeSection === 'admin' && (
+            <AdminDashboardView
+              isAdmin={isAdmin}
+              uid={fbUser?.uid ?? null}
+              getAuthToken={async () => (fbUser ? fbUser.getIdToken() : null)}
+              posts={posts}
+              reports={reports}
+              withdrawals={withdrawals}
+              transactions={transactions}
+              giftCatalog={giftCatalog}
+              giftCategories={giftCategories}
+              coinPackages={coinPackages}
+              economyConfig={economyConfig}
+              auditLogs={auditLogs}
+              onResolveReport={handleAdminResolveReport}
+              onRemoveVideo={handleAdminRemoveVideo}
+              onUpdateWithdrawalStatus={(id, status) =>
+                void handleAdminUpdateWithdrawalStatus(id, status)
+              }
+              onSaveEconomyConfig={(cfg) => void handleAdminSaveEconomyConfig(cfg)}
+              onSaveCoinPackages={(pkgs) => {
+                setCoinPackages(pkgs);
+                showToast('Promotional coin packages updated', '🪙');
+              }}
+              onUpsertGift={(gift, isNew) => void handleAdminUpsertGift(gift, isNew)}
+              onSaveGiftCategory={(cat) => void handleAdminSaveGiftCategory(cat)}
+              onDeleteGiftCategory={(id) => void handleAdminDeleteGiftCategory(id)}
+              onReconcileTransaction={(txId, status) =>
+                void handleAdminReconcileTransaction(txId, status)
+              }
+            />
+          )}
+        </main>
+
+        {/* Compact 6-Destination Mobile Bottom Navigation Bar */}
+        <nav
+          aria-label="Mobile navigation"
+          className="lg:hidden relative z-40 h-[58px] bg-[#10101B]/95 backdrop-blur-xl border-t border-white/8 px-0.5 sm:px-2 grid grid-cols-6 items-center shrink-0"
+        >
+          <button
+            type="button"
+            onClick={() => setActiveSection('home')}
+            className={`flex flex-col items-center justify-center gap-0.5 min-w-0 w-full min-h-[44px] transition cursor-pointer ${
+              activeSection === 'home'
+                ? 'text-vybeCyan'
+                : 'text-zinc-400 hover:text-zinc-200'
+            }`}
+          >
+            <Home className="w-4 h-4 shrink-0" />
+            <span className="text-[10px] font-bold leading-tight truncate">Feed</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveSection('discover')}
+            className={`flex flex-col items-center justify-center gap-0.5 min-w-0 w-full min-h-[44px] transition cursor-pointer ${
+              activeSection === 'discover' || activeSection === 'recommendations'
+                ? 'text-vybeCyan'
+                : 'text-zinc-400 hover:text-zinc-200'
+            }`}
+          >
+            <Compass className="w-4 h-4 shrink-0" />
+            <span className="text-[10px] font-semibold leading-tight truncate">Discover</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveSection('friends')}
+            className={`flex flex-col items-center justify-center gap-0.5 min-w-0 w-full min-h-[44px] transition cursor-pointer ${
+              activeSection === 'friends'
+                ? 'text-vybeCyan'
+                : 'text-zinc-400 hover:text-zinc-200'
+            }`}
+          >
+            <UserPlus className="w-4 h-4 shrink-0" />
+            <span className="text-[10px] font-semibold leading-tight truncate">Friends</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setCreatePrefillTag('');
+              setCreateModalOpen(true);
+            }}
+            aria-label="Create Vybe"
+            className="group flex items-center justify-center w-full min-h-[44px] cursor-pointer"
+          >
+            <div className="flex items-center justify-center w-10 sm:w-12 h-8 rounded-xl vybe-gradient-bg active:scale-90 transition shadow-md">
+              <div className="w-[34px] sm:w-[44px] h-[26px] sm:h-[28px] rounded-[9px] bg-obsidian flex items-center justify-center group-hover:bg-obsidian/80 transition">
+                <Plus className="w-4.5 h-4.5 text-white stroke-[2.8]" />
+              </div>
+            </div>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleOpenChatInbox}
+            className={`relative flex flex-col items-center justify-center gap-0.5 min-w-0 w-full min-h-[44px] transition cursor-pointer ${
+              activeSection === 'inbox'
+                ? 'text-vybeCyan'
+                : 'text-zinc-400 hover:text-zinc-200'
+            }`}
+          >
+            {unreadNotificationsCount > 0 && (
+              <span className="absolute top-1.5 right-2.5 w-2 h-2 rounded-full bg-vybePink" />
+            )}
+            <MessageCircle className="w-4 h-4 shrink-0" />
+            <span className="text-[10px] font-semibold leading-tight truncate">Chat</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveSection('profile')}
+            className={`flex flex-col items-center justify-center gap-0.5 min-w-0 w-full min-h-[44px] transition cursor-pointer ${
+              activeSection === 'profile'
+                ? 'text-vybeCyan'
+                : 'text-zinc-400 hover:text-zinc-200'
+            }`}
+          >
+            <User className="w-4 h-4 shrink-0" />
+            <span className="text-[10px] font-semibold leading-tight truncate">Profile</span>
+          </button>
+        </nav>
+      </div>
+
+      {/* Desktop Right Companion Panel on Home Feed */}
+      {activeSection === 'home' && (
+        <DesktopCompanionPanel
+          feedMode={feedMode}
+          liveHostHandle={liveBroadcast.hostHandle}
+          activePost={activePost}
+          coins={wallet.purchasedCoins}
+          giftsVisible={economyConfig.giftsVisible}
+          giftCatalog={giftCatalog}
+          onAddComment={handleAddComment}
+          onSendGiftDirect={(recipient, giftId, isLive) =>
+            void executeSendGift(recipient, giftId, isLive)
+          }
+          onOpenTopUp={() => setTopUpOpen(true)}
+          onHashtagClick={handleHashtagClick}
+        />
+      )}
+
+      {/* MODALS & DRAWERS */}
+      <CommentsDrawer
+        post={activeCommentPost}
+        userName={user.name}
+        onClose={() => setCommentPostId(null)}
+        onSubmitComment={handleAddComment}
+      />
+
+      <GiftTrayModal
+        open={giftTarget !== null}
+        isLive={Boolean(giftTarget?.isLive)}
+        recipientHandle={giftTarget?.handle ?? '@creator'}
+        coins={wallet.purchasedCoins}
+        bonusCoins={wallet.bonusCoins ?? 0}
+        giftCatalog={giftCatalog}
+        giftCategories={giftCategories}
+        ageVerified={Boolean(user.ageVerified)}
+        favoriteGiftIds={favoriteGiftIds}
+        config={economyConfig}
+        onClose={() => setGiftTarget(null)}
+        onToggleFavorite={handleToggleFavoriteGift}
+        onSendGift={(giftId, options) => {
+          if (giftTarget) {
+            void executeSendGift(
+              giftTarget.handle,
+              giftId,
+              giftTarget.isLive,
+              false,
+              options
+            );
+          }
+        }}
+        onOpenTopUp={() => {
+          setGiftTarget(null);
+          setTopUpOpen(true);
+        }}
+      />
+
+      {/* High-Value Gift Security Confirmation Modal */}
+      {confirmGiftPending && (
+        <div
+          className="fixed inset-0 z-[75] bg-black/80 backdrop-blur-sm flex items-center justify-center p-5"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Confirm High Value Virtual Gift"
+        >
+          <div className="w-full max-w-md bg-surface border border-vybeCyan/40 rounded-3xl p-6 shadow-2xl space-y-4 text-center animate-slide-up">
+            <div className="mx-auto flex justify-center">
+              <GiftArtwork gift={confirmGiftPending.gift} size="lg" showTierBadge />
+            </div>
+            <div>
+              <h3 className="font-display font-extrabold text-lg text-white">
+                Confirm High-Value Gift
+              </h3>
+              <p className="text-xs text-zinc-300 mt-1">
+                Sending{' '}
+                <span className="font-bold text-white">
+                  {confirmGiftPending.quantity}x {confirmGiftPending.gift.name}
+                </span>{' '}
+                ({confirmGiftPending.gift.rarity}) to{' '}
+                <span className="font-bold text-vybeCyan">{confirmGiftPending.recipientHandle}</span>
+                {confirmGiftPending.fundingSource === 'bonus' ? ' using Bonus Coins' : ''}.
+              </p>
+            </div>
+            <div className="bg-card border border-white/10 rounded-2xl p-3 font-mono tabular-nums space-y-1">
+              <div className="text-base font-extrabold text-vybeCyan">
+                {(confirmGiftPending.gift.costVc * confirmGiftPending.quantity).toLocaleString()} VC
+              </div>
+              <div className="text-xs text-zinc-300">
+                {
+                  formatGiftValuation(
+                    confirmGiftPending.gift.costVc * confirmGiftPending.quantity,
+                    economyConfig
+                  ).formattedUsd
+                }{' '}
+                USD
+              </div>
+            </div>
+            <p className="text-[11px] text-zinc-400">
+              High-value gifts require explicit confirmation before your Vybe Coins balance is debited.
+            </p>
+            <div className="flex gap-2.5">
+              <button
+                type="button"
+                onClick={() => setConfirmGiftPending(null)}
+                className="flex-1 py-2.5 min-h-[44px] rounded-xl bg-white/5 hover:bg-white/10 text-xs font-bold text-zinc-300 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  void executeSendGift(
+                    confirmGiftPending.recipientHandle,
+                    confirmGiftPending.gift.id,
+                    confirmGiftPending.isLive,
+                    true,
+                    {
+                      quantity: confirmGiftPending.quantity,
+                      fundingSource: confirmGiftPending.fundingSource,
+                    }
+                  )
+                }
+                className="flex-1 py-2.5 min-h-[44px] rounded-xl bg-vybePurple text-white text-xs font-extrabold hover:brightness-110 cursor-pointer"
+              >
+                Confirm &amp; Send
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <CameraCreateStudio
+        open={createModalOpen}
+        canAutoActivateCamera={Boolean(fbUser && user.ageVerified)}
+        prefillTag={createPrefillTag}
+        uid={fbUser?.uid ?? null}
+        getAuthToken={fbUser ? () => fbUser.getIdToken() : undefined}
+        userHandle={user.handle}
+        coins={wallet.purchasedCoins}
+        giftsVisible={economyConfig.giftsVisible}
+        giftCatalog={giftCatalog}
+        liveViewerCount={liveViewerCount}
+        liveDiamonds={liveDiamonds}
+        liveMessages={liveMessages}
+        ws={wsSocket}
+        onModerateLiveUser={(action, targetHandle) => {
+          if (wsRef.current?.readyState === WebSocket.OPEN) {
+            wsRef.current.send(
+              JSON.stringify({
+                type: 'live:moderate',
+                roomId: 'global-live',
+                payload: { action, targetHandle },
+              })
+            );
+          }
+          showToast(
+            action === 'kick'
+              ? `Removed ${targetHandle} from Live`
+              : `Muted ${targetHandle} in Live chat`,
+            '🛡️'
+          );
+        }}
+        onOpenGiftTray={(handle, isLive) => {
+          if (economyConfig.giftsVisible) setGiftTarget({ handle, isLive });
+        }}
+        onSendQuickGift={(handle, giftId, isLive) =>
+          void executeSendGift(handle, giftId, isLive)
+        }
+        onOpenTopUp={() => setTopUpOpen(true)}
+        onUploadPhoneMusic={handleUploadPhoneMusic}
+        customSounds={customSounds}
+        onSendLiveChat={(text) => {
+          setLiveMessages((prev) => [
+            ...prev.slice(-30),
+            {
+              id: `live-host-${Date.now()}`,
+              user: user.handle,
+              text,
+            },
+          ]);
+          if (wsRef.current?.readyState === WebSocket.OPEN) {
+            wsRef.current.send(
+              JSON.stringify({
+                type: 'live:comment',
+                roomId: 'global-live',
+                payload: { user: user.handle, text },
+              })
+            );
+          }
+        }}
+        onGoLiveStart={(title, cat, allowGifts) => {
+          const streamId = `live_${Date.now()}`;
+          const hostInitials = getInitials(user.name);
+          setLiveBroadcast({
+            id: streamId,
+            hostHandle: user.handle,
+            hostInitials,
+            title,
+            category: cat,
+            allowGifts,
+            isActive: true,
+          });
+          setLiveDiamonds(0);
+          setLiveMessages((prev) => [
+            ...prev.slice(-25),
+            {
+              id: `live-start-${Date.now()}`,
+              user: user.handle,
+              text: `started a LIVE ${cat} stream: ${title}`,
+            },
+          ]);
+          showToast(
+            `You are LIVE: ${title}${economyConfig.giftsVisible && allowGifts ? ' · Gifts Enabled' : ''}`,
+            '🔴'
+          );
+          if (wsRef.current?.readyState === WebSocket.OPEN) {
+            wsRef.current.send(
+              JSON.stringify({
+                type: 'live:start',
+                roomId: 'global-live',
+                payload: {
+                  streamId,
+                  hostHandle: user.handle,
+                  hostInitials,
+                  title,
+                  category: cat,
+                  allowGifts,
+                },
+              })
+            );
+          }
+          if (fbUser) {
+            void startLiveStreamInFirestore({
+              streamId,
+              hostUid: fbUser.uid,
+              hostHandle: user.handle,
+              title,
+            });
+          }
+        }}
+        onGoLiveEnd={() => {
+          const endedStreamId = liveBroadcast.id;
+          setLiveBroadcast(DEFAULT_LIVE_BROADCAST);
+          showToast('Live broadcast ended', '🎬');
+          if (wsRef.current?.readyState === WebSocket.OPEN) {
+            wsRef.current.send(
+              JSON.stringify({
+                type: 'live:end',
+                roomId: 'global-live',
+                payload: { streamId: endedStreamId },
+              })
+            );
+          }
+          if (fbUser && endedStreamId !== 'global-live') {
+            void endLiveStreamInFirestore(
+              endedStreamId,
+              liveDiamonds,
+              liveViewerCount
+            );
+          }
+        }}
+        onClose={() => {
+          setCreateModalOpen(false);
+          setCreatePrefillTag('');
+            }}
+        onPublish={(payload) => void handlePublishVybe(payload)}
+      />
+
+      <EditProfileModal
+        open={editProfileOpen}
+        user={user}
+        onClose={() => setEditProfileOpen(false)}
+        onSave={async (name, bio, interests) => {
+          setUser((prev) => ({ ...prev, name, bio, interests }));
+          setEditProfileOpen(false);
+          showToast('Profile updated!', '✨');
+          if (fbUser) {
+            await updatePublicProfileInFirestore(fbUser.uid, {
+              displayName: name,
+              bio,
+              interests,
+              avatarInitials: getInitials(name),
+            });
+          }
+        }}
+      />
+
+      <TopUpModal
+        open={topUpOpen}
+        loading={checkoutLoading}
+        paystackConfigured={paystackConfigured}
+        paypalConfigured={paypalConfigured}
+        coinPackages={coinPackages}
+        config={economyConfig}
+        onClose={() => setTopUpOpen(false)}
+        onSelectPackage={(pkgId, provider) =>
+          void handleStartCheckout(pkgId, 'coin_package', provider)
+        }
+      />
+
+      <AuthOnboardingModal
+        open={authModalOpen}
+        loading={authLoading}
+        errorMsg={authError}
+        onClose={() => {
+          setAuthModalOpen(false);
+          setAuthError(null);
+        }}
+        onClearError={() => setAuthError(null)}
+        onEmailAuth={(email, password) => void handleEmailAuth(email, password)}
+        onPhoneEmailAuth={(emailHint) => void handlePhoneEmailAuth(emailHint)}
+        onOpenLegalPortal={() => {
+          setAuthModalOpen(false);
+          setActiveSection('legal');
+        }}
+      />
+
+      <MobileHubDrawer
+        open={mobileHubOpen}
+        isAdmin={isAdmin}
+        giftsVisible={economyConfig.giftsVisible}
+        onClose={() => setMobileHubOpen(false)}
+        onSelectSection={(section) => setActiveSection(section)}
+      />
+
+      <GlobalSearchBar
+        open={globalSearchOpen}
+        query={discoverQuery}
+        onQueryChange={setDiscoverQuery}
+        onClose={() => setGlobalSearchOpen(false)}
+        posts={posts}
+        communities={communities}
+        candidates={matchCandidates}
+        onSelectUser={(handle) => {
+          setDiscoverQuery(handle);
+          setActiveSection('sounds');
+        }}
+        onSelectHashtag={(tag) => {
+          setDiscoverQuery(tag);
+          setActiveSection('sounds');
+        }}
+        onSelectCommunity={(communityId) => {
+          setSelectedCommunityId(communityId);
+          setActiveSection('communities');
+        }}
+        onOpenDiscover={(qText) => {
+          setDiscoverQuery(qText);
+          setActiveSection('sounds');
+        }}
+      />
+
+      <ReportModal
+        target={reportTarget}
+        onClose={() => setReportTarget(null)}
+        onSubmit={(reason) => void handleSubmitReport(reason)}
+      />
+
+      <BiometricSetupModal
+        open={biometricSetupOpen && Boolean(fbUser)}
+        uid={fbUser?.uid || ''}
+        email={fbUser?.email || ''}
+        displayName={user.name}
+        status={biometricStatus}
+        getIdToken={async () => (fbUser ? fbUser.getIdToken() : null)}
+        onStatusChange={(nextStatus) => {
+          setBiometricStatus(nextStatus);
+          if (nextStatus.enabled) {
+            setLoginBiometricUnlocked(true);
+          }
+        }}
+        onRequestManageProof={(reason) =>
+          requestBiometricProof('manage', 'Verify Biometric Security', reason)
+        }
+        onClose={() => setBiometricSetupOpen(false)}
+        onShowToast={showToast}
+      />
+
+      {pendingBiometricChallenge ? (
+        <BiometricChallengeModal
+          open
+          purpose={pendingBiometricChallenge.purpose}
+          title={pendingBiometricChallenge.title}
+          description={pendingBiometricChallenge.description}
+          status={biometricStatus}
+          getIdToken={async () => (fbUser ? fbUser.getIdToken() : null)}
+          onVerified={(proofToken) => {
+            const resolve = pendingBiometricChallenge.resolve;
+            setPendingBiometricChallenge(null);
+            resolve(proofToken);
+          }}
+          onCancel={() => {
+            const resolve = pendingBiometricChallenge.resolve;
+            setPendingBiometricChallenge(null);
+            resolve(null);
+          }}
+        />
+      ) : (
+        <BiometricChallengeModal
+          open={Boolean(
+            fbUser &&
+              biometricStatus.enabled &&
+              biometricStatus.protectLogin &&
+              !loginBiometricUnlocked
+          )}
+          purpose="login"
+          title="Unlock VYBE CONNECT"
+          description="Biometric Login Lock is enabled for your account. Verify Fingerprint / Face ID or enter your 6-digit Security PIN to continue."
+          status={biometricStatus}
+          getIdToken={async () => (fbUser ? fbUser.getIdToken() : null)}
+          blocking
+          onVerified={() => {
+            setLoginBiometricUnlocked(true);
+            showToast('Biometric login verified', '🔓');
+          }}
+          onSignOutFallback={() => void handleSignOut()}
+        />
+      )}
+    </div>
+  );
+}

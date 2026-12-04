@@ -1,0 +1,345 @@
+{
+  "verifiedPaystackRefs": [],
+  "webhookLogs": [],
+  "moderationReports": [],
+  "payoutReceipts": [],
+  "liveGameHistory": [],
+  "userAccounts": {
+    "UHI2NGwEIohNbCHYtryGRy7VAJv2": {
+      "uid": "UHI2NGwEIohNbCHYtryGRy7VAJv2",
+      "handle": "@vybeconnect01",
+      "displayName": "Vybeconnect",
+      "email": "vybeconnect01@gmail.com",
+      "role": "admin",
+      "accountStatus": "active",
+      "ageVerified": true,
+      "followersCount": 0,
+      "followingCount": 0,
+      "createdAt": "2026-11-26T08:50:30.842Z",
+      "updatedAt": "2026-11-27T09:17:31.147Z"
+    }
+  },
+  "wallets": {
+    "UHI2NGwEIohNbCHYtryGRy7VAJv2": {
+      "uid": "UHI2NGwEIohNbCHYtryGRy7VAJv2",
+      "handle": "@vybeconnect01",
+      "purchasedCoins": 0,
+      "bonusCoins": 0,
+      "giftSpendingVc": 0,
+      "bonusSpendingVc": 0,
+      "totalEarningsKes": 0,
+      "pendingEarningsKes": 0,
+      "availableEarningsKes": 0,
+      "withdrawnKes": 0,
+      "dailySpentVc": 0,
+      "dailyResetKey": "2026-11-27",
+      "monthlySpentVc": 0,
+      "monthlyResetKey": "2026-11",
+      "updatedAt": "2026-11-26T08:50:30.842Z"
+    }
+  },
+  "giftTransactions": [],
+  "paymentCredits": {},
+  "coinPackages": [
+    {
+      "id": "pkg_starter",
+      "no": 1,
+      "name": "Starter",
+      "kes": 50,
+      "vc": 50,
+      "bonusVc": 0,
+      "totalVc": 50,
+      "usd": 0.38,
+      "label": "Starter Pack"
+    },
+    {
+      "id": "pkg_mini",
+      "no": 2,
+      "name": "Mini",
+      "kes": 100,
+      "vc": 100,
+      "bonusVc": 5,
+      "totalVc": 105,
+      "usd": 0.77,
+      "label": "+5 Bonus Coins"
+    },
+    {
+      "id": "pkg_bronze",
+      "no": 3,
+      "name": "Bronze",
+      "kes": 200,
+      "vc": 200,
+      "bonusVc": 15,
+      "totalVc": 215,
+      "usd": 1.54,
+      "label": "+15 Bonus Coins"
+    },
+    {
+      "id": "pkg_silver",
+      "no": 4,
+      "name": "Silver",
+      "kes": 500,
+      "vc": 500,
+      "bonusVc": 50,
+      "totalVc": 550,
+      "usd": 3.85,
+      "label": "+50 Bonus Coins"
+    },
+    {
+      "id": "pkg_gold",
+      "no": 5,
+      "name": "Gold",
+      "kes": 1000,
+      "vc": 1000,
+      "bonusVc": 120,
+      "totalVc": 1120,
+      "usd": 7.69,
+      "label": "+120 Bonus · Popular",
+      "popular": true
+    },
+    {
+      "id": "pkg_platinum",
+      "no": 6,
+      "name": "Platinum",
+      "kes": 2000,
+      "vc": 2000,
+      "bonusVc": 300,
+      "totalVc": 2300,
+      "usd": 15.38,
+      "label": "+300 Bonus Coins"
+    },
+    {
+      "id": "pkg_diamond",
+      "no": 7,
+      "name": "Diamond",
+      "kes": 5000,
+      "vc": 5000,
+      "bonusVc": 900,
+      "totalVc": 5900,
+      "usd": 38.46,
+      "label": "+900 Bonus Coins",
+      "popular": true
+    },
+    {
+      "id": "pkg_royal",
+      "no": 8,
+      "name": "Royal",
+      "kes": 10000,
+      "vc": 10000,
+      "bonusVc": 2000,
+      "totalVc": 12000,
+      "usd": 76.92,
+      "label": "+2,000 Bonus Coins"
+    },
+    {
+      "id": "pkg_elite",
+      "no": 9,
+      "name": "Elite",
+      "kes": 20000,
+      "vc": 20000,
+      "bonusVc": 5000,
+      "totalVc": 25000,
+      "usd": 153.85,
+      "label": "+5,000 Bonus Vault"
+    }
+  ],
+  "economyConfig": {
+    "kesPerUsd": 130,
+    "coinToKesRate": 1,
+    "creatorSharePercent": 70,
+    "platformSharePercent": 30,
+    "minGiftVc": 1,
+    "maxGiftUsd": 10000,
+    "highValueConfirmVc": 10000,
+    "dailySpendingLimitVc": 2000000,
+    "monthlySpendingLimitVc": 10000000,
+    "giftsVisible": true
+  },
+  "giftOverrides": {},
+  "suspiciousActivities": [
+    {
+      "uid": "UHI2NGwEIohNbCHYtryGRy7VAJv2",
+      "handle": "@briangathura",
+      "type": "overspend_attempt",
+      "severity": "medium",
+      "detail": "Insufficient Purchased Coins for 1x Mouse (4 VC needed)",
+      "id": "susp_1795770022826_tsk0",
+      "createdAt": "2026-11-27T09:00:22.826Z"
+    },
+    {
+      "uid": "UHI2NGwEIohNbCHYtryGRy7VAJv2",
+      "handle": "@briangathura",
+      "type": "overspend_attempt",
+      "severity": "medium",
+      "detail": "Insufficient Purchased Coins for 1x Mouse (4 VC needed)",
+      "id": "susp_1795770022672_4wm0",
+      "createdAt": "2026-11-27T09:00:22.672Z"
+    },
+    {
+      "uid": "UHI2NGwEIohNbCHYtryGRy7VAJv2",
+      "handle": "@briangathura",
+      "type": "overspend_attempt",
+      "severity": "medium",
+      "detail": "Insufficient Purchased Coins for 1x Mouse (4 VC needed)",
+      "id": "susp_1795770022468_49en",
+      "createdAt": "2026-11-27T09:00:22.468Z"
+    },
+    {
+      "uid": "UHI2NGwEIohNbCHYtryGRy7VAJv2",
+      "handle": "@briangathura",
+      "type": "overspend_attempt",
+      "severity": "medium",
+      "detail": "Insufficient Purchased Coins for 1x Mouse (4 VC needed)",
+      "id": "susp_1795770022288_5efk",
+      "createdAt": "2026-11-27T09:00:22.288Z"
+    },
+    {
+      "uid": "UHI2NGwEIohNbCHYtryGRy7VAJv2",
+      "handle": "@briangathura",
+      "type": "overspend_attempt",
+      "severity": "medium",
+      "detail": "Insufficient Purchased Coins for 1x Mouse (4 VC needed)",
+      "id": "susp_1795770022119_e5rm",
+      "createdAt": "2026-11-27T09:00:22.119Z"
+    },
+    {
+      "uid": "UHI2NGwEIohNbCHYtryGRy7VAJv2",
+      "handle": "@briangathura",
+      "type": "overspend_attempt",
+      "severity": "medium",
+      "detail": "Insufficient Purchased Coins for 1x Mouse (4 VC needed)",
+      "id": "susp_1795770021460_mkev",
+      "createdAt": "2026-11-27T09:00:21.460Z"
+    },
+    {
+      "uid": "UHI2NGwEIohNbCHYtryGRy7VAJv2",
+      "handle": "@briangathura",
+      "type": "overspend_attempt",
+      "severity": "medium",
+      "detail": "Insufficient Purchased Coins for 1x Mouse (4 VC needed)",
+      "id": "susp_1795770020554_lfqy",
+      "createdAt": "2026-11-27T09:00:20.554Z"
+    },
+    {
+      "uid": "UHI2NGwEIohNbCHYtryGRy7VAJv2",
+      "handle": "@briangathura",
+      "type": "overspend_attempt",
+      "severity": "medium",
+      "detail": "Insufficient Purchased Coins for 1x Mouse (4 VC needed)",
+      "id": "susp_1795770017883_rn7q",
+      "createdAt": "2026-11-27T09:00:17.883Z"
+    },
+    {
+      "uid": "UHI2NGwEIohNbCHYtryGRy7VAJv2",
+      "handle": "@briangathura",
+      "type": "overspend_attempt",
+      "severity": "medium",
+      "detail": "Insufficient Purchased Coins for 1x Guinea Pig (5 VC needed)",
+      "id": "susp_1795770016965_2dhw",
+      "createdAt": "2026-11-27T09:00:16.965Z"
+    },
+    {
+      "uid": "UHI2NGwEIohNbCHYtryGRy7VAJv2",
+      "handle": "@briangathura",
+      "type": "overspend_attempt",
+      "severity": "medium",
+      "detail": "Insufficient Purchased Coins for 1x Dog (2 VC needed)",
+      "id": "susp_1795770015236_tu64",
+      "createdAt": "2026-11-27T09:00:15.236Z"
+    },
+    {
+      "uid": "UHI2NGwEIohNbCHYtryGRy7VAJv2",
+      "handle": "@briangathura",
+      "type": "overspend_attempt",
+      "severity": "medium",
+      "detail": "Insufficient Purchased Coins for 1x Rabbit (3 VC needed)",
+      "id": "susp_1795770002172_4oo5",
+      "createdAt": "2026-11-27T09:00:02.172Z"
+    },
+    {
+      "uid": "UHI2NGwEIohNbCHYtryGRy7VAJv2",
+      "handle": "@briangathura",
+      "type": "overspend_attempt",
+      "severity": "medium",
+      "detail": "Insufficient Purchased Coins for 1x Rabbit (3 VC needed)",
+      "id": "susp_1795770001147_0k0e",
+      "createdAt": "2026-11-27T09:00:01.147Z"
+    },
+    {
+      "uid": "UHI2NGwEIohNbCHYtryGRy7VAJv2",
+      "handle": "@vybeconnect01",
+      "type": "self_gift_attempt",
+      "severity": "high",
+      "detail": "Blocked self-gifting attempt on gift ins_ladybug",
+      "id": "susp_1795768810974_a7uq",
+      "createdAt": "2026-11-27T08:40:10.974Z"
+    },
+    {
+      "uid": "UHI2NGwEIohNbCHYtryGRy7VAJv2",
+      "handle": "@vybeconnect01",
+      "type": "self_gift_attempt",
+      "severity": "high",
+      "detail": "Blocked self-gifting attempt on gift dom_dog",
+      "id": "susp_1795768770725_nfbi",
+      "createdAt": "2026-11-27T08:39:30.726Z"
+    },
+    {
+      "uid": "UHI2NGwEIohNbCHYtryGRy7VAJv2",
+      "handle": "@vybeconnect01",
+      "type": "self_gift_attempt",
+      "severity": "high",
+      "detail": "Blocked self-gifting attempt on gift dom_cat",
+      "id": "susp_1795768769017_smi4",
+      "createdAt": "2026-11-27T08:39:29.017Z"
+    },
+    {
+      "uid": "UHI2NGwEIohNbCHYtryGRy7VAJv2",
+      "handle": "@vybeconnect01",
+      "type": "self_gift_attempt",
+      "severity": "high",
+      "detail": "Blocked self-gifting attempt on gift dom_duck",
+      "id": "susp_1795768764436_qwn3",
+      "createdAt": "2026-11-27T08:39:24.436Z"
+    },
+    {
+      "uid": "UHI2NGwEIohNbCHYtryGRy7VAJv2",
+      "handle": "@vybeconnect01",
+      "type": "overspend_attempt",
+      "severity": "medium",
+      "detail": "Insufficient Purchased Coins for 1x Guinea Pig (5 VC needed)",
+      "id": "susp_1795768738224_rx4o",
+      "createdAt": "2026-11-27T08:38:58.224Z"
+    },
+    {
+      "uid": "UHI2NGwEIohNbCHYtryGRy7VAJv2",
+      "handle": "@vybeconnect01",
+      "type": "overspend_attempt",
+      "severity": "medium",
+      "detail": "Insufficient Purchased Coins for 1x Dog (2 VC needed)",
+      "id": "susp_1795768725429_j33v",
+      "createdAt": "2026-11-27T08:38:45.429Z"
+    },
+    {
+      "uid": "UHI2NGwEIohNbCHYtryGRy7VAJv2",
+      "handle": "@vybeconnect01",
+      "type": "overspend_attempt",
+      "severity": "medium",
+      "detail": "Insufficient Purchased Coins for 1x Goose (10 VC needed)",
+      "id": "susp_1795768717894_1c27",
+      "createdAt": "2026-11-27T08:38:37.894Z"
+    },
+    {
+      "uid": "UHI2NGwEIohNbCHYtryGRy7VAJv2",
+      "handle": "@vybeconnect01",
+      "type": "overspend_attempt",
+      "severity": "medium",
+      "detail": "Insufficient Purchased Coins for 1x Cat (1 VC needed)",
+      "id": "susp_1795768647878_cl2a",
+      "createdAt": "2026-11-27T08:37:27.878Z"
+    }
+  ],
+  "socialPosts": [],
+  "directMessages": [],
+  "follows": [],
+  "platformCommissionTotalKes": 0
+}
