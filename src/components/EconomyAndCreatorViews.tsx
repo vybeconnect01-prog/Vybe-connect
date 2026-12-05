@@ -132,6 +132,7 @@ interface WalletAndGiftStoreViewProps {
   onOpenCreatorCentre?: () => void;
   onOpenInsights?: () => void;
   onOpenLeaderboard?: () => void;
+  onOpenPremium?: () => void;
 }
 
 function PaystackBrandBadges() {
@@ -215,6 +216,7 @@ export function WalletAndGiftStoreView({
   onOpenCreatorCentre,
   onOpenInsights,
   onOpenLeaderboard,
+  onOpenPremium,
 }: WalletAndGiftStoreViewProps) {
   const [recipientHandle, setRecipientHandle] = useState('@zuri_decks');
   const [walletActionTab, setWalletActionTab] = useState<
@@ -229,7 +231,7 @@ export function WalletAndGiftStoreView({
   const [showAllEarners, setShowAllEarners] = useState(false);
   const [weeklyLeaders, setWeeklyLeaders] = useState<GiftLeaderboardEntry[]>([]);
   const [paymentMethod, setPaymentMethod] = useState<'paystack' | 'paypal'>(
-    paystackConfigured || !paypalConfigured ? 'paystack' : 'paypal'
+    paypalConfigured || !paystackConfigured ? 'paypal' : 'paystack'
   );
   const [selectedPkgId, setSelectedPkgId] = useState<string>(
     coinPackages[3]?.id || coinPackages[0]?.id || 'pkg_kes_1000'
@@ -1205,75 +1207,88 @@ export function WalletAndGiftStoreView({
             </div>
           </div>
         ) : walletActionTab === 'vip' ? (
-          /* GO VIP SUBSCRIPTIONS TAB */
+          /* VYBE PREMIUM (VYBE+) SUBSCRIPTIONS TAB */
           <div className="space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h3 className="font-display font-bold text-sm text-white flex items-center gap-1.5">
-                  <Crown className="w-4 h-4 text-vybeCyan" />
-                  <span>Unlock VIP Membership</span>
+                  <Crown className="w-4 h-4 text-[#C084FC]" />
+                  <span>VYBE PREMIUM (VYBE+)</span>
                 </h3>
                 <p className="text-[11px] text-zinc-400 mt-0.5">
-                  Get coin bonuses, exclusive badges &amp; creator analytics (USD monthly)
+                  Ad-free experience, +5 daily Discover boosts, profile badge &amp; creator analytics · No coin bundles
                 </p>
               </div>
-              <div className="inline-flex items-center p-1 rounded-xl bg-obsidian border border-white/10">
-                <button
-                  type="button"
-                  onClick={() => setPaymentMethod('paystack')}
-                  className={`px-3 py-1 rounded-lg text-[11px] font-bold cursor-pointer transition ${
-                    paymentMethod === 'paystack'
-                      ? 'bg-vybePurple text-white'
-                      : 'text-zinc-300 hover:text-white'
-                  }`}
-                >
-                  Paystack
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setPaymentMethod('paypal')}
-                  className={`px-3 py-1 rounded-lg text-[11px] font-bold cursor-pointer transition ${
-                    paymentMethod === 'paypal'
-                      ? 'bg-vybePurple text-white'
-                      : 'text-zinc-300 hover:text-white'
-                  }`}
-                >
-                  PayPal
-                </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="inline-flex items-center p-1 rounded-xl bg-obsidian border border-white/10">
+                  <button
+                    type="button"
+                    onClick={() => setPaymentMethod('paypal')}
+                    className={`px-3 py-1 rounded-lg text-[11px] font-bold cursor-pointer transition ${
+                      paymentMethod === 'paypal'
+                        ? 'bg-[#A020F0] text-white'
+                        : 'text-zinc-300 hover:text-white'
+                    }`}
+                  >
+                    PayPal (Preferred)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPaymentMethod('paystack')}
+                    className={`px-3 py-1 rounded-lg text-[11px] font-bold cursor-pointer transition ${
+                      paymentMethod === 'paystack'
+                        ? 'bg-[#A020F0] text-white'
+                        : 'text-zinc-300 hover:text-white'
+                    }`}
+                  >
+                    Paystack (KES)
+                  </button>
+                </div>
+                <span className="px-2.5 py-1 rounded-lg bg-zinc-900 border border-white/10 text-[10px] font-semibold text-zinc-400">
+                  Google Play Billing: Coming Soon
+                </span>
               </div>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               {SUBSCRIPTION_PLANS.map((plan) => {
                 const isActivePlan = user?.subscriptionTier === plan.id;
+                const isAnnual = plan.billingCycle === 'annual';
                 const usdPrice =
                   plan.priceUsd ?? Math.max(0.5, Math.round((plan.priceKes / 130) * 100) / 100);
                 return (
                   <div
                     key={plan.id}
                     className={`rounded-xl p-4 border flex flex-col justify-between gap-4 ${
-                      plan.highlight
-                        ? 'bg-card border-vybeCyan/50'
-                        : 'bg-card border-white/10'
+                      isAnnual
+                        ? 'bg-[#120720] border-[#A020F0]/55'
+                        : 'bg-card border-white/15'
                     }`}
                   >
                     <div>
-                      <div className="text-[11px] text-vybeCyan font-semibold">
-                        {plan.audience}
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="text-[11px] text-[#C084FC] font-semibold">
+                          {plan.audience}
+                        </div>
+                        {isAnnual && plan.savingsKes ? (
+                          <span className="px-2 py-0.5 rounded bg-[#A020F0] text-white text-[10px] font-extrabold font-mono tabular-nums">
+                            Save KES {plan.savingsKes.toLocaleString()}
+                          </span>
+                        ) : null}
                       </div>
                       <div className="font-display font-bold text-base text-white mt-0.5">
                         {plan.name}
                       </div>
                       <div className="font-mono font-extrabold text-xl text-white mt-1.5 tabular-nums">
-                        ${usdPrice.toFixed(2)}
+                        KES {plan.priceKes.toLocaleString()}
                         <span className="text-[11px] font-sans font-normal text-zinc-400">
-                          {' '}/ mo
+                          {' '}/ {isAnnual ? 'year' : 'month'} (~${usdPrice.toFixed(2)} USD)
                         </span>
                       </div>
                       <ul className="space-y-1.5 mt-3">
-                        {plan.features.slice(0, 3).map((feat) => (
+                        {plan.features.map((feat) => (
                           <li key={feat} className="flex items-start gap-1.5 text-[11px] text-zinc-300">
-                            <Check className="w-3.5 h-3.5 text-vybeCyan shrink-0 mt-0.5" />
+                            <Check className="w-3.5 h-3.5 text-[#C084FC] shrink-0 mt-0.5" />
                             <span>{feat}</span>
                           </li>
                         ))}
@@ -1284,22 +1299,34 @@ export function WalletAndGiftStoreView({
                       type="button"
                       disabled={isActivePlan}
                       onClick={() => onStartCheckout(plan.id, 'subscription', paymentMethod)}
-                      className={`w-full min-h-[40px] px-3 py-2 rounded-xl text-xs font-extrabold transition ${
+                      className={`w-full min-h-[42px] px-3 py-2 rounded-xl text-xs font-extrabold transition ${
                         isActivePlan
-                          ? 'bg-vybeCyan/15 text-vybeCyan border border-vybeCyan/30 cursor-default'
-                          : plan.highlight
-                          ? 'vybe-gradient-bg text-white cursor-pointer hover:brightness-110'
-                          : 'bg-white/10 hover:bg-white/15 text-white cursor-pointer'
+                          ? 'bg-[#1D0B33] text-[#E9D5FF] border border-[#A020F0]/40 cursor-default'
+                          : isAnnual
+                          ? 'bg-[#A020F0] text-white cursor-pointer hover:bg-[#8E18D8]'
+                          : 'bg-white text-black cursor-pointer hover:bg-zinc-200'
                       }`}
                     >
                       {isActivePlan
-                        ? 'Current VIP Plan'
-                        : `Unlock via ${paymentMethod === 'paypal' ? 'PayPal' : 'Paystack'}`}
+                        ? 'Current VYBE+ Plan'
+                        : `Subscribe via ${paymentMethod === 'paypal' ? 'PayPal' : 'Paystack'}`}
                     </button>
                   </div>
                 );
               })}
             </div>
+
+            {onOpenPremium && (
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={onOpenPremium}
+                  className="text-xs font-bold text-[#C084FC] hover:underline cursor-pointer"
+                >
+                  Open Full VYBE+ Membership &amp; Theme Studio →
+                </button>
+              </div>
+            )}
           </div>
         ) : (
           /* HISTORY TAB */
@@ -2285,28 +2312,34 @@ export function WalletAndGiftStoreView({
               </div>
             </div>
 
-            {/* 4. Unlock VIP Banner */}
+            {/* 4. VYBE+ Premium Membership Banner */}
             <button
               type="button"
-              onClick={() => selectWalletAction('vip')}
-              className="w-full rounded-2xl p-3.5 sm:p-4 bg-gradient-to-r from-[#21180B] via-[#17120C] to-[#111117] border border-amber-400/25 hover:border-amber-400/55 flex items-center justify-between gap-3 text-left transition cursor-pointer"
+              onClick={() => (onOpenPremium ? onOpenPremium() : selectWalletAction('vip'))}
+              className="w-full rounded-2xl p-3.5 sm:p-4 bg-gradient-to-r from-black via-[#160828] to-zinc-950 border border-[#A020F0]/40 hover:border-[#A020F0]/75 flex items-center justify-between gap-3 text-left transition cursor-pointer"
             >
               <div className="flex items-center gap-3 min-w-0">
-                <div className="w-11 h-11 rounded-full bg-amber-400/12 border border-amber-400/20 flex items-center justify-center shrink-0">
-                  <Crown className="w-5 h-5 text-amber-400" />
+                <div className="w-11 h-11 rounded-full bg-[#A020F0]/15 border border-[#A020F0]/40 flex items-center justify-center shrink-0">
+                  <Crown className="w-5 h-5 text-[#C084FC]" />
                 </div>
                 <div className="min-w-0">
-                  <div className="font-display font-bold text-sm text-amber-300 truncate">
+                  <div className="font-display font-bold text-sm text-white truncate">
                     {user?.subscriptionTier && user.subscriptionTier !== 'free'
-                      ? `VIP Active · ${user.subscriptionTier.toUpperCase()}`
-                      : 'Unlock VIP'}
+                      ? `VYBE+ Active · ${
+                          user.subscriptionTier === 'vybe_plus_annual'
+                            ? 'Annual'
+                            : user.subscriptionTier === 'vybe_plus_monthly'
+                            ? 'Monthly'
+                            : user.subscriptionTier.toUpperCase()
+                        }`
+                      : 'VYBE PREMIUM (VYBE+)'}
                   </div>
                   <div className="text-xs text-zinc-400 truncate mt-0.5">
-                    Get coin bonuses, exclusive badges &amp; more
+                    Ad-free feeds, +5 daily Discover boosts &amp; analytics · KES 300/mo or KES 3,000/yr
                   </div>
                 </div>
               </div>
-              <ChevronRight className="w-4 h-4 text-amber-300 shrink-0" />
+              <ChevronRight className="w-4 h-4 text-[#C084FC] shrink-0" />
             </button>
 
             {/* 4. Recent Transactions Preview Card */}
@@ -3454,90 +3487,90 @@ export function LeaderboardView({ giftsVisible = false }: { giftsVisible?: boole
   );
 }
 
-/* ================= 4. PREMIUM SUBSCRIPTIONS VIEW ================= */
+/* ================= 4. PREMIUM SUBSCRIPTIONS VIEW (COMPAT EXPORT) ================= */
 interface PremiumViewProps {
   currentTier: UserProfile['subscriptionTier'];
   onSubscribe: (
-    planId: 'basic' | 'pro' | 'ultimate',
+    planId: 'vybe_plus_monthly' | 'vybe_plus_annual' | 'basic' | 'pro' | 'ultimate',
     provider: 'paystack' | 'paypal'
   ) => void;
 }
 
 export function PremiumView({ currentTier, onSubscribe }: PremiumViewProps) {
-  const [paymentMethod, setPaymentMethod] = useState<'paystack' | 'paypal'>('paystack');
+  const [paymentMethod, setPaymentMethod] = useState<'paystack' | 'paypal'>('paypal');
 
   return (
-    <section className="w-full h-full overflow-y-auto no-scrollbar bg-obsidian pt-5 pb-24 lg:pb-8 px-4 lg:px-8">
+    <section className="w-full h-full overflow-y-auto no-scrollbar bg-black pt-5 pb-24 lg:pb-8 px-4 lg:px-8">
       <div className="max-w-5xl mx-auto space-y-6">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h1 className="font-display font-extrabold text-xl lg:text-2xl text-white flex items-center gap-2">
-              <Crown className="w-5 h-5 text-amber-300" />
-              <span>Vybe Premium Subscriptions</span>
+              <Crown className="w-5 h-5 text-[#C084FC]" />
+              <span>VYBE PREMIUM (VYBE+)</span>
             </h1>
             <p className="text-xs text-zinc-400 mt-0.5">
-              Monthly recurring creator &amp; member plans billed securely in USD via Paystack or PayPal. Cancel anytime.
+              Official plans: KES 300/month or KES 3,000/year (save KES 600). PayPal preferred · Google Play Billing coming soon.
             </p>
           </div>
 
-          <div className="inline-flex items-center p-1 rounded-xl bg-card border border-white/10">
-            <button
-              type="button"
-              onClick={() => setPaymentMethod('paystack')}
-              className={`px-3 py-1.5 rounded-lg text-[11px] font-bold cursor-pointer transition ${
-                paymentMethod === 'paystack'
-                  ? 'bg-vybePurple text-white'
-                  : 'text-zinc-300 hover:text-white'
-              }`}
-            >
-              Paystack (USD)
-            </button>
+          <div className="inline-flex items-center p-1 rounded-xl bg-zinc-950 border border-white/10">
             <button
               type="button"
               onClick={() => setPaymentMethod('paypal')}
               className={`px-3 py-1.5 rounded-lg text-[11px] font-bold cursor-pointer transition ${
                 paymentMethod === 'paypal'
-                  ? 'bg-[#3B82F6] text-white'
+                  ? 'bg-[#A020F0] text-white'
                   : 'text-zinc-300 hover:text-white'
               }`}
             >
-              PayPal (USD)
+              PayPal (Preferred)
+            </button>
+            <button
+              type="button"
+              onClick={() => setPaymentMethod('paystack')}
+              className={`px-3 py-1.5 rounded-lg text-[11px] font-bold cursor-pointer transition ${
+                paymentMethod === 'paystack'
+                  ? 'bg-[#A020F0] text-white'
+                  : 'text-zinc-300 hover:text-white'
+              }`}
+            >
+              Paystack (KES)
             </button>
           </div>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           {SUBSCRIPTION_PLANS.map((plan) => {
             const isActive = currentTier === plan.id;
+            const isAnnual = plan.billingCycle === 'annual';
             const usdPrice = plan.priceUsd ?? Math.max(0.5, Math.round((plan.priceKes / 130) * 100) / 100);
             return (
               <div
                 key={plan.id}
                 className={`rounded-2xl p-5 border flex flex-col justify-between gap-5 ${
-                  plan.highlight
-                    ? 'bg-[#171525] border-vybeCyan/50'
-                    : 'bg-card border-white/10'
+                  isAnnual
+                    ? 'bg-[#120720] border-[#A020F0]/55'
+                    : 'bg-zinc-950 border-white/12'
                 }`}
               >
                 <div>
-                  <div className="text-xs text-vybeCyan font-semibold">
+                  <div className="text-xs text-[#C084FC] font-semibold">
                     {plan.audience}
                   </div>
                   <h2 className="font-display font-extrabold text-lg text-white mt-1">
                     {plan.name}
                   </h2>
                   <div className="font-display font-extrabold text-2xl text-white mt-2 font-mono tabular-nums">
-                    ${usdPrice.toFixed(2)} USD
+                    KES {plan.priceKes.toLocaleString()}
                     <span className="text-xs font-sans font-normal text-zinc-400">
-                      {' '}
-                      / month
+                      {' '}/ {isAnnual ? 'year' : 'month'} (~${usdPrice.toFixed(2)} USD)
                     </span>
                   </div>
 
                   <ul className="space-y-2.5 mt-5">
                     {plan.features.map((f) => (
                       <li key={f} className="flex items-start gap-2 text-xs text-zinc-200">
-                        <Check className="w-4 h-4 text-vybeCyan shrink-0 mt-0.5" />
+                        <Check className="w-4 h-4 text-[#C084FC] shrink-0 mt-0.5" />
                         <span>{f}</span>
                       </li>
                     ))}
@@ -3550,17 +3583,17 @@ export function PremiumView({ currentTier, onSubscribe }: PremiumViewProps) {
                   onClick={() => onSubscribe(plan.id, paymentMethod)}
                   className={`w-full py-3 min-h-[44px] rounded-xl text-xs font-extrabold transition cursor-pointer ${
                     isActive
-                      ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 cursor-default'
-                      : plan.highlight
-                      ? 'vybe-gradient-bg text-white hover:brightness-110'
-                      : 'bg-white/10 hover:bg-white/15 text-white'
+                      ? 'bg-[#1D0B33] text-[#E9D5FF] border border-[#A020F0]/40 cursor-default'
+                      : isAnnual
+                      ? 'bg-[#A020F0] text-white hover:bg-[#8E18D8]'
+                      : 'bg-white text-black hover:bg-zinc-200'
                   }`}
                 >
                   {isActive
                     ? 'Current Plan'
                     : paymentMethod === 'paypal'
-                    ? `Pay via PayPal · $${usdPrice.toFixed(2)}/mo`
-                    : `Pay via Paystack · $${usdPrice.toFixed(2)}/mo`}
+                    ? `Subscribe via PayPal · KES ${plan.priceKes.toLocaleString()}`
+                    : `Subscribe via Paystack · KES ${plan.priceKes.toLocaleString()}`}
                 </button>
               </div>
             );

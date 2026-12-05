@@ -934,7 +934,7 @@ export function TopUpModal({
   onSelectPackage,
 }: TopUpModalProps) {
   const [paymentMethod, setPaymentMethod] = useState<'paystack' | 'paypal'>(
-    paystackConfigured || !paypalConfigured ? 'paystack' : 'paypal'
+    paypalConfigured || !paystackConfigured ? 'paypal' : 'paystack'
   );
   const [selectedPkgId, setSelectedPkgId] = useState<string>(
     coinPackages[3]?.id || coinPackages[0]?.id || 'pkg_kes_1000'
@@ -1032,6 +1032,27 @@ export function TopUpModal({
           <button
             type="button"
             disabled={loading}
+            onClick={() => setPaymentMethod('paypal')}
+            className={`p-2.5 rounded-2xl border text-left transition cursor-pointer disabled:opacity-60 ${
+              paymentMethod === 'paypal'
+                ? 'bg-vybeCyan/12 border-vybeCyan text-white'
+                : 'bg-card border-white/10 text-zinc-300 hover:border-white/25'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-1">
+              <span className="font-display font-bold text-xs">PayPal</span>
+              <span className="text-[10px] font-bold text-vybeCyan">
+                {paypalConfigured ? 'Preferred · USD' : 'Preferred'}
+              </span>
+            </div>
+            <div className="text-[10px] text-zinc-400 mt-0.5 truncate">
+              PayPal Balance · Global Cards
+            </div>
+          </button>
+
+          <button
+            type="button"
+            disabled={loading}
             onClick={() => setPaymentMethod('paystack')}
             className={`p-2.5 rounded-2xl border text-left transition cursor-pointer disabled:opacity-60 ${
               paymentMethod === 'paystack'
@@ -1047,27 +1068,6 @@ export function TopUpModal({
             </div>
             <div className="text-[10px] text-zinc-400 mt-0.5 truncate">
               M-Pesa · Visa · Mastercard
-            </div>
-          </button>
-
-          <button
-            type="button"
-            disabled={loading}
-            onClick={() => setPaymentMethod('paypal')}
-            className={`p-2.5 rounded-2xl border text-left transition cursor-pointer disabled:opacity-60 ${
-              paymentMethod === 'paypal'
-                ? 'bg-vybeCyan/12 border-vybeCyan text-white'
-                : 'bg-card border-white/10 text-zinc-300 hover:border-white/25'
-            }`}
-          >
-            <div className="flex items-center justify-between gap-1">
-              <span className="font-display font-bold text-xs">PayPal</span>
-              <span className="text-[10px] font-bold text-vybeCyan">
-                {paypalConfigured ? 'Ready · USD' : 'Alternative'}
-              </span>
-            </div>
-            <div className="text-[10px] text-zinc-400 mt-0.5 truncate">
-              PayPal Balance · Global Cards
             </div>
           </button>
         </div>
@@ -1406,7 +1406,7 @@ export function MobileHubDrawer({
       ),
     },
     { id: 'wallet', label: 'Wallet & Ledger', icon: <Coins className="w-5 h-5 text-vybeCyan" /> },
-    { id: 'premium', label: 'Premium', icon: <Crown className="w-5 h-5 text-vybeCyan" /> },
+    { id: 'premium', label: 'VYBE+ Premium', icon: <Crown className="w-5 h-5 text-vybePurple" /> },
     // Row 2: Social & Discovery
     { id: 'friends', label: 'Friends', icon: <UserPlus className="w-5 h-5 text-vybeCyan" /> },
     { id: 'communities', label: 'Communities', icon: <Users className="w-5 h-5 text-vybeCyan" /> },

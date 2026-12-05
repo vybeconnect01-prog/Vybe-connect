@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  Bell,
   Camera,
   CheckCheck,
   ChevronDown,
@@ -27,13 +28,17 @@ import {
   Zap,
 } from 'lucide-react';
 import {
+  AppSection,
   DirectMessageItem,
   DirectMessageThread,
   InboxNotification,
   UserProfile,
+  UserSubscriptionState,
 } from '../types/vybe';
 import { getInitials } from '../utils/formatters';
 import { CREATOR_MEDIA } from '../assets/creatorMedia';
+import { SponsoredPlacementCard } from './SponsoredPlacementCard';
+import { VybePremiumBadge } from './VybePremiumBadge';
 import { StatusCreator, WhatsAppStatusRow } from './WhatsAppStatusRow';
 
 interface InboxViewProps {
@@ -41,6 +46,10 @@ interface InboxViewProps {
   notifications: InboxNotification[];
   threads: DirectMessageThread[];
   giftsVisible?: boolean;
+  premiumState?: UserSubscriptionState | null;
+  getAuthToken?: () => Promise<string | null>;
+  onOpenPremium?: () => void;
+  onNavigateSection?: (section: AppSection) => void;
   onMarkAllRead: () => void;
   onSendDirectMessage: (
     threadId: string,
@@ -134,6 +143,10 @@ export function InboxView({
   notifications,
   threads,
   giftsVisible = false,
+  premiumState = null,
+  getAuthToken,
+  onOpenPremium,
+  onNavigateSection,
   onMarkAllRead,
   onSendDirectMessage,
   onMarkThreadRead,
@@ -146,6 +159,10 @@ export function InboxView({
   systemPermission = 'default',
   onSyncSystemNotifications,
 }: InboxViewProps) {
+  const isAdFree = Boolean(premiumState?.entitlements?.adFree);
+  const isPremiumActive = Boolean(premiumState?.entitlements?.isActive);
+  const showPremiumBadge =
+    isPremiumActive && premiumState?.preferences?.showBadge !== false;
   const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
   const [deleteTargetThread, setDeleteTargetThread] =
     useState<DirectMessageThread | null>(null);
@@ -327,6 +344,8 @@ export function InboxView({
 
   const latestActivity = socialActivity[0];
   const hasUnreadActivity = socialActivity.some((n) => n.unread);
+  const latestSystem = systemNotifs[0];
+  const hasUnreadSystem = systemNotifs.some((n) => n.unread);
 
   const q = searchQuery.trim().toLowerCase();
   const visibleThreads = threads.filter((t) => {
@@ -904,6 +923,9 @@ export function InboxView({
             <span className="font-display font-extrabold text-lg text-white">
               Inbox
             </span>
+            {showPremiumBadge && (
+              <VybePremiumBadge active={isPremiumActive} showBadge size="xs" />
+            )}
             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-card border border-white/10">
               <span
                 className={`w-2.5 h-2.5 rounded-full ${
@@ -1054,8 +1076,47 @@ export function InboxView({
               <ChevronRight className="w-4 h-4 text-zinc-600" />
             </div>
           </button>
+
+          <button
+            type="button"
+            onClick={() => setDrawerMode('system')}
+            className="w-full py-2.5 flex items-center justify-between gap-3 hover:bg-white/[0.03] rounded-2xl px-1 transition cursor-pointer text-left"
+          >
+            <div className="flex items-center gap-3.5 min-w-0">
+              <div className="w-12 h-12 rounded-full bg-card border border-vybeCyan/30 flex items-center justify-center text-vybeCyan shrink-0">
+                <Bell className="w-5 h-5" />
+              </div>
+              <div className="min-w-0">
+                <div className="text-[15px] font-bold text-white truncate">
+                  System notifications
+                </div>
+                <div className="text-xs text-zinc-400 truncate mt-0.5">
+                  {latestSystem
+                    ? latestSystem.text
+                    : 'Security alerts, account updates & system messages'}
+                </div>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {hasUnreadSystem && (
+                <span className="w-2 h-2 rounded-full bg-vybeCyan" />
+              )}
+              <ChevronRight className="w-4 h-4 text-zinc-600" />
+            </div>
+          </button>
         </div>
         </>
+        )}
+
+        {!isAdFree && (
+          <SponsoredPlacementCard
+            surface="chat"
+            adFree={isAdFree}
+            getAuthToken={getAuthToken}
+            onUpgrade={onOpenPremium}
+            onAction={(a) => onNavigateSection?.(a as AppSection)}
+            className="mx-4 mt-1 mb-2"
+          />
         )}
 
         {/* Conversations List (Matches Screenshot Rows) */}

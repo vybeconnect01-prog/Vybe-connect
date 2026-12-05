@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Bell,
   Bookmark,
   Check,
   ChevronDown,
@@ -17,11 +16,21 @@ import {
   Share2,
   ShieldCheck,
   Sparkles,
+  UserPlus,
 } from 'lucide-react';
 import { VIBE_THEMES } from '../data/seedData';
-import { FeedMode, GiftTier, LiveChatMessage, VybePost } from '../types/vybe';
+import {
+  AppSection,
+  FeedMode,
+  GiftTier,
+  LiveChatMessage,
+  UserSubscriptionState,
+  VybePost,
+} from '../types/vybe';
 import { LiveStreamView } from './LiveStreamView';
 import { MotionCanvas } from './MotionCanvas';
+import { SponsoredPlacementCard } from './SponsoredPlacementCard';
+import { VybePremiumBadge } from './VybePremiumBadge';
 
 interface HeartBurst {
   id: string;
@@ -36,7 +45,8 @@ interface FeedViewProps {
   feedMode: FeedMode;
   activePostId: string;
   soundEnabled: boolean;
-  unreadCount: number;
+  unreadCount?: number;
+  pendingFriendRequestsCount?: number;
   liveHostHandle: string;
   liveHostInitials: string;
   liveTitle: string;
@@ -68,7 +78,8 @@ interface FeedViewProps {
   onReportTarget: (targetType: 'video' | 'stream', targetId: string) => void;
   onHashtagClick: (tag: string) => void;
   onOpenDiscover: () => void;
-  onOpenNotifications: () => void;
+  onOpenFriends?: () => void;
+  onOpenNotifications?: () => void;
   onOpenHub: () => void;
   onToggleLiveFollow: () => void;
   onSendLiveChat: (text: string) => void;
@@ -76,6 +87,10 @@ interface FeedViewProps {
   onOpenMusicDiscover?: (soundName?: string) => void;
   onRegisterView?: (postId: string) => void;
   onPromoteVideo?: (postId: string) => void;
+  premiumState?: UserSubscriptionState | null;
+  getAuthToken?: () => Promise<string | null>;
+  onOpenPremium?: () => void;
+  onNavigateSection?: (section: AppSection) => void;
 }
 
 interface ManagedFeedVideoProps {
@@ -191,6 +206,8 @@ interface FeedPostSlideProps {
   onReportVideo: (postId: string) => void;
   onHashtagClick: (tag: string) => void;
   onPromoteVideo?: (postId: string) => void;
+  adFree?: boolean;
+  showOwnPremiumBadge?: boolean;
 }
 
 const FeedPostSlide = React.memo(function FeedPostSlide({
@@ -215,6 +232,8 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
   onReportVideo,
   onHashtagClick,
   onPromoteVideo,
+  adFree = false,
+  showOwnPremiumBadge = false,
 }: FeedPostSlideProps) {
   const isActive = distanceFromActive === 0;
   const inMediaWindow = distanceFromActive <= 1;
@@ -298,8 +317,8 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
         className="absolute inset-0 pointer-events-none bg-gradient-to-t from-black/80 via-transparent to-black/20"
       />
 
-      {/* Subtle Sponsored / Promoted Disclosure Label */}
-      {(post.isSponsored || post.isPromoted) && (
+      {/* Subtle Sponsored / Promoted Disclosure Label (Ad-free hides sponsored tags) */}
+      {((post.isSponsored && !adFree) || post.isPromoted) && (
         <div className="absolute top-2.5 left-3 z-20 px-2 py-0.5 rounded bg-black/60 text-[10px] font-semibold text-amber-300 inline-flex items-center gap-1">
           {post.isPromoted && !post.isSponsored ? (
             <>
@@ -483,6 +502,9 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
               aria-label="Verified creator"
             />
           )}
+          {post.isMine && showOwnPremiumBadge && (
+            <VybePremiumBadge active showBadge size="xs" />
+          )}
           <span className="inline-flex items-center gap-1 text-[10px] font-mono text-zinc-300/90 tabular-nums drop-shadow">
             <Eye className="w-3 h-3 text-vybeCyan" />
             {(post.views ?? 0).toLocaleString()}
@@ -548,7 +570,7 @@ export function FeedView({
   feedMode,
   activePostId,
   soundEnabled,
-  unreadCount,
+  pendingFriendRequestsCount = 0,
   liveHostHandle,
   liveHostInitials,
   liveTitle,
@@ -580,7 +602,7 @@ export function FeedView({
   onReportTarget,
   onHashtagClick,
   onOpenDiscover,
-  onOpenNotifications,
+  onOpenFriends,
   onOpenHub,
   onToggleLiveFollow,
   onSendLiveChat,
@@ -588,7 +610,15 @@ export function FeedView({
   onOpenMusicDiscover,
   onRegisterView,
   onPromoteVideo,
+  premiumState = null,
+  getAuthToken,
+  onOpenPremium,
+  onNavigateSection,
 }: FeedViewProps) {
+  const isAdFree = Boolean(premiumState?.entitlements?.adFree);
+  const showOwnPremiumBadge = Boolean(
+    premiumState?.entitlements?.isActive && premiumState?.preferences?.showBadge !== false
+  );
   const containerRef = useRef<HTMLDivElement | null>(null);
   const musicUploadInputRef = useRef<HTMLInputElement | null>(null);
   const viewedPostsRef = useRef<Set<string>>(new Set());
@@ -804,7 +834,7 @@ export function FeedView({
       />
       {/* Compact 2-Row Top Header Above Video Viewport */}
       <header className="shrink-0 z-30 bg-[#0B0B0F] border-b border-white/8 px-3 pt-2 pb-0">
-        {/* Row 1: VYBE CONNECT wordmark + Search & Notification Bell */}
+        {/* Row 1: VYBE CONNECT wordmark + Search & Friends */}
         <div className="flex items-center justify-between gap-2 pb-1">
           <button
             type="button"
@@ -833,14 +863,19 @@ export function FeedView({
 
             <button
               type="button"
-              onClick={onOpenNotifications}
-              aria-label="Open notifications and inbox"
-              className="relative w-8 h-8 rounded-full hover:bg-white/10 flex items-center justify-center text-white transition cursor-pointer shrink-0"
+              onClick={() => (onOpenFriends ? onOpenFriends() : onNavigateSection?.('friends'))}
+              aria-label={
+                pendingFriendRequestsCount > 0
+                  ? `Open Friends (${pendingFriendRequestsCount} pending friend requests)`
+                  : 'Open Friends'
+              }
+              title="Friends"
+              className="relative w-8 h-8 rounded-full hover:bg-white/10 flex items-center justify-center text-white hover:text-vybeCyan transition cursor-pointer shrink-0"
             >
-              <Bell className="w-4.5 h-4.5 fill-white" />
-              {unreadCount > 0 && (
-                <span className="absolute -top-0.5 -right-0.5 min-w-[16px] h-[16px] px-1 rounded-full bg-vybePurple text-white text-[9px] font-extrabold flex items-center justify-center leading-none border-2 border-[#10101B] font-mono tabular-nums">
-                  {unreadCount > 9 ? '9+' : unreadCount}
+              <UserPlus className="w-4.5 h-4.5" />
+              {pendingFriendRequestsCount > 0 && (
+                <span className="absolute -top-0.5 -right-0.5 min-w-[16px] h-[16px] px-1 rounded-full bg-vybePink text-white text-[9px] font-extrabold flex items-center justify-center leading-none border-2 border-[#10101B] font-mono tabular-nums">
+                  {pendingFriendRequestsCount > 9 ? '9+' : pendingFriendRequestsCount}
                 </span>
               )}
             </button>
@@ -869,6 +904,22 @@ export function FeedView({
           })}
         </div>
       </header>
+
+      {/* Ad-Free Enforced Sponsored Banner (Hidden completely for VYBE+ members) */}
+      {!isAdFree && feedMode !== 'live' && (
+        <SponsoredPlacementCard
+          surface="home"
+          adFree={isAdFree}
+          getAuthToken={getAuthToken}
+          onUpgrade={onOpenPremium}
+          onAction={(act) => {
+            if (act === 'premium') onOpenPremium?.();
+            else if (act === 'discover') onOpenDiscover();
+            else if (onNavigateSection) onNavigateSection(act as AppSection);
+          }}
+          className="mx-3 my-1.5 shrink-0"
+        />
+      )}
 
       {/* Main Stage Area */}
       <div className="relative flex-1 w-full overflow-hidden">
@@ -965,6 +1016,8 @@ export function FeedView({
                   onReportVideo={handleReportVideo}
                   onHashtagClick={onHashtagClick}
                   onPromoteVideo={onPromoteVideo}
+                  adFree={isAdFree}
+                  showOwnPremiumBadge={showOwnPremiumBadge}
                 />
               ))
             )}

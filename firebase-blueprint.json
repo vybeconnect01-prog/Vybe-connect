@@ -16,7 +16,7 @@
         "likesCount": { "type": "integer" },
         "verified": { "type": "boolean" },
         "ageVerified": { "type": "boolean" },
-        "subscriptionTier": { "type": "string", "enum": ["free", "basic", "pro", "ultimate"] },
+        "subscriptionTier": { "type": "string", "enum": ["free", "vybe_plus_monthly", "vybe_plus_annual", "vybe_plus", "basic", "pro", "ultimate"] },
         "accountStatus": { "type": "string", "enum": ["active", "suspended"] },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }

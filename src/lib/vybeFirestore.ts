@@ -611,15 +611,10 @@ export async function persistVerifiedPaystackPurchase(params: {
         createdAt: serverTimestamp(),
       });
 
-      tx.update(walletRef, {
-        purchasedCoins: nextWallet.purchasedCoins,
-        bonusCoins: nextWallet.bonusCoins,
-        updatedAt: serverTimestamp(),
-      });
-
-      if (subscriptionTier) {
-        tx.update(doc(db, 'users', uid), {
-          subscriptionTier,
+      if (txType !== 'subscription') {
+        tx.update(walletRef, {
+          purchasedCoins: nextWallet.purchasedCoins,
+          bonusCoins: nextWallet.bonusCoins,
           updatedAt: serverTimestamp(),
         });
       }

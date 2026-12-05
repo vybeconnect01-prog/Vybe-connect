@@ -19,12 +19,15 @@ import {
   X,
 } from 'lucide-react';
 import { VIBE_THEMES } from '../data/seedData';
+import { PREMIUM_PROFILE_THEMES } from '../data/premiumConfig';
 import {
   ProfileTab,
   UserProfile,
+  UserSubscriptionState,
   VybePost,
 } from '../types/vybe';
 import { formatNumber, getInitials } from '../utils/formatters';
+import { VybePremiumBadge } from './VybePremiumBadge';
 
 export interface ProfileViewerEntry {
   id: string;
@@ -41,6 +44,9 @@ interface ProfileViewProps {
   profileViewHistoryEnabled?: boolean;
   followedHandles?: string[];
   followerHandles?: string[];
+  premiumState?: UserSubscriptionState | null;
+  getAuthToken?: () => Promise<string | null>;
+  onOpenPremium?: () => void;
   onToggleFollowHandle?: (handle: string) => void;
   onToggleLikePost?: (postId: string) => void;
   onToggleProfileViewHistory?: (enabled: boolean) => void;
@@ -61,6 +67,9 @@ export function ProfileView({
   profileViewHistoryEnabled = true,
   followedHandles = [],
   followerHandles = [],
+  premiumState = null,
+  getAuthToken,
+  onOpenPremium,
   onToggleFollowHandle,
   onToggleLikePost,
   onToggleProfileViewHistory,
@@ -74,6 +83,7 @@ export function ProfileView({
 }: ProfileViewProps) {
   const [deleteTargetPost, setDeleteTargetPost] = useState<VybePost | null>(null);
   const [profileViewsOpen, setProfileViewsOpen] = useState(false);
+  const [serverProfileVisitors, setServerProfileVisitors] = useState<ProfileViewerEntry[]>([]);
   const [statsModal, setStatsModal] = useState<'following' | 'followers' | 'likes' | null>(null);
   const [postSort, setPostSort] = useState<'latest' | 'popular'>('latest');
   const avatarInputRef = useRef<HTMLInputElement | null>(null);
@@ -119,14 +129,31 @@ export function ProfileView({
       : likedPosts;
 
   const initials = getInitials(user.name);
-  const tierLabel =
-    user.subscriptionTier === 'ultimate'
-      ? 'Vybe Ultimate'
-      : user.subscriptionTier === 'pro'
-      ? 'Vybe Pro'
-      : user.subscriptionTier === 'basic'
-      ? 'Basic Premium'
-      : 'Member';
+  const isPremiumActive = Boolean(premiumState?.entitlements?.isActive);
+  const showPremiumBadge = isPremiumActive && premiumState?.preferences?.showBadge !== false;
+  const activeProfileTheme =
+    (isPremiumActive
+      ? PREMIUM_PROFILE_THEMES.find((t) => t.id === premiumState?.preferences?.profileTheme)
+      : null) ?? PREMIUM_PROFILE_THEMES[0];
+  const profileEffect = isPremiumActive
+    ? premiumState?.preferences?.profileEffect || 'none'
+    : 'none';
+  const customTagline = isPremiumActive
+    ? premiumState?.preferences?.customTagline?.trim() || ''
+    : '';
+  const avatarRingClass =
+    profileEffect === 'amethyst_shimmer'
+      ? 'bg-gradient-to-br from-[#A020F0] via-white to-[#7C3AED] shadow-[0_0_28px_rgba(160,32,240,0.55)]'
+      : profileEffect === 'obsidian_aura'
+      ? 'bg-gradient-to-br from-white via-zinc-500 to-black shadow-[0_0_24px_rgba(255,255,255,0.22)]'
+      : profileEffect === 'pulse_ring'
+      ? 'bg-gradient-to-br from-[#A020F0] to-[#C084FC] ring-2 ring-[#A020F0]/50 shadow-[0_0_26px_rgba(160,32,240,0.45)]'
+      : 'vybe-gradient-bg shadow-[0_0_24px_rgba(160,32,240,0.3)]';
+  const tierLabel = isPremiumActive
+    ? premiumState?.planId === 'vybe_plus_annual'
+      ? 'VYBE+ Annual'
+      : 'VYBE+ Monthly'
+    : 'Member';
 
   const followingMap = new Map<string, string>();
   followedHandles.forEach((h) => {
@@ -188,23 +215,58 @@ export function ProfileView({
                 aria-label="Verified creator"
               />
             )}
-            <span className="text-[11px] font-bold text-vybeCyan shrink-0 inline-flex items-center gap-1 whitespace-nowrap">
-              {user.subscriptionTier !== 'free' && (
-                <Crown className="w-3 h-3 text-amber-300" />
-              )}
-              <span>· {tierLabel}</span>
-            </span>
+            {showPremiumBadge ? (
+              <VybePremiumBadge active={isPremiumActive} showBadge size="xs" />
+            ) : (
+              <span className="text-[11px] font-bold text-zinc-400 shrink-0 inline-flex items-center gap-1 whitespace-nowrap">
+                <span>· {tierLabel}</span>
+              </span>
+            )}
             <button
               type="button"
-              onClick={() => setProfileViewsOpen(true)}
+              onClick={() => {
+                setProfileViewsOpen(true);
+                if (isPremiumActive && getAuthToken) {
+                  void getAuthToken().then(async (token) => {
+                    if (!token) return;
+                    try {
+                      const res = await fetch('/api/creator/analytics?range=daily', {
+                        headers: { Authorization: `Bearer ${token}` },
+                      });
+                      if (!res.ok) return;
+                      const data = (await res.json()) as {
+                        analytics?: {
+                          recentProfileVisitors?: Array<{
+                            id: string;
+                            viewerName: string;
+                            viewerHandle: string;
+                            visitedAt: string;
+                          }>;
+                        };
+                      };
+                      const rows = data.analytics?.recentProfileVisitors ?? [];
+                      setServerProfileVisitors(
+                        rows.map((r) => ({
+                          id: r.id,
+                          name: r.viewerName || r.viewerHandle,
+                          handle: r.viewerHandle,
+                          viewedAt: new Date(r.visitedAt).toLocaleString(),
+                        }))
+                      );
+                    } catch {
+                      // Non-blocking fallback to local viewers
+                    }
+                  });
+                }
+              }}
               aria-label="Profile views"
               title="Profile views (Footsteps)"
               className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white/8 hover:bg-white/15 border border-white/10 text-zinc-200 hover:text-vybeCyan transition cursor-pointer shrink-0"
             >
               <Footprints className="w-3.5 h-3.5 text-vybeCyan" />
-              {profileViewers.length > 0 && (
+              {(serverProfileVisitors.length > 0 ? serverProfileVisitors.length : profileViewers.length) > 0 && (
                 <span className="text-[10px] font-mono font-bold tabular-nums">
-                  {profileViewers.length}
+                  {serverProfileVisitors.length > 0 ? serverProfileVisitors.length : profileViewers.length}
                 </span>
               )}
             </button>
@@ -245,14 +307,16 @@ export function ProfileView({
           </div>
         </div>
 
-        {/* Avatar, Handle & Bio */}
-        <div className="flex flex-col items-center text-center mt-2">
+        {/* Avatar, Handle, Premium Theme Surface & Bio */}
+        <div
+          className={`flex flex-col items-center text-center mt-2 rounded-2xl border p-5 transition ${activeProfileTheme.bannerClass}`}
+        >
           <div className="relative w-24 h-24">
             <label
               htmlFor="vybe-profile-avatar-input"
               aria-label="Upload profile photo from phone gallery"
               title="Tap to open phone gallery and upload profile photo"
-              className="group relative block w-24 h-24 rounded-full vybe-gradient-bg p-1 shadow-[0_0_30px_rgba(160,32,240,0.38)] hover:brightness-110 active:scale-95 transition cursor-pointer"
+              className={`group relative block w-24 h-24 rounded-full p-1 hover:brightness-110 active:scale-95 transition cursor-pointer ${avatarRingClass}`}
             >
               <div className="w-full h-full rounded-full bg-zinc-900 flex items-center justify-center font-display font-extrabold text-2xl text-white overflow-hidden">
                 {user.avatarUrl ? (
@@ -285,9 +349,19 @@ export function ProfileView({
               />
             </label>
           </div>
-          <h2 className="font-display font-bold text-base text-white mt-3">
-            {user.handle}
-          </h2>
+          <div className="mt-3 flex items-center justify-center gap-2 flex-wrap">
+            <h2 className="font-display font-bold text-base text-white">
+              {user.handle}
+            </h2>
+            {showPremiumBadge && (
+              <VybePremiumBadge active={isPremiumActive} showBadge size="xs" />
+            )}
+          </div>
+          {customTagline && (
+            <div className="text-[11px] font-semibold text-[#D8B4FE] mt-1">
+              {customTagline}
+            </div>
+          )}
           <p className="text-xs text-zinc-300 mt-1.5 max-w-sm leading-relaxed">
             {user.bio}
           </p>
@@ -736,19 +810,34 @@ export function ProfileView({
                   Turn on Profile view history above to see who viewed your profile when mutual visitors have it enabled too.
                 </p>
               </div>
-            ) : profileViewers.length === 0 ? (
+            ) : (serverProfileVisitors.length > 0 ? serverProfileVisitors : profileViewers).length === 0 ? (
               <div className="py-6 text-center space-y-1.5">
                 <Footprints className="w-6 h-6 text-zinc-500 mx-auto" />
                 <div className="text-xs font-bold text-zinc-300">
                   No recent profile views yet
                 </div>
                 <p className="text-[11px] text-zinc-500 max-w-xs mx-auto">
-                  Real profile visits from verified VYBE CONNECT members will appear here.
+                  {isPremiumActive
+                    ? 'Real profile visits from verified VYBE CONNECT members will appear here.'
+                    : 'Upgrade to VYBE+ for detailed profile visitor analytics and 30-day history.'}
                 </p>
+                {!isPremiumActive && onOpenPremium && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setProfileViewsOpen(false);
+                      onOpenPremium();
+                    }}
+                    className="mt-2 min-h-[36px] px-3.5 py-1.5 rounded-xl bg-[#A020F0] text-white text-xs font-bold cursor-pointer inline-flex items-center gap-1.5"
+                  >
+                    <Crown className="w-3.5 h-3.5" />
+                    <span>Unlock VYBE+</span>
+                  </button>
+                )}
               </div>
             ) : (
               <div className="space-y-2 max-h-64 overflow-y-auto no-scrollbar">
-                {profileViewers.map((viewer) => (
+                {(serverProfileVisitors.length > 0 ? serverProfileVisitors : profileViewers).map((viewer) => (
                   <div
                     key={viewer.id}
                     className="flex items-center justify-between gap-2.5 p-2.5 rounded-2xl bg-card border border-white/10"

@@ -59,7 +59,7 @@ service cloud.firestore {
         (!('likesCount' in data) || (data.likesCount is int && data.likesCount >= 0)) &&
         (!('verified' in data) || data.verified is bool) &&
         (!('ageVerified' in data) || data.ageVerified is bool) &&
-        data.subscriptionTier in ['free', 'basic', 'pro', 'ultimate'] &&
+        data.subscriptionTier in ['free', 'vybe_plus_monthly', 'vybe_plus_annual', 'vybe_plus', 'basic', 'pro', 'ultimate'] &&
         data.accountStatus in ['active', 'suspended'] &&
         data.createdAt is timestamp;
     }
@@ -338,7 +338,7 @@ service cloud.firestore {
             isOwner(userId) &&
             incoming().verified == existing().verified &&
             incoming().accountStatus == existing().accountStatus &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'username', 'bio', 'interests', 'avatarInitials', 'followingCount', 'subscriptionTier', 'updatedAt']) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'username', 'bio', 'interests', 'avatarInitials', 'followingCount', 'updatedAt']) &&
             incoming().updatedAt == request.time
           )
         );

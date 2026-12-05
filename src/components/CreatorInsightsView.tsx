@@ -15,9 +15,13 @@ import {
   BarChart3,
   Clock,
   Coins,
+  Crown,
   Download,
+  Eye,
   Gift,
   Heart,
+  Lock,
+  MessageSquare,
   Play,
   Plus,
   RefreshCw,
@@ -25,6 +29,7 @@ import {
   Share2,
   Sparkles,
   TrendingUp,
+  Users,
   Video,
 } from 'lucide-react';
 import {
@@ -33,10 +38,12 @@ import {
   formatKesAmount,
 } from '../data/giftCatalogue';
 import {
+  CreatorAnalyticsPayload,
   EconomyConfig,
   GiftTier,
   ReceivedGiftRecord,
   UserProfile,
+  UserSubscriptionState,
   VybePost,
 } from '../types/vybe';
 import { buildWeeklyGiftReport } from '../utils/weeklyGiftReport';
@@ -49,7 +56,9 @@ interface CreatorInsightsViewProps {
   receivedGifts?: ReceivedGiftRecord[];
   giftCatalog?: GiftTier[];
   economyConfig?: EconomyConfig;
+  premiumState?: UserSubscriptionState | null;
   getAuthToken?: () => Promise<string | null>;
+  onOpenPremium?: () => void;
   onOpenCreate: () => void;
   onJumpToPost: (postId: string) => void;
 }
@@ -283,7 +292,9 @@ export function CreatorInsightsView({
   receivedGifts = [],
   giftCatalog = INITIAL_GIFT_CATALOGUE,
   economyConfig = DEFAULT_ECONOMY_CONFIG,
+  premiumState = null,
   getAuthToken,
+  onOpenPremium,
   onOpenCreate,
   onJumpToPost,
 }: CreatorInsightsViewProps) {
@@ -297,6 +308,36 @@ export function CreatorInsightsView({
   const [generatingGiftReport, setGeneratingGiftReport] = useState(false);
   const [reportGeneratedNonce, setReportGeneratedNonce] = useState<number>(0);
   const [previewWeeklySample, setPreviewWeeklySample] = useState(false);
+  const [analyticsRange, setAnalyticsRange] = useState<'daily' | 'weekly' | 'monthly'>('weekly');
+  const [serverAnalytics, setServerAnalytics] = useState<CreatorAnalyticsPayload | null>(null);
+  const [loadingServerAnalytics, setLoadingServerAnalytics] = useState(false);
+
+  const isCreatorAnalyticsEntitled = Boolean(premiumState?.entitlements?.creatorAnalytics);
+
+  const loadCreatorAnalytics = useCallback(async () => {
+    if (!getAuthToken) return;
+    setLoadingServerAnalytics(true);
+    try {
+      const token = await getAuthToken();
+      if (!token) return;
+      const res = await fetch(`/api/creator/analytics?range=${analyticsRange}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as { analytics?: CreatorAnalyticsPayload };
+      if (data.analytics) {
+        setServerAnalytics(data.analytics);
+      }
+    } catch {
+      // keep fallback offline
+    } finally {
+      setLoadingServerAnalytics(false);
+    }
+  }, [analyticsRange, getAuthToken]);
+
+  useEffect(() => {
+    void loadCreatorAnalytics();
+  }, [loadCreatorAnalytics, isCreatorAnalyticsEntitled]);
 
   const syncServerReceivedGifts = useCallback(async () => {
     if (!getAuthToken) return;
@@ -730,6 +771,290 @@ export function CreatorInsightsView({
         </div>
       </div>
 
+      {/* VYBE+ Real Server Creator Analytics & Profile Visitors */}
+      {!isCreatorAnalyticsEntitled || serverAnalytics?.entitled === false ? (
+        <div className="rounded-2xl border border-[#A020F0]/40 bg-[#121218] p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-[#A020F0]/15 border border-[#A020F0]/40 flex items-center justify-center shrink-0">
+                <Lock className="w-5 h-5 text-[#C084FC]" />
+              </div>
+              <div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <h2 className="font-display font-extrabold text-base text-white">
+                    VYBE+ Creator Analytics
+                  </h2>
+                  <span className="px-2 py-0.5 rounded-md bg-black border border-[#A020F0]/50 text-[10px] font-bold text-[#D8B4FE]">
+                    VYBE+ Benefit
+                  </span>
+                </div>
+                <p className="text-xs text-zinc-400 mt-1 max-w-xl leading-relaxed">
+                  Unlock real-time Daily, Weekly &amp; Monthly post views, engagement rates, follower growth, top performing posts, gift conversion revenue, and verified profile visitors.
+                </p>
+              </div>
+            </div>
+            {onOpenPremium && (
+              <button
+                type="button"
+                onClick={onOpenPremium}
+                className="min-h-[42px] px-4 py-2 rounded-xl bg-[#A020F0] hover:bg-[#8E1BD8] text-white text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer shrink-0"
+              >
+                <Crown className="w-4 h-4" />
+                <span>Unlock VYBE+ Analytics</span>
+              </button>
+            )}
+          </div>
+
+          <div className="grid grid-cols-3 gap-3">
+            <div className="bg-black/60 border border-white/10 rounded-xl p-3">
+              <div className="text-[11px] text-zinc-400">Your Published Posts</div>
+              <div className="font-mono tabular-nums font-extrabold text-lg text-white mt-1">
+                {userPublishedPosts.length}
+              </div>
+            </div>
+            <div className="bg-black/60 border border-white/10 rounded-xl p-3">
+              <div className="text-[11px] text-zinc-400">Likes Summary</div>
+              <div className="font-mono tabular-nums font-extrabold text-lg text-white mt-1">
+                {userPublishedPosts.reduce((s, p) => s + (p.likes || 0), 0).toLocaleString()}
+              </div>
+            </div>
+            <div className="bg-black/60 border border-white/10 rounded-xl p-3">
+              <div className="text-[11px] text-zinc-400">Detailed Trends &amp; Visitors</div>
+              <div className="font-mono tabular-nums font-extrabold text-sm text-[#D8B4FE] mt-1.5">
+                Locked · VYBE+
+              </div>
+            </div>
+          </div>
+        </div>
+      ) : (
+        <div className="rounded-2xl border border-[#A020F0]/40 bg-[#121218] p-5 space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <div className="flex items-center gap-2 flex-wrap">
+                <h2 className="font-display font-extrabold text-base lg:text-lg text-white flex items-center gap-2">
+                  <Crown className="w-4 h-4 text-[#C084FC]" />
+                  <span>VYBE+ Real Creator Analytics</span>
+                </h2>
+                <span className="px-2 py-0.5 rounded-md bg-[#A020F0]/20 border border-[#A020F0]/45 text-[10px] font-bold text-[#D8B4FE]">
+                  Active
+                </span>
+              </div>
+              <p className="text-xs text-zinc-400 mt-0.5">
+                Authoritative server metrics from posts, gifts, live arcade games, and profile visits
+              </p>
+            </div>
+
+            <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-black border border-white/10">
+              {(['daily', 'weekly', 'monthly'] as const).map((r) => (
+                <button
+                  key={r}
+                  type="button"
+                  onClick={() => setAnalyticsRange(r)}
+                  className={`min-h-[34px] px-3 py-1 rounded-lg text-xs font-bold capitalize cursor-pointer transition ${
+                    analyticsRange === r
+                      ? 'bg-[#A020F0] text-white'
+                      : 'text-zinc-400 hover:text-white'
+                  }`}
+                >
+                  {r}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {loadingServerAnalytics && !serverAnalytics ? (
+            <div className="py-6 text-center text-xs text-zinc-400">
+              Loading creator analytics...
+            </div>
+          ) : serverAnalytics ? (
+            <>
+              <div className="grid grid-cols-2 lg:grid-cols-6 gap-3">
+                <div className="bg-black/60 border border-white/10 rounded-xl p-3">
+                  <div className="flex items-center justify-between text-[11px] text-zinc-400">
+                    <span>Views</span>
+                    <Eye className="w-3.5 h-3.5 text-[#C084FC]" />
+                  </div>
+                  <div className="font-mono tabular-nums font-extrabold text-lg text-white mt-1">
+                    {serverAnalytics.summary.totalViews.toLocaleString()}
+                  </div>
+                  <div className="text-[10px] font-mono text-[#D8B4FE]">
+                    {serverAnalytics.summary.viewsDeltaPct >= 0 ? '+' : ''}
+                    {serverAnalytics.summary.viewsDeltaPct}% period
+                  </div>
+                </div>
+
+                <div className="bg-black/60 border border-white/10 rounded-xl p-3">
+                  <div className="flex items-center justify-between text-[11px] text-zinc-400">
+                    <span>Engagement Rate</span>
+                    <TrendingUp className="w-3.5 h-3.5 text-[#C084FC]" />
+                  </div>
+                  <div className="font-mono tabular-nums font-extrabold text-lg text-white mt-1">
+                    {serverAnalytics.summary.engagementRatePct}%
+                  </div>
+                  <div className="text-[10px] font-mono text-zinc-400">
+                    {serverAnalytics.summary.engagementDeltaPct >= 0 ? '+' : ''}
+                    {serverAnalytics.summary.engagementDeltaPct}% vs prior
+                  </div>
+                </div>
+
+                <div className="bg-black/60 border border-white/10 rounded-xl p-3">
+                  <div className="flex items-center justify-between text-[11px] text-zinc-400">
+                    <span>Interactions</span>
+                    <MessageSquare className="w-3.5 h-3.5 text-white" />
+                  </div>
+                  <div className="font-mono tabular-nums font-extrabold text-lg text-white mt-1">
+                    {(
+                      serverAnalytics.summary.totalLikes +
+                      serverAnalytics.summary.totalComments +
+                      serverAnalytics.summary.totalShares
+                    ).toLocaleString()}
+                  </div>
+                  <div className="text-[10px] font-mono text-zinc-400">
+                    {serverAnalytics.summary.totalLikes} likes · {serverAnalytics.summary.totalShares} shares
+                  </div>
+                </div>
+
+                <div className="bg-black/60 border border-white/10 rounded-xl p-3">
+                  <div className="flex items-center justify-between text-[11px] text-zinc-400">
+                    <span>Followers</span>
+                    <Users className="w-3.5 h-3.5 text-[#C084FC]" />
+                  </div>
+                  <div className="font-mono tabular-nums font-extrabold text-lg text-white mt-1">
+                    {serverAnalytics.summary.followersCount.toLocaleString()}
+                  </div>
+                  <div className="text-[10px] font-mono text-zinc-400">
+                    {serverAnalytics.summary.followingCount.toLocaleString()} following
+                  </div>
+                </div>
+
+                <div className="bg-black/60 border border-white/10 rounded-xl p-3">
+                  <div className="flex items-center justify-between text-[11px] text-zinc-400">
+                    <span>Gift Revenue</span>
+                    <Coins className="w-3.5 h-3.5 text-emerald-400" />
+                  </div>
+                  <div className="font-mono tabular-nums font-extrabold text-lg text-emerald-400 mt-1">
+                    {formatKesAmount(serverAnalytics.summary.totalGiftEarningsKes)}
+                  </div>
+                  <div className="text-[10px] font-mono text-zinc-400">
+                    {serverAnalytics.summary.totalGiftsReceived} gifts
+                  </div>
+                </div>
+
+                <div className="bg-black/60 border border-white/10 rounded-xl p-3">
+                  <div className="flex items-center justify-between text-[11px] text-zinc-400">
+                    <span>Profile Views</span>
+                    <Sparkles className="w-3.5 h-3.5 text-[#C084FC]" />
+                  </div>
+                  <div className="font-mono tabular-nums font-extrabold text-lg text-white mt-1">
+                    {serverAnalytics.summary.profileVisitorsCount.toLocaleString()}
+                  </div>
+                  <div className="text-[10px] font-mono text-zinc-400">
+                    {serverAnalytics.summary.liveGamesHosted} live games
+                  </div>
+                </div>
+              </div>
+
+              {serverAnalytics.series.length > 0 && (
+                <div className="h-52 w-full bg-black/50 border border-white/8 rounded-xl p-3">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <AreaChart data={serverAnalytics.series}>
+                      <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.08)" />
+                      <XAxis dataKey="label" stroke="#9CA3AF" fontSize={11} />
+                      <YAxis stroke="#9CA3AF" fontSize={11} />
+                      <Tooltip content={<InsightsChartTooltip />} />
+                      <Area
+                        type="monotone"
+                        dataKey="views"
+                        name="Views"
+                        stroke="#A020F0"
+                        fill="#A020F0"
+                        fillOpacity={0.22}
+                      />
+                      <Area
+                        type="monotone"
+                        dataKey="likes"
+                        name="Likes"
+                        stroke="#FFFFFF"
+                        fill="#FFFFFF"
+                        fillOpacity={0.08}
+                      />
+                    </AreaChart>
+                  </ResponsiveContainer>
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                <div className="bg-black/50 border border-white/10 rounded-xl p-4 space-y-2.5">
+                  <div className="text-xs font-extrabold uppercase tracking-wider text-zinc-300">
+                    Top Posts ({serverAnalytics.topPosts.length})
+                  </div>
+                  {serverAnalytics.topPosts.length === 0 ? (
+                    <p className="text-xs text-zinc-500">
+                      Publish posts to populate top post rankings.
+                    </p>
+                  ) : (
+                    <div className="space-y-2">
+                      {serverAnalytics.topPosts.slice(0, 5).map((tp) => (
+                        <button
+                          key={tp.id}
+                          type="button"
+                          onClick={() => onJumpToPost(tp.id)}
+                          className="w-full text-left p-2.5 rounded-lg bg-[#121218] border border-white/8 hover:border-[#A020F0]/50 flex items-center justify-between gap-2 cursor-pointer transition"
+                        >
+                          <div className="min-w-0">
+                            <div className="text-xs font-bold text-white truncate">
+                              {tp.caption}
+                            </div>
+                            <div className="text-[10px] text-zinc-400">
+                              {tp.category} · {tp.views} views · {tp.likes} likes
+                            </div>
+                          </div>
+                          <span className="font-mono text-[11px] font-bold text-[#D8B4FE] shrink-0">
+                            {tp.engagementScore.toLocaleString()} pts
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="bg-black/50 border border-white/10 rounded-xl p-4 space-y-2.5">
+                  <div className="text-xs font-extrabold uppercase tracking-wider text-zinc-300">
+                    Recent Profile Visitors ({serverAnalytics.recentProfileVisitors.length})
+                  </div>
+                  {serverAnalytics.recentProfileVisitors.length === 0 ? (
+                    <p className="text-xs text-zinc-500">
+                      Profile visits from members will appear here in real time.
+                    </p>
+                  ) : (
+                    <div className="space-y-2 max-h-56 overflow-y-auto no-scrollbar">
+                      {serverAnalytics.recentProfileVisitors.slice(0, 8).map((v) => (
+                        <div
+                          key={`${v.handle}-${v.viewedAt}`}
+                          className="p-2.5 rounded-lg bg-[#121218] border border-white/8 flex items-center justify-between gap-2"
+                        >
+                          <div className="min-w-0">
+                            <div className="text-xs font-bold text-white truncate">
+                              {v.name}
+                            </div>
+                            <div className="text-[11px] text-[#D8B4FE] truncate">
+                              {v.handle}
+                            </div>
+                          </div>
+                          <span className="text-[10px] font-mono text-zinc-400 shrink-0">
+                            {new Date(v.viewedAt).toLocaleDateString()}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </>
+          ) : null}
+        </div>
+      )}
+
         {/* Weekly Top-Performing Virtual Gifts Summary Section */}
         <div className="bg-card border border-white/10 rounded-2xl p-5 space-y-5">
           <div className="flex flex-wrap items-start justify-between gap-3">
@@ -973,7 +1298,7 @@ export function CreatorInsightsView({
         </div>
 
         {/* Empty State when creator has not published any videos yet */}
-        {sourcePosts.length === 0 ? (
+        {!isCreatorAnalyticsEntitled ? null : sourcePosts.length === 0 ? (
           <div className="bg-card border border-white/10 rounded-2xl p-8 lg:p-12 text-center space-y-4">
             <div className="w-12 h-12 rounded-2xl bg-surface border border-white/10 flex items-center justify-center mx-auto text-vybeCyan">
               <Video className="w-6 h-6" />

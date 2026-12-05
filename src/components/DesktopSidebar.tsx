@@ -22,17 +22,21 @@ import { formatKesAmount } from '../data/giftCatalogue';
 import { AppSection, FeedMode, UserProfile } from '../types/vybe';
 import { getInitials } from '../utils/formatters';
 import { PWAInstallButton } from './PWAInstallBanner';
+import { VybePremiumBadge } from './VybePremiumBadge';
 
 interface DesktopSidebarProps {
   activeSection: AppSection;
   feedMode: FeedMode;
   unreadCount: number;
+  pendingFriendRequestsCount?: number;
   purchasedCoins: number;
   bonusCoins?: number;
   availableEarningsKes: number;
   user: UserProfile;
   isAdmin: boolean;
   giftsVisible?: boolean;
+  premiumActive?: boolean;
+  showPremiumBadge?: boolean;
   onNavigate: (section: AppSection) => void;
   onSwitchFeedMode: (mode: FeedMode) => void;
   onOpenCreate: () => void;
@@ -43,12 +47,15 @@ export function DesktopSidebar({
   activeSection,
   feedMode,
   unreadCount,
+  pendingFriendRequestsCount = 0,
   purchasedCoins,
   bonusCoins = 0,
   availableEarningsKes,
   user,
   isAdmin,
   giftsVisible = false,
+  premiumActive = false,
+  showPremiumBadge = true,
   onNavigate,
   onSwitchFeedMode,
   onOpenCreate,
@@ -124,7 +131,12 @@ export function DesktopSidebar({
             className={navBtnClass(activeSection === 'friends')}
           >
             <UserPlus className="w-4 h-4 shrink-0" />
-            <span>Friends</span>
+            <span className="flex-1 text-left">Friends</span>
+            {pendingFriendRequestsCount > 0 && (
+              <span className="text-[11px] font-bold text-vybePink font-mono tabular-nums">
+                {pendingFriendRequestsCount > 9 ? '9+' : pendingFriendRequestsCount}
+              </span>
+            )}
           </button>
 
           <button
@@ -209,8 +221,9 @@ export function DesktopSidebar({
             onClick={() => onNavigate('premium')}
             className={navBtnClass(activeSection === 'premium')}
           >
-            <Crown className="w-4 h-4 shrink-0 text-vybeCyan" />
-            <span>Premium</span>
+            <Crown className="w-4 h-4 shrink-0 text-[#C084FC]" />
+            <span className="flex-1 text-left">VYBE+ Premium</span>
+            {premiumActive && <VybePremiumBadge active size="xs" />}
           </button>
           <button
             type="button"
@@ -304,7 +317,12 @@ export function DesktopSidebar({
               </div>
             </div>
             <div className="min-w-0">
-              <div className="text-xs font-bold text-white truncate">{user.name}</div>
+              <div className="flex items-center gap-1.5">
+                <div className="text-xs font-bold text-white truncate">{user.name}</div>
+                {premiumActive && showPremiumBadge && (
+                  <VybePremiumBadge active size="xs" />
+                )}
+              </div>
               <div className="text-[10px] text-zinc-400 truncate">{user.handle}</div>
             </div>
           </button>

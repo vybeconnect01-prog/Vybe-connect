@@ -8,7 +8,7 @@ import {
   signOut,
   User as FirebaseUser,
 } from 'firebase/auth';
-import { ArrowLeft, Bell, Compass, Home, LayoutGrid, MessageCircle, Plus, Search, User, UserPlus } from 'lucide-react';
+import { ArrowLeft, Compass, Home, LayoutGrid, MessageCircle, Plus, Search, User, UserPlus } from 'lucide-react';
 import { CreatorStudioView } from './components/CreatorStudioView';
 import type {
   KycSubmitPayload,
@@ -21,9 +21,9 @@ import { FriendsView } from './components/FriendsView';
 import { GlobalSearchBar } from './components/GlobalSearchBar';
 import {
   LeaderboardView,
-  PremiumView,
   WalletAndGiftStoreView,
 } from './components/EconomyAndCreatorViews';
+import { VybePremiumView } from './components/VybePremiumView';
 import { FeedView } from './components/FeedView';
 import { GiftArtwork } from './components/GiftArtwork';
 import type { GiftCelebrationState } from './components/GiftCelebrationOverlay';
@@ -63,6 +63,9 @@ import {
 } from './lib/biometricAuth';
 import { OfflineIndicator } from './components/PWAInstallBanner';
 import { SoundsDiscoverView } from './components/SoundsDiscoverView';
+import {
+  DEFAULT_PREMIUM_PLAN_CONFIG,
+} from './data/premiumConfig';
 import {
   COIN_PACKAGES,
   DEFAULT_ECONOMY_CONFIG,
@@ -145,13 +148,17 @@ import {
   ModerationReport,
   MonetizationOverview,
   PaymentStatusBannerState,
+  PremiumPlanConfig,
+  PremiumUserPreferences,
   ProfileTab,
   ReceivedGiftRecord,
   ServerPaymentTransactionRecord,
   ServerWalletTransactionRecord,
   StoredPlatformSound,
+  SubscriptionPlanId,
   SupportTicket,
   UserProfile,
+  UserSubscriptionState,
   VybePost,
   WalletState,
   WithdrawalChannelDetails,
@@ -296,7 +303,28 @@ export default function App() {
   >([]);
 
   const [posts, setPosts] = useState<VybePost[]>(INITIAL_POSTS);
-  const [communities, setCommunities] = useState<CommunityItem[]>(INITIAL_COMMUNITIES);
+  const [communities, setCommunities] = useState<CommunityItem[]>(() => {
+    try {
+      const raw = localStorage.getItem('vybe_community_themes_v1');
+      if (!raw) return INITIAL_COMMUNITIES;
+      const savedThemes = JSON.parse(raw) as Record<
+        string,
+        { premiumTheme?: CommunityItem['premiumTheme']; premiumSpotlight?: string }
+      >;
+      return INITIAL_COMMUNITIES.map((c) => {
+        const override = savedThemes[c.id];
+        return override
+          ? {
+              ...c,
+              premiumTheme: override.premiumTheme ?? c.premiumTheme,
+              premiumSpotlight: override.premiumSpotlight ?? c.premiumSpotlight,
+            }
+          : c;
+      });
+    } catch {
+      return INITIAL_COMMUNITIES;
+    }
+  });
   const [matchCandidates, setMatchCandidates] = useState<MatchCandidate[]>(
     INITIAL_MATCH_CANDIDATES
   );
@@ -310,6 +338,13 @@ export default function App() {
   const [soundEnabled, setSoundEnabled] = useState(false);
   const [paystackConfigured, setPaystackConfigured] = useState(false);
   const [paypalConfigured, setPaypalConfigured] = useState(false);
+  const [googlePlayComingSoon, setGooglePlayComingSoon] = useState(true);
+  const [premiumState, setPremiumState] = useState<UserSubscriptionState | null>(null);
+  const [premiumPlanConfig, setPremiumPlanConfig] = useState<PremiumPlanConfig>(
+    DEFAULT_PREMIUM_PLAN_CONFIG
+  );
+  const [premiumLoading, setPremiumLoading] = useState(false);
+  const [pendingFriendRequestsCount, setPendingFriendRequestsCount] = useState(0);
 
   // Live Stream state
   const [liveBroadcast, setLiveBroadcast] = useState<ActiveLiveBroadcast>(
@@ -628,6 +663,76 @@ export default function App() {
     setInboxDrawerRequest({ mode: 'none', seq: Date.now() });
     setActiveSection('inbox');
   }, []);
+
+  const getAuthToken = useCallback(async (): Promise<string | null> => {
+    if (!fbUser) return null;
+    try {
+      return await fbUser.getIdToken();
+    } catch {
+      return null;
+    }
+  }, [fbUser]);
+
+  const refreshPremiumStatus = useCallback(
+    async (authUser: FirebaseUser | null = fbUser) => {
+      if (!authUser) {
+        setPremiumState(null);
+        return;
+      }
+      setPremiumLoading(true);
+      try {
+        const token = await authUser.getIdToken();
+        const res = await fetch('/api/premium/status', {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!res.ok) return;
+        const data = (await res.json()) as {
+          subscription?: UserSubscriptionState;
+        };
+        if (data.subscription) {
+          setPremiumState(data.subscription);
+          const nextTier: UserProfile['subscriptionTier'] =
+            data.subscription.entitlements.isActive && data.subscription.planId
+              ? data.subscription.planId
+              : 'free';
+          setUser((prev) => ({
+            ...prev,
+            subscriptionTier: nextTier,
+          }));
+        }
+      } catch {
+        // Keep cached premium state offline
+      } finally {
+        setPremiumLoading(false);
+      }
+    },
+    [fbUser]
+  );
+
+  const refreshPendingFriendRequests = useCallback(
+    async (authUser: FirebaseUser | null = fbUser, preferredHandle?: string) => {
+      if (!authUser) {
+        setPendingFriendRequestsCount(0);
+        return;
+      }
+      try {
+        const token = await authUser.getIdToken();
+        const targetHandle = preferredHandle || userHandleRef.current;
+        const res = await fetch(
+          `/api/friends/overview?handle=${encodeURIComponent(targetHandle)}`,
+          { headers: { Authorization: `Bearer ${token}` } }
+        );
+        if (!res.ok) return;
+        const data = (await res.json()) as { incomingRequests?: unknown[] };
+        setPendingFriendRequestsCount(
+          Array.isArray(data.incomingRequests) ? data.incomingRequests.length : 0
+        );
+      } catch {
+        // Keep current pending friend request count offline
+      }
+    },
+    [fbUser]
+  );
 
   const refreshMonetizationOverview = useCallback(async (authUser: FirebaseUser | null = fbUser) => {
     try {
@@ -1027,13 +1132,32 @@ export default function App() {
   useEffect(() => {
     fetch('/api/health')
       .then((r) => r.json())
-      .then((data: { paystackConfigured?: boolean; paypalConfigured?: boolean }) => {
-        setPaystackConfigured(Boolean(data.paystackConfigured));
-        setPaypalConfigured(Boolean(data.paypalConfigured));
-      })
+      .then(
+        (data: {
+          paystackConfigured?: boolean;
+          paypalConfigured?: boolean;
+          googlePlayBillingComingSoon?: boolean;
+        }) => {
+          setPaystackConfigured(Boolean(data.paystackConfigured));
+          setPaypalConfigured(Boolean(data.paypalConfigured));
+          setGooglePlayComingSoon(data.googlePlayBillingComingSoon !== false);
+        }
+      )
       .catch(() => {
         setPaystackConfigured(false);
         setPaypalConfigured(false);
+        setGooglePlayComingSoon(true);
+      });
+
+    fetch('/api/premium/config')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { planConfig?: PremiumPlanConfig } | null) => {
+        if (data?.planConfig) {
+          setPremiumPlanConfig(data.planConfig);
+        }
+      })
+      .catch(() => {
+        // Keep official default VYBE+ plan config
       });
 
     fetch('/api/catalog/economy')
@@ -1267,6 +1391,8 @@ export default function App() {
         setWithdrawals([]);
         setReports([]);
         setTickets([]);
+        setPremiumState(null);
+        setPendingFriendRequestsCount(0);
         return;
       }
 
@@ -1403,6 +1529,8 @@ export default function App() {
           // Server sync optional offline
         }
         await refreshServerWallet(currentUser, fallbackHandle);
+        void refreshPremiumStatus(currentUser);
+        void refreshPendingFriendRequests(currentUser, fallbackHandle);
         void refreshCreatorGiftDashboard(currentUser);
         void refreshEarningsDashboard(currentUser);
         return;
@@ -1605,6 +1733,8 @@ export default function App() {
           });
         }
         await refreshServerWallet(currentUser, resolvedHandle);
+        void refreshPremiumStatus(currentUser);
+        void refreshPendingFriendRequests(currentUser, resolvedHandle);
         void refreshCreatorGiftDashboard(currentUser);
         void refreshEarningsDashboard(currentUser);
       } catch (err) {
@@ -1616,7 +1746,13 @@ export default function App() {
       unsubAuth();
       if (unsubWallet) unsubWallet();
     };
-  }, [refreshServerWallet, refreshCreatorGiftDashboard, refreshEarningsDashboard]);
+  }, [
+    refreshServerWallet,
+    refreshPremiumStatus,
+    refreshPendingFriendRequests,
+    refreshCreatorGiftDashboard,
+    refreshEarningsDashboard,
+  ]);
 
   useEffect(() => {
     if (activeSection !== 'wallet' && activeSection !== 'giftstore') {
@@ -1633,18 +1769,19 @@ export default function App() {
     const params = new URLSearchParams(window.location.search);
     const isPayPalCallback =
       params.get('paypal_order') === '1' || params.get('paypal_cancel') === '1';
+    const isSubCallback = params.get('vybe_kind') === 'sub';
     const ref = isPayPalCallback
       ? null
       : params.get('paystack_ref') || params.get('reference') || params.get('trxref');
     if (!ref || !fbUser || verifiedPaystackRefHandled.current === ref) return;
     verifiedPaystackRefHandled.current = ref;
 
-    setActiveSection('wallet');
+    setActiveSection(isSubCallback ? 'premium' : 'wallet');
     setPaymentStatusBanner({
       status: 'verifying',
       provider: 'paystack',
       reference: ref,
-      title: 'Verifying Paystack Payment',
+      title: isSubCallback ? 'Verifying VYBE+ Payment' : 'Verifying Paystack Payment',
       message: `Confirming transaction ${ref} directly with Paystack...`,
     });
 
@@ -1670,6 +1807,7 @@ export default function App() {
           reference?: string;
           message?: string;
           error?: string;
+          premiumState?: UserSubscriptionState;
           metadata?: {
             kind?: string;
             coinsVc?: number;
@@ -1697,6 +1835,7 @@ export default function App() {
               'Paystack has not finalized this charge yet. Tap Retry Verification in a few seconds.',
           });
           await refreshServerWallet(fbUser);
+          if (isSubCallback) await refreshPremiumStatus(fbUser);
           window.history.replaceState({}, '', window.location.pathname);
           return;
         }
@@ -1707,8 +1846,8 @@ export default function App() {
             data.error ||
             data.message ||
             (isCancelled
-              ? 'Paystack checkout was cancelled. No coins were credited.'
-              : 'Paystack could not confirm payment. No coins were credited.');
+              ? 'Paystack checkout was cancelled. No charge was applied.'
+              : 'Paystack could not confirm payment.');
           setPaymentStatusBanner({
             status: isCancelled ? 'cancelled' : 'failed',
             provider: 'paystack',
@@ -1718,11 +1857,13 @@ export default function App() {
           });
           showToast(msg, '⚠️');
           await refreshServerWallet(fbUser);
+          if (isSubCallback) await refreshPremiumStatus(fbUser);
           window.history.replaceState({}, '', window.location.pathname);
           return;
         }
 
         const meta = data.metadata ?? {};
+        const isSubscription = meta.kind === 'subscription' || isSubCallback || Boolean(data.premiumState);
         const verifiedKes = Number(data.amountKes ?? 0);
         const verifiedUsd =
           typeof data.usdAmount === 'number'
@@ -1730,25 +1871,30 @@ export default function App() {
             : Math.round((verifiedKes / economyConfig.kesPerUsd) * 100) / 100;
 
         if (data.alreadyCredited) {
+          if (data.premiumState) {
+            setPremiumState(data.premiumState);
+          }
           setPaymentStatusBanner({
             status: 'successful',
             provider: 'paystack',
             reference: data.reference || ref,
-            title: 'Payment Already Verified',
-            message:
-              'This Paystack reference was already verified and credited earlier. Duplicate credit blocked.',
-            coinsCredited: Number(data.purchasedVc ?? meta.coinsVc ?? 0),
-            bonusCredited: Number(data.bonusVc ?? meta.bonusVc ?? 0),
+            title: isSubscription ? 'VYBE+ Already Verified' : 'Payment Already Verified',
+            message: isSubscription
+              ? 'This VYBE+ payment reference was already verified and activated.'
+              : 'This Paystack reference was already verified and credited earlier. Duplicate credit blocked.',
+            coinsCredited: isSubscription ? 0 : Number(data.purchasedVc ?? meta.coinsVc ?? 0),
+            bonusCredited: isSubscription ? 0 : Number(data.bonusVc ?? meta.bonusVc ?? 0),
             amountKes: verifiedKes,
           });
-          showToast('Duplicate payment reference ignored — coins already credited.', '🛡️');
+          showToast('Duplicate payment reference ignored.', '🛡️');
           await refreshServerWallet(fbUser);
+          if (isSubscription) await refreshPremiumStatus(fbUser);
           window.history.replaceState({}, '', window.location.pathname);
           return;
         }
 
-        if (meta.kind === 'subscription' && meta.planId) {
-          const planId = meta.planId;
+        if (isSubscription) {
+          const planId = (meta.planId || data.premiumState?.planId || 'vybe_plus_monthly') as UserProfile['subscriptionTier'];
           if (fbUser.emailVerified) {
             await persistVerifiedPaystackPurchase({
               uid: fbUser.uid,
@@ -1761,16 +1907,20 @@ export default function App() {
               subscriptionTier: planId,
             });
           }
+          if (data.premiumState) {
+            setPremiumState(data.premiumState);
+          }
+          setActiveSection('premium');
           setUser((prev) => ({ ...prev, subscriptionTier: planId }));
           setPaymentStatusBanner({
             status: 'successful',
             provider: 'paystack',
             reference: data.reference || ref,
-            title: 'VIP Subscription Activated',
-            message: `Your Paystack payment was verified and ${planId.toUpperCase()} is now active.`,
+            title: 'VYBE+ Membership Activated',
+            message: `Paystack verified KES ${verifiedKes.toLocaleString()} and activated VYBE+ (${planId === 'vybe_plus_annual' ? 'Annual' : 'Monthly'}). Zero coins credited.`,
             amountKes: verifiedKes,
           });
-          showToast(`Subscription upgraded to ${planId.toUpperCase()}!`, '👑');
+          showToast('Welcome to VYBE+ Premium! All 7 benefits are now active.', '👑');
         } else {
           const coinsToCredit = Number(data.purchasedVc ?? meta.coinsVc ?? 0);
           const bonusToCredit = Number(data.bonusVc ?? meta.bonusVc ?? 0);
@@ -1806,6 +1956,9 @@ export default function App() {
         }
 
         await refreshServerWallet(fbUser);
+        if (isSubscription) {
+          await refreshPremiumStatus(fbUser);
+        }
         window.history.replaceState({}, '', window.location.pathname);
       } catch {
         setPaymentStatusBanner({
@@ -1819,23 +1972,24 @@ export default function App() {
         showToast('Unable to verify Paystack transaction.', '⚠️');
       }
     })();
-  }, [fbUser, economyConfig.kesPerUsd, showToast, refreshServerWallet]);
+  }, [fbUser, economyConfig.kesPerUsd, showToast, refreshServerWallet, refreshPremiumStatus]);
 
   // 3b. PayPal Callback Capture (?paypal_order=1&token=<ORDER_ID> or ?paypal_cancel=1)
   useEffect(() => {
     if (!authInitialized) return;
     const params = new URLSearchParams(window.location.search);
+    const isSubCallback = params.get('vybe_kind') === 'sub';
     if (params.get('paypal_cancel') === '1') {
       const vybeRef = params.get('vybe_ref') || undefined;
       const orderToken = params.get('token') || undefined;
-      setActiveSection('wallet');
+      setActiveSection(isSubCallback ? 'premium' : 'wallet');
       setPaymentStatusBanner({
         status: 'cancelled',
         provider: 'paypal',
         reference: vybeRef,
         gatewayOrderId: orderToken,
-        title: 'PayPal Checkout Cancelled',
-        message: 'Checkout was cancelled before payment approval. No coins were credited.',
+        title: isSubCallback ? 'VYBE+ PayPal Checkout Cancelled' : 'PayPal Checkout Cancelled',
+        message: 'Checkout was cancelled before payment approval. No charge or activation occurred.',
       });
       showToast('PayPal checkout cancelled.', 'ℹ️');
       if (fbUser && (vybeRef || orderToken)) {
@@ -1855,6 +2009,7 @@ export default function App() {
               }),
             });
             await refreshServerWallet(fbUser);
+            if (isSubCallback) await refreshPremiumStatus(fbUser);
           } catch {
             // ignore network error
           }
@@ -1878,13 +2033,13 @@ export default function App() {
       return;
     }
     verifiedPayPalOrderHandled.current = orderId;
-    setActiveSection('wallet');
+    setActiveSection(isSubCallback ? 'premium' : 'wallet');
     setPaymentStatusBanner({
       status: 'verifying',
       provider: 'paypal',
       reference: vybeRef,
       gatewayOrderId: orderId,
-      title: 'Confirming PayPal Payment',
+      title: isSubCallback ? 'Confirming VYBE+ PayPal Payment' : 'Confirming PayPal Payment',
       message: 'Capturing and verifying your PayPal order on the server...',
     });
 
@@ -1911,8 +2066,11 @@ export default function App() {
           reference?: string;
           message?: string;
           error?: string;
+          premiumState?: UserSubscriptionState;
           metadata?: {
             kind?: string;
+            k?: string;
+            p?: string;
             coinsVc?: number;
             bonusVc?: number;
             planId?: UserProfile['subscriptionTier'];
@@ -1941,12 +2099,13 @@ export default function App() {
               'PayPal capture is still pending settlement. Tap Retry Verification in a moment.',
           });
           await refreshServerWallet(fbUser);
+          if (isSubCallback) await refreshPremiumStatus(fbUser);
           window.history.replaceState({}, '', window.location.pathname);
           return;
         }
 
         if (!res.ok || !data.verified) {
-          const msg = data.error || 'PayPal capture could not confirm payment. No coins credited.';
+          const msg = data.error || 'PayPal capture could not confirm payment.';
           setPaymentStatusBanner({
             status: resolvedStatus === 'cancelled' ? 'cancelled' : 'failed',
             provider: 'paypal',
@@ -1957,11 +2116,17 @@ export default function App() {
           });
           showToast(msg, '⚠️');
           await refreshServerWallet(fbUser);
+          if (isSubCallback) await refreshPremiumStatus(fbUser);
           window.history.replaceState({}, '', window.location.pathname);
           return;
         }
 
         const meta = data.metadata ?? {};
+        const isSubscription =
+          meta.kind === 'subscription' ||
+          meta.k === 's' ||
+          isSubCallback ||
+          Boolean(data.premiumState);
         const verifiedKes = Number(data.amountKes ?? 0);
         const verifiedUsd =
           typeof data.usdAmount === 'number'
@@ -1969,26 +2134,34 @@ export default function App() {
             : Math.round((verifiedKes / economyConfig.kesPerUsd) * 100) / 100;
 
         if (data.alreadyCredited) {
+          if (data.premiumState) {
+            setPremiumState(data.premiumState);
+          }
           setPaymentStatusBanner({
             status: 'successful',
             provider: 'paypal',
             reference: data.reference || vybeRef || `PP_${orderId}`,
             gatewayOrderId: orderId,
-            title: 'PayPal Payment Already Credited',
-            message:
-              'This PayPal order was already verified and credited. Duplicate credit blocked.',
-            coinsCredited: Number(data.purchasedVc ?? meta.coinsVc ?? 0),
-            bonusCredited: Number(data.bonusVc ?? meta.bonusVc ?? 0),
+            title: isSubscription ? 'VYBE+ Order Already Confirmed' : 'PayPal Payment Already Credited',
+            message: isSubscription
+              ? 'This PayPal VYBE+ order was already verified and activated.'
+              : 'This PayPal order was already verified and credited. Duplicate credit blocked.',
+            coinsCredited: isSubscription ? 0 : Number(data.purchasedVc ?? meta.coinsVc ?? 0),
+            bonusCredited: isSubscription ? 0 : Number(data.bonusVc ?? meta.bonusVc ?? 0),
             amountKes: verifiedKes,
           });
-          showToast('Duplicate PayPal order ignored — coins already credited.', '🛡️');
+          showToast('Duplicate PayPal order ignored.', '🛡️');
           await refreshServerWallet(fbUser);
+          if (isSubscription) await refreshPremiumStatus(fbUser);
           window.history.replaceState({}, '', window.location.pathname);
           return;
         }
 
-        if (meta.kind === 'subscription' && meta.planId) {
-          const planId = meta.planId;
+        if (isSubscription) {
+          const planId = (meta.planId ||
+            meta.p ||
+            data.premiumState?.planId ||
+            'vybe_plus_monthly') as UserProfile['subscriptionTier'];
           if (fbUser.emailVerified) {
             await persistVerifiedPaystackPurchase({
               uid: fbUser.uid,
@@ -2002,17 +2175,21 @@ export default function App() {
               provider: 'paypal',
             });
           }
+          if (data.premiumState) {
+            setPremiumState(data.premiumState);
+          }
+          setActiveSection('premium');
           setUser((prev) => ({ ...prev, subscriptionTier: planId }));
           setPaymentStatusBanner({
             status: 'successful',
             provider: 'paypal',
             reference: data.reference || `PP_${orderId}`,
             gatewayOrderId: orderId,
-            title: 'VIP Subscription Activated',
-            message: `PayPal confirmed your ${planId.toUpperCase()} plan.`,
+            title: 'VYBE+ Membership Activated',
+            message: `PayPal confirmed your VYBE+ ${planId === 'vybe_plus_annual' ? 'Annual' : 'Monthly'} membership. Zero coins credited.`,
             amountKes: verifiedKes,
           });
-          showToast(`PayPal subscription upgraded to ${planId.toUpperCase()}!`, '👑');
+          showToast('Welcome to VYBE+ Premium! All 7 benefits are active.', '👑');
         } else {
           const coinsToCredit = Number(data.purchasedVc ?? meta.coinsVc ?? 0);
           const bonusToCredit = Number(data.bonusVc ?? meta.bonusVc ?? 0);
@@ -2050,6 +2227,9 @@ export default function App() {
         }
 
         await refreshServerWallet(fbUser);
+        if (isSubscription) {
+          await refreshPremiumStatus(fbUser);
+        }
         window.history.replaceState({}, '', window.location.pathname);
       } catch {
         setPaymentStatusBanner({
@@ -2064,12 +2244,12 @@ export default function App() {
         showToast('Unable to verify PayPal transaction.', '⚠️');
       }
     })();
-  }, [authInitialized, fbUser, economyConfig.kesPerUsd, showToast, refreshServerWallet]);
+  }, [authInitialized, fbUser, economyConfig.kesPerUsd, showToast, refreshServerWallet, refreshPremiumStatus]);
 
   const handleRetryPaymentVerification = useCallback(
     async (reference: string) => {
       if (!fbUser || !reference) return;
-      const currentProvider = paymentStatusBanner?.provider || 'paystack';
+      const currentProvider = paymentStatusBanner?.provider || 'paypal';
       setPaymentStatusBanner({
         status: 'verifying',
         provider: currentProvider,
@@ -2124,7 +2304,9 @@ export default function App() {
             reference: data.reference || reference,
             title: data.alreadyCredited ? 'Payment Already Credited' : 'Payment Verified!',
             message: data.alreadyCredited
-              ? 'Coins for this transaction are already in your wallet.'
+              ? 'This payment was already verified and synced.'
+              : (data.purchasedVc ?? 0) === 0
+              ? 'VYBE+ membership payment confirmed!'
               : `${(data.purchasedVc ?? 0).toLocaleString()} Paid Coins${
                   (data.bonusVc ?? 0) > 0
                     ? ` + ${(data.bonusVc ?? 0).toLocaleString()} Bonus Coins`
@@ -2134,17 +2316,18 @@ export default function App() {
             bonusCredited: data.bonusVc,
             amountKes: data.amountKes,
           });
-          showToast('Payment verified and wallet synced!', '✅');
+          showToast('Payment verified and account synced!', '✅');
         } else {
           setPaymentStatusBanner({
             status: resolvedStatus === 'cancelled' ? 'cancelled' : 'failed',
             provider: data.provider || currentProvider,
             reference: data.reference || reference,
             title: resolvedStatus === 'cancelled' ? 'Payment Cancelled' : 'Payment Failed',
-            message: data.error || 'Payment was not completed. No coins credited.',
+            message: data.error || 'Payment was not completed.',
           });
         }
         await refreshServerWallet(fbUser);
+        await refreshPremiumStatus(fbUser);
       } catch {
         setPaymentStatusBanner({
           status: 'pending',
@@ -2155,7 +2338,7 @@ export default function App() {
         });
       }
     },
-    [fbUser, paymentStatusBanner?.provider, refreshServerWallet, showToast]
+    [fbUser, paymentStatusBanner?.provider, refreshServerWallet, refreshPremiumStatus, showToast]
   );
 
   // 4. Real-time WebSocket Connection (/ws) for Live Streams & Chat
@@ -2698,11 +2881,11 @@ export default function App() {
     showToast('Signed out safely', '👋');
   };
 
-  // Paystack & PayPal Checkout Starter (Strict backend verification, zero fake credits)
+  // PayPal (Preferred) & Paystack Checkout Starter (Strict backend verification, zero fake credits)
   const handleStartCheckout = async (
     packageId: string,
     kind: 'coin_package' | 'subscription',
-    provider: 'paystack' | 'paypal' = 'paystack',
+    provider: 'paystack' | 'paypal' = 'paypal',
     options?: { customAmountUsd?: number; customAmountKes?: number }
   ) => {
     if (!fbUser) {
@@ -2875,6 +3058,247 @@ export default function App() {
       setCheckoutLoading(false);
     }
   };
+
+  // VYBE+ (Vybe Premium) Benefit & Lifecycle Handlers
+  const handleCancelPremium = useCallback(
+    async (reason?: string): Promise<{ ok: boolean; error?: string }> => {
+      if (!fbUser) {
+        setAuthModalOpen(true);
+        return { ok: false, error: 'Please sign in first.' };
+      }
+      try {
+        const token = await fbUser.getIdToken();
+        const res = await fetch('/api/premium/cancel', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ reason }),
+        });
+        const data = (await res.json()) as {
+          ok?: boolean;
+          error?: string;
+          subscription?: UserSubscriptionState;
+        };
+        if (!res.ok || !data.ok) {
+          const err = data.error || 'Unable to cancel auto-renewal.';
+          showToast(err, '⚠️');
+          return { ok: false, error: err };
+        }
+        if (data.subscription) {
+          setPremiumState(data.subscription);
+        }
+        showToast('Auto-renewal canceled. Benefits remain active until period end.', '🛡️');
+        return { ok: true };
+      } catch {
+        showToast('Network error canceling subscription.', '⚠️');
+        return { ok: false, error: 'Network error canceling subscription.' };
+      }
+    },
+    [fbUser, showToast]
+  );
+
+  const handleRestorePremium = useCallback(async (): Promise<{
+    ok: boolean;
+    message?: string;
+  }> => {
+    if (!fbUser) {
+      setAuthModalOpen(true);
+      return { ok: false, message: 'Sign in to restore VYBE+ purchases.' };
+    }
+    try {
+      const token = await fbUser.getIdToken();
+      const res = await fetch('/api/premium/restore', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        restored?: boolean;
+        message?: string;
+        subscription?: UserSubscriptionState;
+      };
+      if (data.subscription) {
+        setPremiumState(data.subscription);
+        setUser((prev) => ({
+          ...prev,
+          subscriptionTier:
+            data.subscription!.entitlements.isActive && data.subscription!.planId
+              ? data.subscription!.planId
+              : 'free',
+        }));
+      }
+      const msg = data.message || 'Membership status synced from verified receipts.';
+      showToast(msg, data.restored ? '👑' : 'ℹ️');
+      return { ok: Boolean(data.restored), message: msg };
+    } catch {
+      showToast('Unable to restore purchases right now.', '⚠️');
+      return { ok: false, message: 'Unable to reach restore endpoint.' };
+    }
+  }, [fbUser, showToast]);
+
+  const handleUpdatePremiumPreferences = useCallback(
+    async (patch: Partial<PremiumUserPreferences>): Promise<{ ok: boolean; error?: string }> => {
+      if (!fbUser) {
+        setAuthModalOpen(true);
+        return { ok: false, error: 'Please sign in first.' };
+      }
+      try {
+        const token = await fbUser.getIdToken();
+        const res = await fetch('/api/premium/preferences', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify(patch),
+        });
+        const data = (await res.json()) as {
+          ok?: boolean;
+          error?: string;
+          subscription?: UserSubscriptionState;
+        };
+        if (!res.ok || !data.ok) {
+          const err = data.error || 'VYBE+ membership required to update customization.';
+          showToast(err, '👑');
+          return { ok: false, error: err };
+        }
+        if (data.subscription) {
+          setPremiumState(data.subscription);
+        }
+        showToast('VYBE+ customization saved', '✨');
+        return { ok: true };
+      } catch {
+        showToast('Unable to save VYBE+ preferences.', '⚠️');
+        return { ok: false, error: 'Network error saving preferences.' };
+      }
+    },
+    [fbUser, showToast]
+  );
+
+  const handleMarkPremiumNotificationsRead = useCallback(async () => {
+    if (!fbUser) return;
+    try {
+      const token = await fbUser.getIdToken();
+      const res = await fetch('/api/premium/notifications/read', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as { subscription?: UserSubscriptionState };
+      if (data.subscription) {
+        setPremiumState(data.subscription);
+      }
+    } catch {
+      // ignore non-critical notification read error
+    }
+  }, [fbUser]);
+
+  const handleConsumeDiscoverBoost = useCallback(
+    async (opts: { sessionId?: string; targetFilter?: string }) => {
+      if (!fbUser) {
+        setAuthModalOpen(true);
+        return { ok: false, error: 'Please sign in to boost Discover.' };
+      }
+      try {
+        const token = await fbUser.getIdToken();
+        const clientRequestId = `boost_${fbUser.uid.slice(0, 6)}_${Date.now()}_${Math.random()
+          .toString(36)
+          .slice(2, 7)}`;
+        const res = await fetch('/api/premium/discover-boost', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            clientRequestId,
+            sessionId: opts.sessionId,
+            targetFilter: opts.targetFilter,
+          }),
+        });
+        const data = (await res.json()) as {
+          ok?: boolean;
+          duplicate?: boolean;
+          boostType?: 'free' | 'premium';
+          quota?: UserSubscriptionState['boostQuota'];
+          subscription?: UserSubscriptionState;
+          error?: string;
+        };
+        if (data.subscription) {
+          setPremiumState(data.subscription);
+        } else if (data.quota) {
+          setPremiumState((prev) => (prev ? { ...prev, boostQuota: data.quota! } : prev));
+        }
+        if (!res.ok || !data.ok) {
+          const err = data.error || 'Daily Discover boost limit reached.';
+          showToast(err, '⚡');
+          return { ok: false, error: err, quota: data.quota };
+        }
+        showToast(
+          data.boostType === 'premium'
+            ? `VYBE+ Discover Boost applied (${data.quota?.remainingToday ?? 0} left today)`
+            : `Free daily Discover Boost used (${data.quota?.remainingToday ?? 0} left today)`,
+          '⚡'
+        );
+        return {
+          ok: true,
+          duplicate: Boolean(data.duplicate),
+          boostType: data.boostType,
+          quota: data.quota,
+        };
+      } catch {
+        showToast('Unable to apply Discover boost right now.', '⚠️');
+        return { ok: false, error: 'Network error applying Discover boost.' };
+      }
+    },
+    [fbUser, showToast]
+  );
+
+  const handleUpdateCommunityTheme = useCallback(
+    (
+      communityId: string,
+      theme: NonNullable<CommunityItem['premiumTheme']>,
+      spotlight?: string
+    ) => {
+      if (!premiumState?.entitlements.communityPremium) {
+        showToast('Upgrade to VYBE+ to customize community organizer themes.', '👑');
+        return;
+      }
+      setCommunities((prev) => {
+        const next = prev.map((c) =>
+          c.id === communityId
+            ? {
+                ...c,
+                premiumTheme: theme,
+                ...(spotlight !== undefined ? { premiumSpotlight: spotlight } : {}),
+              }
+            : c
+        );
+        try {
+          const map: Record<
+            string,
+            { premiumTheme?: CommunityItem['premiumTheme']; premiumSpotlight?: string }
+          > = {};
+          for (const item of next) {
+            if (item.premiumTheme || item.premiumSpotlight) {
+              map[item.id] = {
+                premiumTheme: item.premiumTheme,
+                premiumSpotlight: item.premiumSpotlight,
+              };
+            }
+          }
+          localStorage.setItem('vybe_community_themes_v1', JSON.stringify(map));
+        } catch {
+          // ignore storage quota errors
+        }
+        return next;
+      });
+      showToast('Community VYBE+ organizer theme updated!', '🎨');
+    },
+    [premiumState?.entitlements.communityPremium, showToast]
+  );
 
   // Feed Interactions
   const handleToggleLike = (postId: string) => {
@@ -4624,7 +5048,7 @@ export default function App() {
     creator: 'Creator Studio',
     insights: 'Creator Studio',
     leaderboard: 'Leaderboard',
-    premium: 'Premium',
+    premium: 'VYBE+ Premium',
     settings: 'Settings',
     help: 'Help & Safety',
     legal: 'Help & Safety',
@@ -4766,12 +5190,15 @@ export default function App() {
         activeSection={activeSection}
         feedMode={feedMode}
         unreadCount={unreadNotificationsCount}
+        pendingFriendRequestsCount={pendingFriendRequestsCount}
         purchasedCoins={wallet.purchasedCoins}
         bonusCoins={wallet.bonusCoins ?? 0}
         availableEarningsKes={wallet.availableEarningsKes}
         user={user}
         isAdmin={isAdmin}
         giftsVisible={economyConfig.giftsVisible}
+        premiumActive={Boolean(premiumState?.entitlements.isActive)}
+        showPremiumBadge={premiumState?.preferences.showBadge !== false}
         onNavigate={(sec) => {
           if (sec === 'inbox') {
             handleOpenChatInbox();
@@ -4819,15 +5246,23 @@ export default function App() {
 
             <button
               type="button"
-              onClick={handleOpenSystemNotifications}
-              aria-label="Receive system notifications"
-              title="System Notifications"
-              className="relative w-9 h-9 rounded-xl bg-[#1C1C2B] border border-white/10 hover:border-white/25 flex items-center justify-center text-zinc-200 hover:text-white transition cursor-pointer"
+              onClick={() => setActiveSection('friends')}
+              aria-label={
+                pendingFriendRequestsCount > 0
+                  ? `Open Friends (${pendingFriendRequestsCount} pending friend requests)`
+                  : 'Open Friends'
+              }
+              title="Friends"
+              className={`relative w-9 h-9 rounded-xl border flex items-center justify-center transition cursor-pointer ${
+                activeSection === 'friends'
+                  ? 'bg-vybeCyan/15 border-vybeCyan/50 text-vybeCyan'
+                  : 'bg-[#1C1C2B] border-white/10 hover:border-vybeCyan/50 text-zinc-200 hover:text-vybeCyan'
+              }`}
             >
-              <Bell className="w-4 h-4" />
-              {unreadNotificationsCount > 0 && (
-                <span className="absolute -top-1 -right-1 min-w-[17px] h-[17px] px-1 rounded-full bg-vybePurple text-white text-[10px] font-extrabold flex items-center justify-center leading-none border-2 border-[#10101B] font-mono tabular-nums">
-                  {unreadNotificationsCount > 9 ? '9+' : unreadNotificationsCount}
+              <UserPlus className="w-4 h-4" />
+              {pendingFriendRequestsCount > 0 && (
+                <span className="absolute -top-1 -right-1 min-w-[17px] h-[17px] px-1 rounded-full bg-vybePink text-white text-[10px] font-extrabold flex items-center justify-center leading-none border-2 border-[#10101B] font-mono tabular-nums">
+                  {pendingFriendRequestsCount > 9 ? '9+' : pendingFriendRequestsCount}
                 </span>
               )}
             </button>
@@ -4916,6 +5351,28 @@ export default function App() {
               >
                 <LayoutGrid className="w-4.5 h-4.5" />
               </button>
+              <button
+                type="button"
+                onClick={() => setActiveSection('friends')}
+                aria-label={
+                  pendingFriendRequestsCount > 0
+                    ? `Open Friends (${pendingFriendRequestsCount} pending friend requests)`
+                    : 'Open Friends'
+                }
+                title="Friends"
+                className={`relative w-9 h-9 rounded-full hover:bg-white/10 flex items-center justify-center cursor-pointer transition ${
+                  activeSection === 'friends'
+                    ? 'text-vybeCyan'
+                    : 'text-zinc-200 hover:text-vybeCyan'
+                }`}
+              >
+                <UserPlus className="w-4.5 h-4.5" />
+                {pendingFriendRequestsCount > 0 && (
+                  <span className="absolute -top-0.5 -right-0.5 min-w-[16px] h-[16px] px-1 rounded-full bg-vybePink text-white text-[9px] font-extrabold flex items-center justify-center leading-none border-2 border-[#10101B] font-mono tabular-nums">
+                    {pendingFriendRequestsCount > 9 ? '9+' : pendingFriendRequestsCount}
+                  </span>
+                )}
+              </button>
             </div>
           </div>
         )}
@@ -4930,6 +5387,7 @@ export default function App() {
                   activePostId={activePostId}
                   soundEnabled={soundEnabled}
                   unreadCount={unreadNotificationsCount}
+                  pendingFriendRequestsCount={pendingFriendRequestsCount}
                   liveHostHandle={liveBroadcast.hostHandle}
                   liveHostInitials={liveBroadcast.hostInitials}
                   liveTitle={liveBroadcast.title}
@@ -4968,6 +5426,7 @@ export default function App() {
                   }
                   onHashtagClick={handleHashtagClick}
                   onOpenDiscover={() => setGlobalSearchOpen((s) => !s)}
+                  onOpenFriends={() => setActiveSection('friends')}
                   onOpenNotifications={handleOpenSystemNotifications}
                   onOpenHub={() => setMobileHubOpen(true)}
                   onToggleLiveFollow={() => setLiveFollowed((f) => !f)}
@@ -4998,6 +5457,10 @@ export default function App() {
                       );
                     }
                   }}
+                  premiumState={premiumState}
+                  getAuthToken={getAuthToken}
+                  onOpenPremium={() => setActiveSection('premium')}
+                  onNavigateSection={setActiveSection}
                 />
               </div>
             </div>
@@ -5011,12 +5474,17 @@ export default function App() {
               communities={communities}
               matchCandidates={matchCandidates}
               unreadCount={unreadNotificationsCount}
+              pendingFriendRequestsCount={pendingFriendRequestsCount}
               userInitials={getInitials(user.name)}
               giftsVisible={economyConfig.giftsVisible}
               isSignedIn={Boolean(fbUser)}
               termsAccepted={Boolean(fbUser && user.ageVerified)}
               userUid={fbUser?.uid}
               availableCoins={fbUser ? wallet.purchasedCoins + (wallet.bonusCoins ?? 0) : 0}
+              premiumState={premiumState}
+              getAuthToken={getAuthToken}
+              onConsumeDiscoverBoost={handleConsumeDiscoverBoost}
+              onOpenPremium={() => setActiveSection('premium')}
               onSpendDiscoverCoins={handleSpendDiscoverCoins}
               onRequestSignIn={() => setAuthModalOpen(true)}
               onSendGiftToCreator={(handle) => {
@@ -5051,8 +5519,14 @@ export default function App() {
           {activeSection === 'friends' && (
             <FriendsView
               user={user}
-              getAuthToken={async () => (fbUser ? fbUser.getIdToken() : null)}
+              premiumState={premiumState}
+              getAuthToken={getAuthToken}
+              onUpdatePremiumPreferences={(patch) =>
+                handleUpdatePremiumPreferences(patch).then((r) => r.ok)
+              }
+              onOpenPremium={() => setActiveSection('premium')}
               onShowToast={showToast}
+              onPendingRequestsChange={setPendingFriendRequestsCount}
               onReportUser={(handle) => setReportTarget({ type: 'user', id: handle })}
               onOpenChatWithUser={(target) => {
                 const cleanHandle = target.handle.startsWith('@')
@@ -5130,6 +5604,13 @@ export default function App() {
             <MatchView
               candidates={matchCandidates}
               userInterests={user.interests}
+              premiumState={premiumState}
+              getAuthToken={getAuthToken}
+              onUpdatePremiumPreferences={(patch) =>
+                handleUpdatePremiumPreferences(patch).then((r) => r.ok)
+              }
+              onOpenPremium={() => setActiveSection('premium')}
+              onOpenSection={setActiveSection}
               onConnect={handleMatchConnect}
               onBlock={handleMatchBlock}
               onReport={(handle) => setReportTarget({ type: 'user', id: handle })}
@@ -5141,6 +5622,11 @@ export default function App() {
             <CommunitiesView
               communities={communities}
               initialCommunityId={selectedCommunityId}
+              premiumState={premiumState}
+              getAuthToken={getAuthToken}
+              onOpenPremium={() => setActiveSection('premium')}
+              onOpenSection={setActiveSection}
+              onUpdateCommunityTheme={handleUpdateCommunityTheme}
               onToggleJoin={handleToggleCommunityJoin}
               onCreateCommunity={handleCreateCommunity}
               onPostInCommunity={handlePostInCommunity}
@@ -5156,6 +5642,10 @@ export default function App() {
               notifications={visibleNotifications}
               threads={threads}
               giftsVisible={economyConfig.giftsVisible}
+              premiumState={premiumState}
+              getAuthToken={getAuthToken}
+              onOpenPremium={() => setActiveSection('premium')}
+              onNavigateSection={setActiveSection}
               onMarkAllRead={handleMarkAllRead}
               onSendDirectMessage={handleSendDirectMessage}
               onMarkThreadRead={handleMarkThreadRead}
@@ -5169,7 +5659,7 @@ export default function App() {
               }
               onOpenCreate={() => {
                 setCreatePrefillTag('');
-                          setCreateModalOpen(true);
+                setCreateModalOpen(true);
               }}
               onOpenMatch={() => setActiveSection('match')}
               requestedDrawerMode={inboxDrawerRequest}
@@ -5187,6 +5677,9 @@ export default function App() {
               profileViewHistoryEnabled={profileViewHistoryEnabled}
               followedHandles={followedHandles}
               followerHandles={followerHandles}
+              premiumState={premiumState}
+              getAuthToken={getAuthToken}
+              onOpenPremium={() => setActiveSection('premium')}
               onToggleFollowHandle={(handle) => handleToggleFollowByHandle(handle)}
               onToggleLikePost={handleToggleLike}
               onToggleProfileViewHistory={(enabled) => {
@@ -5241,7 +5734,7 @@ export default function App() {
               paypalConfigured={paypalConfigured}
               checkoutLoading={checkoutLoading}
               paymentStatusBanner={paymentStatusBanner}
-              getAuthToken={fbUser ? () => fbUser.getIdToken() : undefined}
+              getAuthToken={getAuthToken}
               onRetryPaymentVerification={(ref) => void handleRetryPaymentVerification(ref)}
               onDismissPaymentBanner={() => setPaymentStatusBanner(null)}
               onBack={() => setActiveSection(lastNonWalletSectionRef.current || 'home')}
@@ -5258,6 +5751,7 @@ export default function App() {
               onOpenCreatorCentre={() => setActiveSection('creator')}
               onOpenInsights={() => setActiveSection('insights')}
               onOpenLeaderboard={() => setActiveSection('leaderboard')}
+              onOpenPremium={() => setActiveSection('premium')}
             />
           )}
 
@@ -5274,7 +5768,9 @@ export default function App() {
               monetizationOverview={monetizationOverview}
               creatorGiftDashboard={creatorGiftDashboard}
               earningsDashboard={earningsDashboard}
-              getAuthToken={fbUser ? () => fbUser.getIdToken() : undefined}
+              premiumState={premiumState}
+              getAuthToken={getAuthToken}
+              onOpenPremium={() => setActiveSection('premium')}
               onClaimRewards={handleClaimCreatorRewards}
               onPromotePost={handlePromotePost}
               onCreateShopItem={handleCreateShopItem}
@@ -5301,11 +5797,23 @@ export default function App() {
           )}
 
           {activeSection === 'premium' && (
-            <PremiumView
-              currentTier={user.subscriptionTier}
-              onSubscribe={(planId, provider) =>
+            <VybePremiumView
+              user={user}
+              premiumState={premiumState}
+              planConfig={premiumPlanConfig}
+              kesPerUsd={economyConfig.kesPerUsd}
+              paystackConfigured={paystackConfigured}
+              paypalConfigured={paypalConfigured}
+              googlePlayComingSoon={googlePlayComingSoon}
+              loadingStatus={premiumLoading || checkoutLoading}
+              onSubscribe={(planId: SubscriptionPlanId, provider: 'paystack' | 'paypal') =>
                 void handleStartCheckout(planId, 'subscription', provider)
               }
+              onCancelSubscription={handleCancelPremium}
+              onRestoreSubscription={handleRestorePremium}
+              onUpdatePreferences={handleUpdatePremiumPreferences}
+              onMarkNotificationsRead={handleMarkPremiumNotificationsRead}
+              onNavigateSection={(sec) => setActiveSection(sec)}
             />
           )}
 
@@ -5316,6 +5824,13 @@ export default function App() {
               isAuthenticated={isAuthenticated}
               userEmail={fbUser?.email ?? null}
               tickets={tickets}
+              premiumState={premiumState}
+              onOpenPremium={() => setActiveSection('premium')}
+              gatewayHealth={{
+                paystackConfigured,
+                paypalConfigured,
+                googlePlayComingSoon,
+              }}
               onUpdatePrivacy={async (patch) => {
                 setUser((prev) => ({ ...prev, ...patch }));
                 showToast('Privacy & language preferences saved', '✓');
@@ -5376,10 +5891,10 @@ export default function App() {
           )}
         </main>
 
-        {/* Compact 6-Destination Mobile Bottom Navigation Bar */}
+        {/* Compact 5-Destination Mobile Bottom Navigation Bar */}
         <nav
           aria-label="Mobile navigation"
-          className="lg:hidden relative z-40 h-[58px] bg-[#10101B]/95 backdrop-blur-xl border-t border-white/8 px-0.5 sm:px-2 grid grid-cols-6 items-center shrink-0"
+          className="lg:hidden relative z-40 h-[58px] bg-[#10101B]/95 backdrop-blur-xl border-t border-white/8 px-1 sm:px-2 grid grid-cols-5 items-center shrink-0"
         >
           <button
             type="button"
@@ -5405,19 +5920,6 @@ export default function App() {
           >
             <Compass className="w-4 h-4 shrink-0" />
             <span className="text-[10px] font-semibold leading-tight truncate">Discover</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setActiveSection('friends')}
-            className={`flex flex-col items-center justify-center gap-0.5 min-w-0 w-full min-h-[44px] transition cursor-pointer ${
-              activeSection === 'friends'
-                ? 'text-vybeCyan'
-                : 'text-zinc-400 hover:text-zinc-200'
-            }`}
-          >
-            <UserPlus className="w-4 h-4 shrink-0" />
-            <span className="text-[10px] font-semibold leading-tight truncate">Friends</span>
           </button>
 
           <button
@@ -5602,7 +6104,7 @@ export default function App() {
         canAutoActivateCamera={Boolean(fbUser && user.ageVerified)}
         prefillTag={createPrefillTag}
         uid={fbUser?.uid ?? null}
-        getAuthToken={fbUser ? () => fbUser.getIdToken() : undefined}
+        getAuthToken={getAuthToken}
         userHandle={user.handle}
         coins={wallet.purchasedCoins}
         giftsVisible={economyConfig.giftsVisible}
@@ -5611,6 +6113,11 @@ export default function App() {
         liveDiamonds={liveDiamonds}
         liveMessages={liveMessages}
         ws={wsSocket}
+        createPremiumTools={Boolean(premiumState?.entitlements.createPremiumTools)}
+        onOpenPremium={() => {
+          setCreateModalOpen(false);
+          setActiveSection('premium');
+        }}
         onModerateLiveUser={(action, targetHandle) => {
           if (wsRef.current?.readyState === WebSocket.OPEN) {
             wsRef.current.send(

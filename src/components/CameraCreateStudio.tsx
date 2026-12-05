@@ -4,11 +4,13 @@ import {
   Check,
   ChevronDown,
   Coins,
+  Crown,
   Eye,
   Gamepad2,
   Gem,
   Gift,
   ImagePlus,
+  Lock,
   Maximize2,
   Mic,
   MicOff,
@@ -66,6 +68,8 @@ interface CameraCreateStudioProps {
   onOpenTopUp?: () => void;
   onUploadPhoneMusic?: (file: File) => string | undefined;
   customSounds?: string[];
+  createPremiumTools?: boolean;
+  onOpenPremium?: () => void;
   onClose: () => void;
   onPublish: (payload: {
     caption: string;
@@ -104,6 +108,8 @@ export function CameraCreateStudio({
   onOpenTopUp,
   onUploadPhoneMusic,
   customSounds = [],
+  createPremiumTools = false,
+  onOpenPremium,
   onClose,
   onPublish,
 }: CameraCreateStudioProps) {
@@ -145,6 +151,7 @@ export function CameraCreateStudio({
   const [filterIdx, setFilterIdx] = useState(0);
   const [filterTrayOpen, setFilterTrayOpen] = useState(false);
   const [filterCategory, setFilterCategory] = useState<VisualFilterCategory>('All');
+  const [studioPremiumFrame, setStudioPremiumFrame] = useState(false);
   const [selectedSound, setSelectedSound] = useState<string>('');
   const [category, setCategory] = useState<string>(COMMUNITY_CATEGORIES[0]);
   const [caption, setCaption] = useState(
@@ -919,14 +926,38 @@ export function CameraCreateStudio({
                         </button>
                       ))}
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => setFilterTrayOpen(false)}
-                      aria-label="Close filter tray"
-                      className="w-6 h-6 rounded-full hover:bg-white/10 flex items-center justify-center text-zinc-400 hover:text-white cursor-pointer shrink-0"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (!createPremiumTools) {
+                            onOpenPremium?.();
+                            return;
+                          }
+                          setStudioPremiumFrame((v) => !v);
+                        }}
+                        className={`px-2 py-1 rounded-lg text-[10px] font-bold inline-flex items-center gap-1 cursor-pointer border transition ${
+                          studioPremiumFrame && createPremiumTools
+                            ? 'bg-[#A020F0] border-[#C084FC] text-white'
+                            : 'bg-black border-[#A020F0]/50 text-[#D8B4FE]'
+                        }`}
+                      >
+                        {createPremiumTools ? (
+                          <Crown className="w-3 h-3" />
+                        ) : (
+                          <Lock className="w-3 h-3" />
+                        )}
+                        <span>VYBE+ Frame</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setFilterTrayOpen(false)}
+                        aria-label="Close filter tray"
+                        className="w-6 h-6 rounded-full hover:bg-white/10 flex items-center justify-center text-zinc-400 hover:text-white cursor-pointer shrink-0"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                   </div>
                   <div className="flex gap-2 overflow-x-auto no-scrollbar pb-0.5">
                     {FILTER_PRESETS.filter(
@@ -1735,7 +1766,11 @@ export function CameraCreateStudio({
             <div className="space-y-4 py-4 my-auto">
               {/* Preview Card */}
               <div
-                className="relative w-full h-52 rounded-2xl overflow-hidden border border-white/15 flex flex-col justify-end p-4"
+                className={`relative w-full h-52 rounded-2xl overflow-hidden border flex flex-col justify-end p-4 transition ${
+                  studioPremiumFrame && createPremiumTools
+                    ? 'border-[#A020F0] shadow-[0_0_24px_rgba(160,32,240,0.4)] ring-1 ring-[#C084FC]/60'
+                    : 'border-white/15'
+                }`}
                 style={{ background: VIBE_THEMES[themeIndex].gradient }}
               >
                 {capturedPreviewUrl && capturedKind === 'photo' && (
@@ -1755,7 +1790,14 @@ export function CameraCreateStudio({
                 )}
                 <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-transparent to-transparent pointer-events-none" />
                 <div className="relative z-10 flex items-center justify-between text-xs">
-                  <span className="font-bold text-white">{userHandle}</span>
+                  <span className="font-bold text-white flex items-center gap-1.5">
+                    <span>{userHandle}</span>
+                    {studioPremiumFrame && createPremiumTools && (
+                      <span className="px-1.5 py-0.5 rounded bg-[#A020F0] text-[9px] font-extrabold text-white">
+                        VYBE+ STUDIO
+                      </span>
+                    )}
+                  </span>
                   <span className="text-vybeCyan font-semibold">
                     {category} · {activeFilter.name}
                   </span>
@@ -1887,6 +1929,40 @@ export function CameraCreateStudio({
                   className="accent-vybeCyan w-4 h-4 shrink-0 cursor-pointer"
                 />
               </label>
+
+              {/* VYBE+ Create Studio Tools Row */}
+              <div className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl bg-[#121218] border border-[#A020F0]/35 text-xs">
+                <div className="min-w-0">
+                  <div className="font-bold text-white flex items-center gap-1.5">
+                    <Crown className="w-3.5 h-3.5 text-[#C084FC]" />
+                    <span>VYBE+ Studio Presentation Frame</span>
+                  </div>
+                  <div className="text-[10px] text-zinc-400">
+                    Apply amethyst obsidian border &amp; studio grading preset
+                  </div>
+                </div>
+                {createPremiumTools ? (
+                  <button
+                    type="button"
+                    onClick={() => setStudioPremiumFrame((v) => !v)}
+                    className={`px-3 py-1.5 rounded-lg text-[11px] font-extrabold cursor-pointer shrink-0 ${
+                      studioPremiumFrame
+                        ? 'bg-[#A020F0] text-white'
+                        : 'bg-black border border-white/15 text-zinc-300'
+                    }`}
+                  >
+                    {studioPremiumFrame ? 'Active' : 'Enable'}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => onOpenPremium?.()}
+                    className="px-3 py-1.5 rounded-lg bg-[#A020F0] text-white text-[11px] font-extrabold cursor-pointer shrink-0"
+                  >
+                    Unlock VYBE+
+                  </button>
+                )}
+              </div>
             </div>
 
             {autoUploadReady && uploadProgress === null && (

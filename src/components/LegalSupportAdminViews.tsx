@@ -4,6 +4,7 @@ import {
   Box,
   CheckCircle2,
   Coins,
+  Crown,
   Download,
   FileText,
   Gift,
@@ -15,6 +16,7 @@ import {
   Pencil,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   Settings,
   Shield,
@@ -43,6 +45,7 @@ import {
 import { COIN_PACKAGES, HELP_FAQS } from '../data/seedData';
 import { uploadMediaWithFallback } from '../lib/mediaUpload';
 import {
+  AdminPremiumOverview,
   AdminUserRecord,
   CoinPackage,
   EconomyConfig,
@@ -53,9 +56,11 @@ import {
   GiftTier,
   LedgerTransaction,
   ModerationReport,
+  PremiumPlanConfig,
   ServerPaymentTransactionRecord,
   SupportTicket,
   UserProfile,
+  UserSubscriptionState,
   VybePost,
   WithdrawalAuditLog,
   WithdrawalRecord,
@@ -63,6 +68,7 @@ import {
   normalizeWithdrawalStatus,
 } from '../types/vybe';
 import { GiftArtwork } from './GiftArtwork';
+import { VybePremiumBadge } from './VybePremiumBadge';
 
 function renderTextWithClickableContacts(text: string): React.ReactNode {
   const tokenRe = /(vybepaymentshq@gmail\.com|vybeconnect01@gmail\.com|https:\/\/vybeconnect\.app)/gi;
@@ -615,6 +621,13 @@ interface SettingsAndHelpViewProps {
   isAuthenticated?: boolean;
   userEmail?: string | null;
   tickets: SupportTicket[];
+  premiumState?: UserSubscriptionState | null;
+  onOpenPremium?: () => void;
+  gatewayHealth?: {
+    paystackConfigured?: boolean;
+    paypalConfigured?: boolean;
+    googlePlayComingSoon?: boolean;
+  } | null;
   onUpdatePrivacy: (patch: {
     allowMessagesFrom: UserProfile['allowMessagesFrom'];
     profileVisibility: UserProfile['profileVisibility'];
@@ -637,6 +650,9 @@ export function SettingsAndHelpView({
   isAuthenticated = false,
   userEmail = null,
   tickets,
+  premiumState = null,
+  onOpenPremium,
+  gatewayHealth = null,
   onUpdatePrivacy,
   onSubmitTicket,
   onOpenLegal,
@@ -765,6 +781,79 @@ export function SettingsAndHelpView({
             Save Privacy Settings
           </button>
         </form>
+
+        {/* VYBE+ Membership & Payment Gateways Status */}
+        <div className="bg-[#121218] border border-[#A020F0]/35 rounded-2xl p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <div className="flex items-center gap-2 flex-wrap">
+                <Crown className="w-4 h-4 text-[#C084FC]" />
+                <h2 className="font-display font-bold text-sm text-white">
+                  VYBE+ Membership &amp; Payment Settings
+                </h2>
+                <VybePremiumBadge
+                  active={Boolean(premiumState?.entitlements?.isActive)}
+                  showBadge={Boolean(premiumState?.entitlements?.isActive)}
+                  size="xs"
+                />
+              </div>
+              <p className="text-xs text-zinc-400 mt-1">
+                {premiumState?.entitlements?.isActive
+                  ? `${premiumState.planId === 'vybe_plus_annual' ? 'VYBE+ Annual (KES 3,000/yr)' : 'VYBE+ Monthly (KES 300/mo)'} · Status: ${premiumState.status}`
+                  : 'Free Member · PayPal is active as our preferred gateway. Google Play Billing is Coming Soon.'}
+              </p>
+            </div>
+            {onOpenPremium && (
+              <button
+                type="button"
+                onClick={onOpenPremium}
+                className="min-h-[40px] px-4 py-2 rounded-xl bg-[#A020F0] hover:bg-[#8E1BD8] text-xs font-extrabold text-white cursor-pointer transition"
+              >
+                {premiumState?.entitlements?.isActive ? 'Manage VYBE+' : 'Explore VYBE+'}
+              </button>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+            <div className="rounded-xl bg-black/60 border border-[#A020F0]/45 p-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-bold text-white">PayPal</span>
+                <span className="px-2 py-0.5 rounded bg-[#A020F0] text-white text-[10px] font-extrabold">
+                  Preferred
+                </span>
+              </div>
+              <p className="text-[11px] text-zinc-400 mt-1">
+                {gatewayHealth?.paypalConfigured === false
+                  ? 'Configured on server when PayPal credentials are present'
+                  : 'Active primary gateway for coins & VYBE+'}
+              </p>
+            </div>
+
+            <div className="rounded-xl bg-black/60 border border-white/10 p-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-bold text-white">Paystack (KES)</span>
+                <span className="px-2 py-0.5 rounded bg-white/10 text-zinc-200 text-[10px] font-bold">
+                  {gatewayHealth?.paystackConfigured ? 'Active' : 'Optional'}
+                </span>
+              </div>
+              <p className="text-[11px] text-zinc-400 mt-1">
+                M-Pesa &amp; KES card checkout support
+              </p>
+            </div>
+
+            <div className="rounded-xl bg-black/40 border border-white/10 p-3 opacity-85">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-bold text-zinc-300">Google Play Billing</span>
+                <span className="px-2 py-0.5 rounded bg-zinc-800 border border-white/15 text-zinc-300 text-[10px] font-bold">
+                  Coming Soon
+                </span>
+              </div>
+              <p className="text-[11px] text-zinc-500 mt-1">
+                Android in-app billing will be enabled once Play Console setup is completed.
+              </p>
+            </div>
+          </div>
+        </div>
 
         {/* Quick Support & Policy Entry */}
         <div className="bg-card border border-white/10 rounded-2xl p-5 flex flex-wrap items-center justify-between gap-4">
@@ -903,8 +992,13 @@ export function AdminDashboardView({
   onReconcileTransaction,
 }: AdminDashboardViewProps) {
   const [tab, setTab] = useState<
-    'moderation' | 'catalog' | 'economy' | 'financial' | 'users' | 'logs'
+    'moderation' | 'catalog' | 'economy' | 'financial' | 'users' | 'vybe_plus' | 'logs'
   >('catalog');
+  const [premiumOverview, setPremiumOverview] = useState<AdminPremiumOverview | null>(null);
+  const [premiumPlanDraft, setPremiumPlanDraft] = useState<PremiumPlanConfig | null>(null);
+  const [premiumLoading, setPremiumLoading] = useState(false);
+  const [premiumActionMsg, setPremiumActionMsg] = useState<string | null>(null);
+  const [premiumRefundingRef, setPremiumRefundingRef] = useState<string | null>(null);
   const [webhookLogs, setWebhookLogs] = useState<
     { id: string; event: string; reference: string; status: string; amountKes: number; receivedAt: string }[]
   >([]);
@@ -927,6 +1021,7 @@ export function AdminDashboardView({
     paystackTransfersEnabled: boolean;
     paypalPayoutsEnabled: boolean;
     webrtcSignalingReady: boolean;
+    googlePlayBillingComingSoon?: boolean;
   } | null>(null);
   const [draftPackages, setDraftPackages] = useState<CoinPackage[]>(coinPackages);
   const [packageSaveMessage, setPackageSaveMessage] = useState<string | null>(null);
@@ -1065,6 +1160,20 @@ export function AdminDashboardView({
           if (Array.isArray(finData.summary?.suspiciousActivities)) {
             setSuspiciousAlerts(finData.summary.suspiciousActivities);
           }
+        }
+        if (tab === 'vybe_plus') {
+          setPremiumLoading(true);
+          const premRes = await fetch('/api/admin/premium/overview', { headers });
+          if (premRes.ok && !cancelled) {
+            const pData = (await premRes.json()) as {
+              overview?: AdminPremiumOverview;
+            };
+            if (pData.overview) {
+              setPremiumOverview(pData.overview);
+              setPremiumPlanDraft(pData.overview.planConfig);
+            }
+          }
+          if (!cancelled) setPremiumLoading(false);
         }
       } catch {
         // ignore fetch failure
@@ -1391,6 +1500,7 @@ export function AdminDashboardView({
             { id: 'economy' as const, label: 'Economy & Fraud' },
             { id: 'financial' as const, label: 'Transactions & Payouts' },
             { id: 'users' as const, label: 'Users & Promos' },
+            { id: 'vybe_plus' as const, label: 'VYBE+ Premium' },
             { id: 'moderation' as const, label: 'Content & Reports' },
             { id: 'logs' as const, label: 'Audit Logs' },
           ].map((t) => (
@@ -3207,6 +3317,414 @@ export function AdminDashboardView({
                 </div>
               )}
             </div>
+          </div>
+        )}
+
+        {/* TAB 4B: VYBE+ PREMIUM SUBSCRIPTION MANAGEMENT */}
+        {tab === 'vybe_plus' && (
+          <div className="space-y-5">
+            <div className="bg-[#121218] border border-[#A020F0]/40 rounded-2xl p-5 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <div className="flex items-center gap-2">
+                  <Crown className="w-4 h-4 text-[#C084FC]" />
+                  <h2 className="font-display font-extrabold text-base text-white">
+                    VYBE+ Membership Operations
+                  </h2>
+                </div>
+                <p className="text-xs text-zinc-400 mt-0.5">
+                  PayPal (Preferred) &amp; Paystack verified subscriptions · Google Play Billing: Coming Soon
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={premiumLoading || !getAuthToken}
+                onClick={() => {
+                  if (!getAuthToken) return;
+                  setPremiumLoading(true);
+                  void getAuthToken().then(async (token) => {
+                    if (!token) return setPremiumLoading(false);
+                    const res = await fetch('/api/admin/premium/overview', {
+                      headers: { Authorization: `Bearer ${token}` },
+                    });
+                    if (res.ok) {
+                      const d = (await res.json()) as { overview?: AdminPremiumOverview };
+                      if (d.overview) {
+                        setPremiumOverview(d.overview);
+                        setPremiumPlanDraft(d.overview.planConfig);
+                      }
+                    }
+                    setPremiumLoading(false);
+                  });
+                }}
+                className="min-h-[38px] px-3.5 py-2 rounded-xl bg-black border border-white/15 hover:border-[#A020F0] text-xs font-bold text-white inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${premiumLoading ? 'animate-spin' : ''}`} />
+                <span>Refresh Overview</span>
+              </button>
+            </div>
+
+            {premiumActionMsg && (
+              <div className="rounded-xl bg-[#A020F0]/15 border border-[#A020F0]/45 px-4 py-2.5 text-xs text-white font-semibold">
+                {premiumActionMsg}
+              </div>
+            )}
+
+            {premiumOverview && (
+              <>
+                <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+                  <div className="bg-card border border-white/10 rounded-xl p-3.5">
+                    <div className="text-[11px] text-zinc-400">Active Members</div>
+                    <div className="font-mono tabular-nums font-extrabold text-xl text-white mt-1">
+                      {premiumOverview.metrics.totalActiveMembers}
+                    </div>
+                    <div className="text-[10px] text-[#D8B4FE] font-mono">
+                      {premiumOverview.metrics.monthlySubscribers} monthly · {premiumOverview.metrics.annualSubscribers} annual
+                    </div>
+                  </div>
+                  <div className="bg-card border border-white/10 rounded-xl p-3.5">
+                    <div className="text-[11px] text-zinc-400">Verified Revenue</div>
+                    <div className="font-mono tabular-nums font-extrabold text-xl text-emerald-400 mt-1">
+                      {formatKesCurrency(premiumOverview.metrics.totalRevenueKes)}
+                    </div>
+                    <div className="text-[10px] text-zinc-400 font-mono">
+                      ~${premiumOverview.metrics.totalRevenueUsd.toFixed(2)} USD
+                    </div>
+                  </div>
+                  <div className="bg-card border border-white/10 rounded-xl p-3.5">
+                    <div className="text-[11px] text-zinc-400">Renewals / Failed / Canceled</div>
+                    <div className="font-mono tabular-nums font-extrabold text-base text-white mt-1.5">
+                      {premiumOverview.metrics.renewalsCount} / {premiumOverview.metrics.failedPaymentsCount} / {premiumOverview.metrics.canceledMembershipsCount}
+                    </div>
+                    <div className="text-[10px] text-zinc-400 font-mono">
+                      {premiumOverview.metrics.expiredMembershipsCount} expired · {premiumOverview.metrics.refundRecordsCount} refunded
+                    </div>
+                  </div>
+                  <div className="bg-card border border-white/10 rounded-xl p-3.5">
+                    <div className="text-[11px] text-zinc-400">Conversion Rate</div>
+                    <div className="font-mono tabular-nums font-extrabold text-xl text-[#C084FC] mt-1">
+                      {premiumOverview.metrics.conversionRatePct}%
+                    </div>
+                    <div className="text-[10px] text-zinc-400">
+                      Google Play Billing: Coming Soon
+                    </div>
+                  </div>
+                </div>
+
+                {/* Pricing, Boost Limits & 7 Benefit Gates Config */}
+                {premiumPlanDraft && (
+                  <form
+                    onSubmit={async (e) => {
+                      e.preventDefault();
+                      if (!getAuthToken || !premiumPlanDraft) return;
+                      setPremiumActionMsg(null);
+                      const token = await getAuthToken();
+                      if (!token) return;
+                      const res = await fetch('/api/admin/premium/config', {
+                        method: 'POST',
+                        headers: {
+                          'Content-Type': 'application/json',
+                          Authorization: `Bearer ${token}`,
+                        },
+                        body: JSON.stringify(premiumPlanDraft),
+                      });
+                      const data = (await res.json()) as {
+                        ok?: boolean;
+                        overview?: AdminPremiumOverview;
+                        error?: string;
+                      };
+                      if (res.ok && data.overview) {
+                        setPremiumOverview(data.overview);
+                        setPremiumPlanDraft(data.overview.planConfig);
+                        setPremiumActionMsg('VYBE+ membership configuration saved.');
+                      } else {
+                        setPremiumActionMsg(data.error || 'Could not update VYBE+ config.');
+                      }
+                    }}
+                    className="bg-card border border-white/10 rounded-2xl p-5 space-y-4"
+                  >
+                    <h3 className="font-display font-bold text-sm text-white">
+                      Pricing, Boost Quota &amp; Benefit Feature Toggles
+                    </h3>
+                    <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
+                      <div>
+                        <label className="block text-[11px] text-zinc-400 mb-1">Monthly Price (KES)</label>
+                        <input
+                          type="number"
+                          min={50}
+                          value={premiumPlanDraft.monthlyPriceKes}
+                          onChange={(e) =>
+                            setPremiumPlanDraft({
+                              ...premiumPlanDraft,
+                              monthlyPriceKes: Number(e.target.value) || 300,
+                            })
+                          }
+                          className="w-full bg-surface border border-white/10 rounded-xl px-3 py-2 text-xs text-white font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] text-zinc-400 mb-1">Annual Price (KES)</label>
+                        <input
+                          type="number"
+                          min={100}
+                          value={premiumPlanDraft.annualPriceKes}
+                          onChange={(e) =>
+                            setPremiumPlanDraft({
+                              ...premiumPlanDraft,
+                              annualPriceKes: Number(e.target.value) || 3000,
+                            })
+                          }
+                          className="w-full bg-surface border border-white/10 rounded-xl px-3 py-2 text-xs text-white font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] text-zinc-400 mb-1">Free Boosts / Day</label>
+                        <input
+                          type="number"
+                          min={0}
+                          max={20}
+                          value={premiumPlanDraft.freeDailyBoosts}
+                          onChange={(e) =>
+                            setPremiumPlanDraft({
+                              ...premiumPlanDraft,
+                              freeDailyBoosts: Number(e.target.value) || 0,
+                            })
+                          }
+                          className="w-full bg-surface border border-white/10 rounded-xl px-3 py-2 text-xs text-white font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] text-zinc-400 mb-1">VYBE+ Bonus Boosts / Day</label>
+                        <input
+                          type="number"
+                          min={0}
+                          max={50}
+                          value={premiumPlanDraft.additionalDailyBoosts}
+                          onChange={(e) =>
+                            setPremiumPlanDraft({
+                              ...premiumPlanDraft,
+                              additionalDailyBoosts: Number(e.target.value) || 0,
+                            })
+                          }
+                          className="w-full bg-surface border border-white/10 rounded-xl px-3 py-2 text-xs text-white font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] text-zinc-400 mb-1">Currency</label>
+                        <input
+                          type="text"
+                          value="KES"
+                          readOnly
+                          className="w-full bg-black border border-white/10 rounded-xl px-3 py-2 text-xs text-zinc-400 font-mono"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2">
+                      {(
+                        [
+                          ['adFree', 'Ad-Free'],
+                          ['discoverBoosts', 'Discover +5'],
+                          ['profileCustomization', 'Profile Badge/Theme'],
+                          ['creatorAnalytics', 'Creator Analytics'],
+                          ['connectionPreferences', 'Friend Categories'],
+                          ['communityFeatures', 'Community Themes'],
+                          ['createStudioTools', 'Create Studio Tools'],
+                        ] as const
+                      ).map(([key, label]) => (
+                        <label
+                          key={key}
+                          className="flex items-center gap-2 px-2.5 py-2 rounded-xl bg-surface border border-white/10 text-[11px] font-semibold text-zinc-200 cursor-pointer"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={Boolean(premiumPlanDraft.benefits[key])}
+                            onChange={(e) =>
+                              setPremiumPlanDraft({
+                                ...premiumPlanDraft,
+                                benefits: {
+                                  ...premiumPlanDraft.benefits,
+                                  [key]: e.target.checked,
+                                },
+                              })
+                            }
+                            className="accent-[#A020F0]"
+                          />
+                          <span className="truncate">{label}</span>
+                        </label>
+                      ))}
+                    </div>
+
+                    <button
+                      type="submit"
+                      className="min-h-[40px] px-4 py-2 rounded-xl bg-[#A020F0] hover:bg-[#8E1BD8] text-white text-xs font-extrabold cursor-pointer"
+                    >
+                      Save VYBE+ Config
+                    </button>
+                  </form>
+                )}
+
+                {/* Subscribers Table */}
+                <div className="bg-card border border-white/10 rounded-2xl p-5 space-y-3">
+                  <h3 className="font-display font-bold text-sm text-white">
+                    Memberships ({premiumOverview.subscribers.length})
+                  </h3>
+                  {premiumOverview.subscribers.length === 0 ? (
+                    <p className="text-xs text-zinc-500">No subscription records yet.</p>
+                  ) : (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left text-xs">
+                        <thead className="border-b border-white/10 text-[11px] text-zinc-400">
+                          <tr>
+                            <th className="py-2 pr-3">User</th>
+                            <th className="py-2 px-3">Plan</th>
+                            <th className="py-2 px-3">Status</th>
+                            <th className="py-2 px-3">Gateway</th>
+                            <th className="py-2 px-3">Expires</th>
+                            <th className="py-2 pl-3 text-right">Auto-Renew</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-white/8">
+                          {premiumOverview.subscribers.map((sub) => (
+                            <tr key={sub.uid}>
+                              <td className="py-2.5 pr-3">
+                                <div className="font-bold text-white">{sub.handle}</div>
+                                <div className="text-[10px] text-zinc-500 font-mono">{sub.email}</div>
+                              </td>
+                              <td className="py-2.5 px-3 font-mono text-zinc-200">{sub.planId || 'free'}</td>
+                              <td className="py-2.5 px-3 capitalize font-bold text-[#D8B4FE]">{sub.status}</td>
+                              <td className="py-2.5 px-3 capitalize text-zinc-300">{sub.provider || '—'}</td>
+                              <td className="py-2.5 px-3 font-mono text-zinc-400">
+                                {sub.expirationDate ? new Date(sub.expirationDate).toLocaleDateString() : '—'}
+                              </td>
+                              <td className="py-2.5 pl-3 text-right font-mono text-white">
+                                {sub.autoRenew ? 'On' : 'Off'}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+
+                {/* Subscription Transactions + Refund Revocation */}
+                <div className="bg-card border border-white/10 rounded-2xl p-5 space-y-3">
+                  <h3 className="font-display font-bold text-sm text-white">
+                    Subscription Transactions ({premiumOverview.transactions.length})
+                  </h3>
+                  {premiumOverview.transactions.length === 0 ? (
+                    <p className="text-xs text-zinc-500">No subscription payment attempts yet.</p>
+                  ) : (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left text-xs">
+                        <thead className="border-b border-white/10 text-[11px] text-zinc-400">
+                          <tr>
+                            <th className="py-2 pr-3">Reference</th>
+                            <th className="py-2 px-3">Plan / Gateway</th>
+                            <th className="py-2 px-3">Amount</th>
+                            <th className="py-2 px-3">Status</th>
+                            <th className="py-2 pl-3 text-right">Action</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-white/8">
+                          {premiumOverview.transactions.map((tx) => (
+                            <tr key={tx.reference}>
+                              <td className="py-2.5 pr-3">
+                                <div className="font-mono text-white">{tx.reference}</div>
+                                <div className="text-[10px] text-zinc-400">
+                                  {tx.uid.slice(0, 10)} · {new Date(tx.createdAt).toLocaleString()}
+                                </div>
+                              </td>
+                              <td className="py-2.5 px-3">
+                                <div className="text-white">{tx.planId}</div>
+                                <div className="text-[10px] text-zinc-400 uppercase">{tx.provider}</div>
+                              </td>
+                              <td className="py-2.5 px-3 font-mono text-emerald-400">
+                                {formatKesCurrency(tx.amountKes)}
+                              </td>
+                              <td className="py-2.5 px-3 capitalize text-zinc-200">{tx.status}</td>
+                              <td className="py-2.5 pl-3 text-right">
+                                {tx.status === 'successful' ? (
+                                  <button
+                                    type="button"
+                                    disabled={premiumRefundingRef === tx.reference}
+                                    onClick={async () => {
+                                      if (!getAuthToken) return;
+                                      setPremiumRefundingRef(tx.reference);
+                                      setPremiumActionMsg(null);
+                                      try {
+                                        const token = await getAuthToken();
+                                        if (!token) return;
+                                        const res = await fetch('/api/admin/premium/refund', {
+                                          method: 'POST',
+                                          headers: {
+                                            'Content-Type': 'application/json',
+                                            Authorization: `Bearer ${token}`,
+                                          },
+                                          body: JSON.stringify({
+                                            reference: tx.reference,
+                                            reason: 'Admin manual refund and access revocation',
+                                          }),
+                                        });
+                                        const d = (await res.json()) as {
+                                          ok?: boolean;
+                                          overview?: AdminPremiumOverview;
+                                          error?: string;
+                                        };
+                                        if (res.ok && d.overview) {
+                                          setPremiumOverview(d.overview);
+                                          setPremiumActionMsg(`Refunded ${tx.reference} and revoked access immediately.`);
+                                        } else {
+                                          setPremiumActionMsg(d.error || 'Refund failed.');
+                                        }
+                                      } finally {
+                                        setPremiumRefundingRef(null);
+                                      }
+                                    }}
+                                    className="px-2.5 py-1.5 rounded-lg bg-rose-500/20 hover:bg-rose-500/35 border border-rose-500/40 text-rose-200 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                                  >
+                                    <RotateCcw className="w-3 h-3" />
+                                    <span>Refund &amp; Revoke</span>
+                                  </button>
+                                ) : (
+                                  <span className="text-[11px] text-zinc-500">—</span>
+                                )}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+
+                {/* Subscription Audit Trail */}
+                <div className="bg-card border border-white/10 rounded-2xl p-5 space-y-2.5">
+                  <h3 className="font-display font-bold text-sm text-white">
+                    VYBE+ Subscription Audit Trail ({premiumOverview.auditLogs.length})
+                  </h3>
+                  {premiumOverview.auditLogs.length === 0 ? (
+                    <p className="text-xs text-zinc-500">No subscription audit logs recorded yet.</p>
+                  ) : (
+                    <div className="divide-y divide-white/8 max-h-60 overflow-y-auto no-scrollbar">
+                      {premiumOverview.auditLogs.map((al) => (
+                        <div key={al.id} className="py-2 flex items-center justify-between gap-2 text-xs">
+                          <div className="min-w-0 truncate">
+                            <span className="font-bold text-[#D8B4FE]">{al.action}</span>
+                            <span className="text-zinc-300">
+                              {' '}· {al.targetUid ? `${al.targetUid.slice(0, 8)} · ` : ''}{JSON.stringify(al.details)}
+                            </span>
+                          </div>
+                          <span className="text-[10px] font-mono text-zinc-500 shrink-0">
+                            {new Date(al.createdAt).toLocaleString()}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
           </div>
         )}
 

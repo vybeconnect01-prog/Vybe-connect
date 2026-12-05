@@ -1,8 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Bell,
   Clock,
   Coins,
+  Crown,
   Gem,
   Globe,
   HeartHandshake,
@@ -25,6 +25,7 @@ import {
   VideoOff,
   Wand2,
   X,
+  Zap,
 } from 'lucide-react';
 import {
   VISUAL_FILTER_CATEGORIES,
@@ -35,7 +36,9 @@ import { COMMUNITY_CATEGORIES } from '../data/seedData';
 import {
   AppSection,
   MatchCandidate,
+  UserSubscriptionState,
 } from '../types/vybe';
+import { SponsoredPlacementCard } from './SponsoredPlacementCard';
 
 export const CALL_RATE_VC_PER_MIN = 5;
 export const DISCOVER_SESSION_COST_VC = CALL_RATE_VC_PER_MIN;
@@ -44,13 +47,27 @@ export const DISCOVER_FREE_TRIAL_SECONDS = 30;
 
 interface DiscoverVideoLoungeProps {
   candidates: MatchCandidate[];
-  unreadCount: number;
+  unreadCount?: number;
+  pendingFriendRequestsCount?: number;
   userInitials: string;
   giftsVisible?: boolean;
   isSignedIn?: boolean;
   termsAccepted?: boolean;
   userUid?: string;
   availableCoins?: number;
+  premiumState?: UserSubscriptionState | null;
+  getAuthToken?: () => Promise<string | null>;
+  onConsumeDiscoverBoost?: (opts: {
+    sessionId?: string;
+    targetFilter?: string;
+  }) => Promise<{
+    ok: boolean;
+    duplicate?: boolean;
+    boostType?: 'free' | 'premium';
+    quota?: UserSubscriptionState['boostQuota'];
+    error?: string;
+  }>;
+  onOpenPremium?: () => void;
   onSpendDiscoverCoins?: (
     costVc: number,
     meta?: { callSeconds?: number; sessionId?: string }
@@ -118,18 +135,21 @@ interface LoungeHistoryEntry {
 
 export function DiscoverVideoLounge({
   candidates,
-  unreadCount,
+  pendingFriendRequestsCount = 0,
   userInitials,
   giftsVisible = false,
   isSignedIn = false,
   termsAccepted = false,
   userUid,
   availableCoins = 0,
+  premiumState = null,
+  getAuthToken,
+  onConsumeDiscoverBoost,
+  onOpenPremium,
   onSpendDiscoverCoins,
   onRequestSignIn,
   onOpenSection,
   onOpenWallet,
-  onOpenNotifications,
   onSendGiftToCreator,
   onMatchConnect,
   standalone = false,
@@ -165,6 +185,14 @@ export function DiscoverVideoLounge({
   const [connectedSeconds, setConnectedSeconds] = useState<number>(0);
   const [sessionVcSpent, setSessionVcSpent] = useState<number>(0);
   const [liveMatchesCount, setLiveMatchesCount] = useState<number>(159552);
+  const [boostActive, setBoostActive] = useState<boolean>(false);
+  const [boostInFlight, setBoostInFlight] = useState<boolean>(false);
+  const [boostNotice, setBoostNotice] = useState<string | null>(null);
+
+  const isAdFree = Boolean(premiumState?.entitlements?.adFree);
+  const isDiscoverPremium = Boolean(premiumState?.entitlements?.discoverPremium);
+  const boostRemaining = premiumState?.boostQuota?.remainingToday ?? (isDiscoverPremium ? 6 : 1);
+  const boostLimit = premiumState?.boostQuota?.totalDailyLimit ?? (isDiscoverPremium ? 6 : 1);
 
   const trialStorageKey = `vybe_discover_trial_v1_${userUid || 'guest'}`;
   const [trialSecondsLeft, setTrialSecondsLeft] = useState<number>(() => {
@@ -593,6 +621,37 @@ export function DiscoverVideoLounge({
     setSessionPaid(false);
     billedMinutesRef.current = -1;
     callSessionIdRef.current = '';
+    setBoostActive(false);
+  };
+
+  const handleTriggerDiscoverBoost = async () => {
+    if (!isSignedIn) {
+      onRequestSignIn?.();
+      return;
+    }
+    if (!onConsumeDiscoverBoost) {
+      setBoostNotice('Discover Boost requires an active signed-in session.');
+      return;
+    }
+    if (boostInFlight) return;
+    setBoostInFlight(true);
+    setBoostNotice(null);
+    const res = await onConsumeDiscoverBoost({
+      sessionId: callSessionIdRef.current || undefined,
+      targetFilter: `${genderFilter}|${countryFilter}|${languageFilter}|${vibeFilter}`,
+    });
+    setBoostInFlight(false);
+    if (res.ok) {
+      setBoostActive(true);
+      const left = res.quota?.remainingToday ?? Math.max(0, boostRemaining - 1);
+      setBoostNotice(
+        `${res.boostType === 'premium' ? 'VYBE+ Bonus' : 'Free Daily'} Boost active · ${left} boost${left === 1 ? '' : 's'} left today.`
+      );
+    } else {
+      setBoostNotice(
+        res.error || 'Daily Discover Boost limit reached for today.'
+      );
+    }
   };
 
   return (
@@ -705,20 +764,36 @@ export function DiscoverVideoLounge({
 
           <button
             type="button"
-            onClick={() => (onOpenNotifications ? onOpenNotifications() : onOpenSection('inbox'))}
-            aria-label="System Notifications"
-            title="System Notifications"
-            className="relative w-10 h-10 rounded-xl bg-surface/90 hover:border-white/25 border border-white/10 flex items-center justify-center text-zinc-200 hover:text-white transition cursor-pointer"
+            onClick={() => onOpenSection('friends')}
+            aria-label={
+              pendingFriendRequestsCount > 0
+                ? `Open Friends (${pendingFriendRequestsCount} pending friend requests)`
+                : 'Open Friends'
+            }
+            title="Friends"
+            className="relative w-10 h-10 rounded-xl bg-surface/90 hover:border-vybeCyan/50 border border-white/10 flex items-center justify-center text-zinc-200 hover:text-vybeCyan transition cursor-pointer"
           >
-            <Bell className="w-4.5 h-4.5" />
-            {unreadCount > 0 && (
-              <span className="absolute -top-1 -right-1 min-w-[17px] h-[17px] px-1 rounded-full bg-vybePurple text-white text-[10px] font-extrabold flex items-center justify-center leading-none border-2 border-[#10101B] font-mono tabular-nums">
-                {unreadCount > 9 ? '9+' : unreadCount}
+            <UserPlus className="w-4.5 h-4.5" />
+            {pendingFriendRequestsCount > 0 && (
+              <span className="absolute -top-1 -right-1 min-w-[17px] h-[17px] px-1 rounded-full bg-vybePink text-white text-[10px] font-extrabold flex items-center justify-center leading-none border-2 border-[#10101B] font-mono tabular-nums">
+                {pendingFriendRequestsCount > 9 ? '9+' : pendingFriendRequestsCount}
               </span>
             )}
           </button>
         </div>
       </div>
+
+      {!isAdFree && loungeTab === 'video' && (
+        <div className="relative z-20 px-3 pt-2">
+          <SponsoredPlacementCard
+            surface="discover"
+            adFree={isAdFree}
+            getAuthToken={getAuthToken}
+            onUpgrade={onOpenPremium}
+            onAction={(a) => onOpenSection(a as AppSection)}
+          />
+        </div>
+      )}
 
       {/* Middle Area: Left Vertical Tool Dock + Center Stage + Right Matches Counter */}
       {loungeTab === 'video' ? (
@@ -1254,7 +1329,7 @@ export function DiscoverVideoLounge({
               </div>
 
               {/* Verified & Safety Toggles */}
-              <div className="flex items-center justify-between pt-1 border-t border-white/10">
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-white/10">
                 <button
                   type="button"
                   onClick={() => setVerifiedOnly((v) => !v)}
@@ -1267,9 +1342,22 @@ export function DiscoverVideoLounge({
                   <ShieldCheck className="w-3.5 h-3.5" />
                   <span>Connected / Trusted Only</span>
                 </button>
-                <span className="text-[11px] text-zinc-400 font-mono tabular-nums">
-                  {matchingPool.length} available
-                </span>
+                <div className="flex items-center gap-2">
+                  <span
+                    className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded-md border ${
+                      isDiscoverPremium
+                        ? 'bg-[#A020F0]/20 border-[#A020F0]/50 text-[#D8B4FE]'
+                        : 'bg-white/5 border-white/10 text-zinc-400'
+                    }`}
+                  >
+                    {isDiscoverPremium
+                      ? `VYBE+ ${boostRemaining}/${boostLimit} boosts`
+                      : `Free ${boostRemaining}/${boostLimit} boost`}
+                  </span>
+                  <span className="text-[11px] text-zinc-400 font-mono tabular-nums">
+                    {matchingPool.length} available
+                  </span>
+                </div>
               </div>
             </div>
           )}
@@ -1342,6 +1430,59 @@ export function DiscoverVideoLounge({
               )}
             </button>
           </div>
+
+          {/* Daily Discover Boost Bar (Free 1/day + VYBE+ +5/day = 6/day) */}
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-surface/90 backdrop-blur-md border border-white/10 px-3 py-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <Zap
+                className={`w-3.5 h-3.5 shrink-0 ${
+                  boostActive ? 'text-[#C084FC]' : 'text-zinc-300'
+                }`}
+              />
+              <span className="text-[11px] font-bold text-white truncate">
+                {boostActive ? 'Priority Boost Active' : 'Discover Boost'}
+              </span>
+              <span className="text-[10px] font-mono tabular-nums text-[#D8B4FE] bg-[#A020F0]/15 border border-[#A020F0]/35 px-1.5 py-0.5 rounded-md shrink-0">
+                {boostRemaining}/{boostLimit} left
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {!isDiscoverPremium && boostRemaining <= 0 && onOpenPremium && (
+                <button
+                  type="button"
+                  onClick={onOpenPremium}
+                  className="min-h-[30px] px-2.5 py-1 rounded-lg bg-[#A020F0]/20 border border-[#A020F0]/50 text-[#D8B4FE] text-[10px] font-extrabold inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <Crown className="w-3 h-3" />
+                  <span>+5 Daily</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => void handleTriggerDiscoverBoost()}
+                disabled={boostInFlight || boostRemaining <= 0}
+                className="min-h-[30px] px-3 py-1 rounded-lg bg-[#A020F0] hover:bg-[#8E1BD8] disabled:opacity-45 text-white text-[11px] font-extrabold inline-flex items-center gap-1 cursor-pointer transition"
+              >
+                <Zap className="w-3 h-3" />
+                <span>{boostInFlight ? 'Boosting...' : boostActive ? 'Boost Again' : 'Boost'}</span>
+              </button>
+            </div>
+          </div>
+
+          {boostNotice && (
+            <div className="rounded-xl bg-black/80 border border-[#A020F0]/40 px-3 py-2 flex items-center justify-between gap-2 text-[11px] text-zinc-200">
+              <span>{boostNotice}</span>
+              {!isDiscoverPremium && onOpenPremium && (
+                <button
+                  type="button"
+                  onClick={onOpenPremium}
+                  className="text-[#D8B4FE] font-bold hover:underline shrink-0 cursor-pointer"
+                >
+                  VYBE+
+                </button>
+              )}
+            </div>
+          )}
 
           {/* Primary VYBE Gradient Start Video Chat / Next Match / Coin Lock CTA */}
           {sessionState === 'connected' ? (

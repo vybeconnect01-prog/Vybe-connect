@@ -3,12 +3,14 @@ import {
   Check,
   Clock,
   Contact2,
+  Crown,
   Lock,
   MessageCircle,
   Search,
   Share2,
   ShieldCheck,
   Sparkles,
+  Tag,
   UserCheck,
   UserMinus,
   UserPlus,
@@ -21,14 +23,29 @@ import {
   FriendUserSummary,
   SyncedContactMatch,
   UserProfile,
+  UserSubscriptionState,
 } from '../types/vybe';
+import { VybePremiumBadge } from './VybePremiumBadge';
+
+const FRIEND_CATEGORIES = [
+  'Close Circle',
+  'Collaborators',
+  'Local Hub',
+  'Creators',
+] as const;
 
 interface FriendsViewProps {
   user: UserProfile;
+  premiumState?: UserSubscriptionState | null;
   getAuthToken: () => Promise<string | null>;
+  onUpdatePremiumPreferences?: (patch: {
+    connectionCategories?: Record<string, string>;
+  }) => Promise<boolean> | void;
+  onOpenPremium?: () => void;
   onOpenChatWithUser: (target: { handle: string; name: string }) => void;
   onReportUser: (handle: string) => void;
   onShowToast: (text: string, icon?: string) => void;
+  onPendingRequestsChange?: (count: number) => void;
 }
 
 type FriendsTab = 'discover' | 'requests' | 'contacts' | 'friends';
@@ -115,12 +132,24 @@ function setStoredContactState(uid: string, status: ContactSyncStatus): void {
 
 export function FriendsView({
   user,
+  premiumState = null,
   getAuthToken,
+  onUpdatePremiumPreferences,
+  onOpenPremium,
   onOpenChatWithUser,
   onReportUser,
   onShowToast,
+  onPendingRequestsChange,
 }: FriendsViewProps) {
   const [activeTab, setActiveTab] = useState<FriendsTab>('discover');
+  const [friendCategoryFilter, setFriendCategoryFilter] = useState<
+    'All' | 'Close Circle' | 'Collaborators' | 'Local Hub' | 'Creators'
+  >('All');
+  const isPremiumActive = Boolean(premiumState?.entitlements?.isActive);
+  const showPremiumBadge =
+    isPremiumActive && premiumState?.preferences?.showBadge !== false;
+  const isConnectionPremium = Boolean(premiumState?.entitlements?.connectionPremium);
+  const connectionCategories = premiumState?.preferences?.connectionCategories ?? {};
   const [overview, setOverview] = useState<FriendsOverviewPayload>({
     friends: [],
     incomingRequests: [],
@@ -182,6 +211,10 @@ export function FriendsView({
   useEffect(() => {
     void loadOverview();
   }, [loadOverview]);
+
+  useEffect(() => {
+    onPendingRequestsChange?.(overview.incomingRequests.length);
+  }, [overview.incomingRequests.length, onPendingRequestsChange]);
 
   useEffect(() => {
     const q = searchQuery.trim();
@@ -704,9 +737,12 @@ export function FriendsView({
         {/* Header */}
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h1 className="font-display font-extrabold text-xl lg:text-2xl text-white flex items-center gap-2">
+            <h1 className="font-display font-extrabold text-xl lg:text-2xl text-white flex items-center gap-2 flex-wrap">
               <UserPlus className="w-5 h-5 text-vybeCyan" />
               <span>Friends</span>
+              {showPremiumBadge && (
+                <VybePremiumBadge active={isPremiumActive} showBadge size="xs" />
+              )}
             </h1>
             <p className="text-xs text-zinc-400 mt-0.5">
               Find friends, manage incoming &amp; sent requests, discover people you may know, and optionally sync phone contacts.
@@ -1238,9 +1274,14 @@ export function FriendsView({
             )}
 
             {/* TAB 4: MY FRIENDS */}
-            {activeTab === 'friends' && (
+            {activeTab === 'friends' && (() => {
+              const filteredFriends = overview.friends.filter((friend) => {
+                if (!isConnectionPremium || friendCategoryFilter === 'All') return true;
+                return connectionCategories[friend.handle] === friendCategoryFilter;
+              });
+              return (
               <div className="space-y-3">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <h2 className="font-display font-bold text-sm text-white">
                     Connected Friends ({overview.friends.length})
                   </h2>
@@ -1252,6 +1293,49 @@ export function FriendsView({
                     + Find more friends
                   </button>
                 </div>
+
+                {/* VYBE+ Connection Categories Bar */}
+                <div className="rounded-xl border border-[#A020F0]/35 bg-[#121218] p-3 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] font-extrabold text-white inline-flex items-center gap-1.5">
+                      <Tag className="w-3.5 h-3.5 text-[#C084FC]" />
+                      <span>VYBE+ Friend Categories</span>
+                    </span>
+                    {!isConnectionPremium && onOpenPremium && (
+                      <button
+                        type="button"
+                        onClick={onOpenPremium}
+                        className="px-2.5 py-1 rounded-lg bg-[#A020F0] text-white text-[10px] font-extrabold inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <Crown className="w-3 h-3" />
+                        <span>Unlock Categories</span>
+                      </button>
+                    )}
+                  </div>
+                  {isConnectionPremium ? (
+                    <div className="flex flex-wrap gap-1.5">
+                      {(['All', ...FRIEND_CATEGORIES] as const).map((cat) => (
+                        <button
+                          key={cat}
+                          type="button"
+                          onClick={() => setFriendCategoryFilter(cat)}
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-bold cursor-pointer transition ${
+                            friendCategoryFilter === cat
+                              ? 'bg-[#A020F0] text-white'
+                              : 'bg-black border border-white/10 text-zinc-300 hover:border-white/25'
+                          }`}
+                        >
+                          {cat}
+                        </button>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="text-[11px] text-zinc-400">
+                      Organize connected friends into Close Circle, Collaborators, Local Hub, and Creators lists with VYBE+.
+                    </p>
+                  )}
+                </div>
+
                 {overview.friends.length === 0 ? (
                   <div className="bg-card border border-white/10 rounded-2xl p-6 text-center space-y-2.5">
                     <p className="text-xs text-zinc-300">
@@ -1265,26 +1349,67 @@ export function FriendsView({
                       View Friend Requests ({overview.incomingRequests.length})
                     </button>
                   </div>
+                ) : filteredFriends.length === 0 ? (
+                  <div className="bg-card border border-white/10 rounded-2xl p-5 text-center text-xs text-zinc-400">
+                    No friends assigned to "{friendCategoryFilter}" yet. Pick a category tag below any friend card.
+                  </div>
                 ) : (
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                    {overview.friends.map((friend) => (
-                      <div key={friend.handle} className="space-y-1">
-                        {renderUserCard(friend, 'friend')}
-                        <div className="flex justify-end pr-2">
-                          <button
-                            type="button"
-                            onClick={() => onReportUser(friend.handle)}
-                            className="text-[10px] text-zinc-500 hover:text-zinc-300 cursor-pointer"
-                          >
-                            Report user
-                          </button>
+                    {filteredFriends.map((friend) => {
+                      const assignedCategory = connectionCategories[friend.handle] || '';
+                      return (
+                        <div key={friend.handle} className="space-y-1.5">
+                          {renderUserCard(friend, 'friend')}
+                          <div className="flex items-center justify-between gap-2 px-2">
+                            {isConnectionPremium && onUpdatePremiumPreferences ? (
+                              <select
+                                aria-label={`Category for ${friend.handle}`}
+                                value={assignedCategory}
+                                onChange={(e) => {
+                                  const nextVal = e.target.value;
+                                  const nextMap = { ...connectionCategories };
+                                  if (
+                                    nextVal === 'Close Circle' ||
+                                    nextVal === 'Collaborators' ||
+                                    nextVal === 'Local Hub' ||
+                                    nextVal === 'Creators'
+                                  ) {
+                                    nextMap[friend.handle] = nextVal;
+                                  } else {
+                                    delete nextMap[friend.handle];
+                                  }
+                                  void onUpdatePremiumPreferences({
+                                    connectionCategories: nextMap,
+                                  });
+                                }}
+                                className="bg-black border border-white/15 rounded-lg px-2 py-1 text-[10px] font-bold text-[#D8B4FE] focus:outline-none focus:border-[#A020F0]"
+                              >
+                                <option value="">Uncategorized</option>
+                                {FRIEND_CATEGORIES.map((cat) => (
+                                  <option key={cat} value={cat}>
+                                    {cat}
+                                  </option>
+                                ))}
+                              </select>
+                            ) : (
+                              <span />
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => onReportUser(friend.handle)}
+                              className="text-[10px] text-zinc-500 hover:text-zinc-300 cursor-pointer"
+                            >
+                              Report user
+                            </button>
+                          </div>
                         </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>
-            )}
+              );
+            })()}
           </>
         )}
       </div>

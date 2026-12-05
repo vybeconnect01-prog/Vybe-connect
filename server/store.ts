@@ -12,7 +12,7 @@ import {
   roundCurrency2,
   roundCurrency4,
 } from '../src/data/giftCatalogue';
-import { DEFAULT_PREMIUM_PLAN_CONFIG } from '../src/data/seedData';
+import { DEFAULT_PREMIUM_PLAN_CONFIG } from '../src/data/premiumConfig';
 import {
   AdminPremiumOverview,
   BrandCampaign,
@@ -6381,10 +6381,20 @@ export function normalizeSubscriptionPlanId(raw?: string | null): SubscriptionPl
   return 'vybe_plus_monthly';
 }
 
+function sanitizePaystackPlanCode(raw?: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  // Paystack subscription plan codes always begin with PLN_. Reject API keys (sk_/pk_) or arbitrary strings.
+  if (!/^PLN_[A-Za-z0-9_-]{4,}$/i.test(trimmed)) {
+    return undefined;
+  }
+  return trimmed;
+}
+
 export function getPremiumPlanConfig(): PremiumPlanConfig {
   const saved = getPlatformSetting<Partial<PremiumPlanConfig> | null>('premium_config', null);
-  const envMonthlyPlan = (process.env.PAYSTACK_MONTHLY_PLAN_CODE || '').trim() || undefined;
-  const envAnnualPlan = (process.env.PAYSTACK_ANNUAL_PLAN_CODE || '').trim() || undefined;
+  const envMonthlyPlan = sanitizePaystackPlanCode(process.env.PAYSTACK_MONTHLY_PLAN_CODE);
+  const envAnnualPlan = sanitizePaystackPlanCode(process.env.PAYSTACK_ANNUAL_PLAN_CODE);
   const base = DEFAULT_PREMIUM_PLAN_CONFIG;
   return {
     enabled: typeof saved?.enabled === 'boolean' ? saved.enabled : base.enabled,
@@ -6399,11 +6409,9 @@ export function getPremiumPlanConfig(): PremiumPlanConfig {
       Math.min(10, Math.round(Number(saved?.freeDailyBoosts ?? base.freeDailyBoosts)))
     ),
     paystackMonthlyPlanCode:
-      (typeof saved?.paystackMonthlyPlanCode === 'string' && saved.paystackMonthlyPlanCode.trim()) ||
-      envMonthlyPlan,
+      sanitizePaystackPlanCode(saved?.paystackMonthlyPlanCode) || envMonthlyPlan,
     paystackAnnualPlanCode:
-      (typeof saved?.paystackAnnualPlanCode === 'string' && saved.paystackAnnualPlanCode.trim()) ||
-      envAnnualPlan,
+      sanitizePaystackPlanCode(saved?.paystackAnnualPlanCode) || envAnnualPlan,
     googlePlayMonthlySku:
       (typeof saved?.googlePlayMonthlySku === 'string' && saved.googlePlayMonthlySku.trim()) ||
       base.googlePlayMonthlySku,
@@ -6421,6 +6429,15 @@ export function getPremiumPlanConfig(): PremiumPlanConfig {
     },
     updatedAt: saved?.updatedAt,
     updatedBy: saved?.updatedBy,
+  };
+}
+
+export function getPublicPremiumPlanConfig(): PremiumPlanConfig {
+  const cfg = getPremiumPlanConfig();
+  return {
+    ...cfg,
+    paystackMonthlyPlanCode: undefined,
+    paystackAnnualPlanCode: undefined,
   };
 }
 
@@ -6508,12 +6525,12 @@ export function updatePremiumPlanConfig(
     freeDailyBoosts,
     paystackMonthlyPlanCode:
       typeof patch.paystackMonthlyPlanCode === 'string'
-        ? patch.paystackMonthlyPlanCode.trim() || undefined
-        : current.paystackMonthlyPlanCode,
+        ? sanitizePaystackPlanCode(patch.paystackMonthlyPlanCode)
+        : sanitizePaystackPlanCode(current.paystackMonthlyPlanCode),
     paystackAnnualPlanCode:
       typeof patch.paystackAnnualPlanCode === 'string'
-        ? patch.paystackAnnualPlanCode.trim() || undefined
-        : current.paystackAnnualPlanCode,
+        ? sanitizePaystackPlanCode(patch.paystackAnnualPlanCode)
+        : sanitizePaystackPlanCode(current.paystackAnnualPlanCode),
     googlePlayMonthlySku:
       (typeof patch.googlePlayMonthlySku === 'string' && patch.googlePlayMonthlySku.trim()) ||
       current.googlePlayMonthlySku,
@@ -6840,7 +6857,7 @@ export function getUserPremiumState(uid: string): UserSubscriptionState {
       connectionCategories: entitlements.connectionPremium ? connectionCategories : {},
       discoveryPreferences: entitlements.connectionPremium ? discoveryPreferences : {},
     },
-    planConfig,
+    planConfig: getPublicPremiumPlanConfig(),
     transactions,
     notifications,
   };
@@ -6966,7 +6983,7 @@ export function recordSubscriptionPaymentFailure(params: {
         billingCycle,
         roundCurrency2(params.amountKes),
         roundCurrency2(params.usdAmount),
-        params.currency.toUpperCase(),
+        (params.currency || 'KES').toUpperCase(),
         params.provider,
         params.reference,
         params.reason.slice(0, 300),
@@ -7847,7 +7864,7 @@ export function getAdminPremiumOverview(): AdminPremiumOverview {
   const subscribers = subRows.map((row) => {
     const status = asStr(row.status, 'free') as SubscriptionStatus;
     const planId = row.plan_id ? normalizeSubscriptionPlanId(asStr(row.plan_id)) : null;
-    const billingCycle =
+    const billingCycle: 'monthly' | 'annual' | null =
       row.billing_cycle === 'annual' ? 'annual' : row.billing_cycle === 'monthly' ? 'monthly' : null;
     const entitlements = computeEntitlementsFromRow(row, planConfig);
 

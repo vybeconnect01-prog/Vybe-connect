@@ -16,9 +16,11 @@ import {
   addModerationReport,
   addPayoutReceipt,
   adminReviewCreatorKyc,
+  cancelUserSubscription,
   chargeVideoCallCoins,
   claimCreatorRewardsFromViews,
   clearHashedContactRegistration,
+  consumeDiscoverBoost,
   createCreatorShopItem,
   createCreatorWithdrawalRequest,
   createPendingPaymentTransaction,
@@ -28,10 +30,12 @@ import {
   deleteGiftCategory,
   ensureServerWallet,
   getAdminFinancialSummary,
+  getAdminPremiumOverview,
   getBiometricProfileRecord,
   getCreatorEarningsDashboardData,
   getCreatorEarningsSummary,
   getCreatorGiftDashboard,
+  getCreatorRealAnalytics,
   getEconomyConfig,
   getFriendsOverview,
   getGiftLeaderboard,
@@ -39,11 +43,14 @@ import {
   getPaymentTransactionByGatewayOrderId,
   getPaymentTransactionByReference,
   getPayoutReceiptByRefOrId,
+  getPremiumPlanConfig,
   getPublicBiometricStatus,
+  getPublicPremiumPlanConfig,
   getResolvedGiftCatalogue,
   getServerFollowStats,
   getStoredSoundFileInfo,
   getUserAccountByUid,
+  getUserPremiumState,
   getWebhookLogs,
   hasVerifiedPaystackRef,
   hashSecurityPin,
@@ -64,12 +71,16 @@ import {
   listUserPaymentTransactions,
   listUserWalletTransactions,
   markPaymentTransactionStatus,
+  markPremiumNotificationsRead,
   matchHashedContacts,
   promoteVideoPost,
   purchaseCreatorShopItem,
   reconcilePaymentCreditReversal,
+  recordProfileVisit,
+  refundSubscriptionTransaction,
   removeFriendOrCancelRequest,
   respondToFriendRequest,
+  restoreUserSubscription,
   reverseGiftTransactionsForWithdrawal,
   saveUploadedPhoneSound,
   searchVybeUsers,
@@ -86,6 +97,8 @@ import {
   updateEconomyConfig,
   updateModerationReportStatus,
   updatePayoutReceiptStatus,
+  updatePremiumPlanConfig,
+  updatePremiumPreferences,
   upsertBiometricProfileRecord,
   upsertGiftCatalogOverride,
   upsertGiftCategory,
@@ -117,13 +130,19 @@ import {
   processPayPalWebhook,
   verifyPayPalPayoutBatch,
 } from './server/paypal';
+import {
+  inspectGooglePlayConfig,
+  verifyGooglePlaySubscriptionPurchase,
+} from './server/playBilling';
 import { COIN_PACKAGES } from './src/data/giftCatalogue';
+import { buildOfficialVybePlusPlans } from './src/data/premiumConfig';
 import { TRENDING_HASHTAGS } from './src/data/trendingHashtags';
 import {
   CoinPackage,
   EconomyConfig,
   GiftFundingSource,
   GiftTier,
+  PremiumUserPreferences,
   TrendingHashtag,
   WithdrawalChannel,
   WithdrawalChannelDetails,
@@ -145,11 +164,11 @@ interface AuthenticatedRequest extends Request {
   authUser?: DecodedIdToken;
 }
 
-const SUBSCRIPTION_CATALOG = [
-  { id: 'basic', name: 'Basic Premium', priceKes: 389, priceUsd: 2.99 },
-  { id: 'pro', name: 'Vybe Pro', priceKes: 909, priceUsd: 6.99 },
-  { id: 'ultimate', name: 'Vybe Ultimate', priceKes: 1949, priceUsd: 14.99 },
-] as const;
+function getDynamicSubscriptionCatalog() {
+  const planConfig = getPremiumPlanConfig();
+  const kesPerUsd = Math.max(1, getEconomyConfig().kesPerUsd || 130);
+  return buildOfficialVybePlusPlans(planConfig, kesPerUsd);
+}
 
 // Simple sliding-window API rate limiter
 const apiRateMap = new Map<string, number[]>();
@@ -512,10 +531,12 @@ async function startServer() {
   app.get('/api/health', (_req, res) => {
     const paystackKeyInfo = inspectPaystackSecretKey();
     const paypalConfig = inspectPayPalConfig();
+    const playConfig = inspectGooglePlayConfig();
     res.json({
       status: 'ok',
       platform: 'VYBE CONNECT',
       version: '2026.2',
+      preferredPaymentGateway: 'paypal',
       paystackConfigured: paystackKeyInfo.configured,
       paystackMode: paystackKeyInfo.mode,
       paystackReason: paystackKeyInfo.reason,
@@ -523,6 +544,8 @@ async function startServer() {
       paypalMode: paypalConfig.mode,
       paypalWebhookConfigured: paypalConfig.webhookConfigured,
       paypalKeyMismatch: paypalConfig.keyMismatch,
+      googlePlayBillingEnabled: playConfig.enabled,
+      googlePlayBillingComingSoon: playConfig.comingSoon,
       paystackTransfersEnabled: isPaystackTransfersEnabled(),
       paypalPayoutsEnabled: isPayPalPayoutsEnabled(),
       geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
@@ -534,9 +557,11 @@ async function startServer() {
   app.get('/api/catalog/economy', (_req, res) => {
     const cfg = getEconomyConfig();
     const resolvedGifts = getResolvedGiftCatalogue();
+    const premiumConfig = getPremiumPlanConfig();
     res.json({
       coinPackages: listCoinPackages(),
-      subscriptions: SUBSCRIPTION_CATALOG,
+      subscriptions: getDynamicSubscriptionCatalog(),
+      premiumConfig,
       currency: {
         coinToKesRate: cfg.coinToKesRate,
         kesPerUsd: cfg.kesPerUsd,
@@ -4153,6 +4178,389 @@ async function startServer() {
       });
     });
   });
+
+  // ==================== VYBE PREMIUM (VYBE+) ROUTES ====================
+  app.get('/api/premium/config', (_req: Request, res: Response) => {
+    const planConfig = getPublicPremiumPlanConfig();
+    const kesPerUsd = Math.max(1, getEconomyConfig().kesPerUsd || 130);
+    const plans = buildOfficialVybePlusPlans(planConfig, kesPerUsd);
+    const annualSavingsKes = Math.max(0, planConfig.monthlyPriceKes * 12 - planConfig.annualPriceKes);
+    const playStatus = inspectGooglePlayConfig();
+    const paypalConfig = inspectPayPalConfig();
+    const paystackInfo = inspectPaystackSecretKey();
+    res.json({
+      planConfig,
+      plans,
+      annualSavingsKes,
+      kesPerUsd,
+      preferredGateway: 'paypal',
+      gateways: {
+        paypal: { configured: paypalConfig.configured, mode: paypalConfig.mode, preferred: true },
+        paystack: { configured: paystackInfo.configured, mode: paystackInfo.mode },
+        googlePlay: playStatus,
+      },
+    });
+  });
+
+  app.get(
+    '/api/premium/status',
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      if (req.query.markRead === '1') {
+        markPremiumNotificationsRead(uid);
+      }
+      res.json({
+        subscription: getUserPremiumState(uid),
+        preferredGateway: 'paypal',
+        googlePlay: inspectGooglePlayConfig(),
+      });
+    }
+  );
+
+  app.post(
+    '/api/premium/notifications/read',
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      markPremiumNotificationsRead(uid);
+      res.json({ ok: true, subscription: getUserPremiumState(uid) });
+    }
+  );
+
+  app.post(
+    '/api/premium/preferences',
+    createRateLimiter(25, 60_000),
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const patch = (req.body || {}) as Partial<PremiumUserPreferences>;
+      const result = updatePremiumPreferences(uid, patch);
+      if (!result.ok) {
+        res.status(403).json({ error: result.error || 'VYBE+ membership required.', subscription: result.state });
+        return;
+      }
+      res.json({ ok: true, subscription: result.state });
+    }
+  );
+
+  app.post(
+    '/api/premium/discover-boost',
+    createRateLimiter(20, 60_000),
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const body = (req.body || {}) as {
+        clientRequestId?: string;
+        sessionId?: string;
+        targetFilter?: string;
+      };
+      const clientRequestId =
+        typeof body.clientRequestId === 'string' && body.clientRequestId.trim()
+          ? body.clientRequestId.trim()
+          : `boost_${uid}_${Date.now()}`;
+      const result = consumeDiscoverBoost({
+        uid,
+        sessionId: typeof body.sessionId === 'string' ? body.sessionId : undefined,
+        targetFilter: typeof body.targetFilter === 'string' ? body.targetFilter : undefined,
+        clientRequestId,
+      });
+      if (!result.ok) {
+        res.status(400).json({ error: result.error, quota: result.quota });
+        return;
+      }
+      res.json({
+        ok: true,
+        duplicate: Boolean(result.duplicate),
+        boostType: result.boostType,
+        quota: result.quota,
+        subscription: getUserPremiumState(uid),
+      });
+    }
+  );
+
+  app.post(
+    '/api/premium/cancel',
+    createRateLimiter(10, 60_000),
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const reason = typeof req.body?.reason === 'string' ? req.body.reason : undefined;
+      const result = cancelUserSubscription({
+        uid,
+        reason,
+        actorUid: uid,
+        actorRole: 'user',
+      });
+      if (!result.ok) {
+        res.status(400).json({ error: result.error || 'Unable to cancel membership.', subscription: result.state });
+        return;
+      }
+      res.json({ ok: true, subscription: result.state });
+    }
+  );
+
+  app.post(
+    '/api/premium/restore',
+    createRateLimiter(15, 60_000),
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const result = restoreUserSubscription(uid);
+      res.json({
+        ok: result.restored,
+        restored: result.restored,
+        message: result.message,
+        subscription: result.state,
+      });
+    }
+  );
+
+  // Google Play Billing verification route (Coming Soon - disabled until credentials configured)
+  app.post(
+    '/api/payments/google-play/verify',
+    createRateLimiter(15, 60_000),
+    requireFirebaseAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ verified: false, error: 'Authentication required.' });
+        return;
+      }
+      const acct = ensureServerWallet(
+        uid,
+        req.authUser?.email ? `@${req.authUser.email.split('@')[0]}` : `@user_${uid.slice(0, 6)}`
+      );
+      const result = await verifyGooglePlaySubscriptionPurchase({
+        uid,
+        handle: acct.handle,
+        sku: typeof req.body?.sku === 'string' ? req.body.sku : undefined,
+        purchaseToken: String(req.body?.purchaseToken || ''),
+        orderId: typeof req.body?.orderId === 'string' ? req.body.orderId : undefined,
+      });
+      res.status(result.httpStatus).json(result.body);
+    }
+  );
+
+  // Creator Analytics (Authoritative SQLite data gated by VYBE+ entitlement)
+  app.get(
+    '/api/creator/analytics',
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const acct = ensureServerWallet(
+        uid,
+        req.authUser?.email ? `@${req.authUser.email.split('@')[0]}` : `@user_${uid.slice(0, 6)}`
+      );
+      const rawRange = String(req.query.range || 'weekly');
+      const range =
+        rawRange === 'daily' || rawRange === 'monthly' ? rawRange : 'weekly';
+      const analytics = getCreatorRealAnalytics(uid, acct.handle, range);
+      res.json({ analytics });
+    }
+  );
+
+  app.post(
+    '/api/profile/visit',
+    createRateLimiter(40, 60_000),
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const acct = ensureServerWallet(
+        uid,
+        req.authUser?.email ? `@${req.authUser.email.split('@')[0]}` : `@user_${uid.slice(0, 6)}`
+      );
+      const targetHandle = String(req.body?.targetHandle || '').trim();
+      const targetUid = String(req.body?.targetUid || targetHandle).trim();
+      if (!targetHandle) {
+        res.status(400).json({ error: 'targetHandle is required.' });
+        return;
+      }
+      recordProfileVisit({
+        viewerUid: uid,
+        viewerHandle: acct.handle,
+        viewerName:
+          typeof req.body?.viewerName === 'string' && req.body.viewerName.trim()
+            ? req.body.viewerName.trim()
+            : acct.handle,
+        targetUid,
+        targetHandle,
+      });
+      res.json({ ok: true });
+    }
+  );
+
+  // Backend-authoritative Ad Placements (Stopped for active VYBE+ members; restored on expiration)
+  const PARTNER_AD_PLACEMENTS = [
+    {
+      id: 'ad_home_1',
+      surface: 'home',
+      advertiser: 'Safaricom Hook Studio',
+      headline: '5G Creator Data Bundles from KES 250',
+      body: 'Stream in 1080p HD across Kenya with zero buffering.',
+      ctaLabel: 'Explore Plans',
+      ctaAction: 'discover',
+    },
+    {
+      id: 'ad_discover_1',
+      surface: 'discover',
+      advertiser: 'JBL Audio Africa',
+      headline: 'Live DJ & Creator Condenser Mics',
+      body: 'Studio clarity for mobile live streams & rooftop sets.',
+      ctaLabel: 'View Gear',
+      ctaAction: 'wallet',
+    },
+    {
+      id: 'ad_match_1',
+      surface: 'match',
+      advertiser: 'Nairobi SoundFest',
+      headline: 'Early-Bird Creator Networking Pass',
+      body: 'Connect in person with 2,000+ East African filmmakers & DJs.',
+      ctaLabel: 'See Lineup',
+      ctaAction: 'communities',
+    },
+    {
+      id: 'ad_chat_1',
+      surface: 'chat',
+      advertiser: 'Vybe Creator Studio',
+      headline: 'Upgrade to VYBE+ for Ad-Free Messaging',
+      body: 'Remove sponsored messages, unlock +5 daily boosts & analytics.',
+      ctaLabel: 'Go Ad-Free',
+      ctaAction: 'premium',
+    },
+    {
+      id: 'ad_communities_1',
+      surface: 'communities',
+      advertiser: 'Meta & Audio Cloud',
+      headline: 'Royalty-Free Afro-House Stem Packs',
+      body: 'Clear commercial licensing for Vybe Connect short videos.',
+      ctaLabel: 'Browse Loops',
+      ctaAction: 'create',
+    },
+  ] as const;
+
+  app.get('/api/ads/placements', async (req: Request, res: Response) => {
+    let adFree = false;
+    const header = req.headers.authorization;
+    if (header && header.startsWith('Bearer ')) {
+      try {
+        const decoded = await adminAuth.verifyIdToken(header.slice('Bearer '.length).trim());
+        const premium = getUserPremiumState(decoded.uid);
+        adFree = premium.entitlements.adFree;
+      } catch {
+        // Optional auth; treat invalid/unauthenticated as non-premium
+      }
+    }
+
+    if (adFree) {
+      res.json({ adFree: true, placements: [] });
+      return;
+    }
+
+    const surface = typeof req.query.surface === 'string' ? req.query.surface.trim().toLowerCase() : '';
+    const placements = surface
+      ? PARTNER_AD_PLACEMENTS.filter((p) => p.surface === surface)
+      : PARTNER_AD_PLACEMENTS;
+    res.json({ adFree: false, placements });
+  });
+
+  // Admin VYBE+ Management Routes
+  app.get(
+    '/api/admin/premium/overview',
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      if (!isVerifiedAdmin(req.authUser)) {
+        res.status(403).json({ error: 'Admin privileges required.' });
+        return;
+      }
+      res.json({
+        overview: getAdminPremiumOverview(),
+        googlePlay: inspectGooglePlayConfig(),
+      });
+    }
+  );
+
+  app.post(
+    '/api/admin/premium/config',
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      if (!isVerifiedAdmin(req.authUser)) {
+        res.status(403).json({ error: 'Admin privileges required.' });
+        return;
+      }
+      const actorUid = req.authUser?.uid || ADMIN_EMAIL;
+      const updated = updatePremiumPlanConfig((req.body || {}) as Record<string, unknown>, actorUid);
+      res.json({
+        ok: true,
+        planConfig: updated,
+        overview: getAdminPremiumOverview(),
+      });
+    }
+  );
+
+  app.post(
+    '/api/admin/premium/refund',
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      if (!isVerifiedAdmin(req.authUser)) {
+        res.status(403).json({ error: 'Admin privileges required.' });
+        return;
+      }
+      const reference = String(req.body?.reference || '').trim();
+      const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : undefined;
+      if (!reference) {
+        res.status(400).json({ error: 'Subscription transaction reference is required.' });
+        return;
+      }
+      const result = refundSubscriptionTransaction({
+        reference,
+        actorUid: req.authUser?.uid || ADMIN_EMAIL,
+        actorRole: 'admin',
+        reason: reason || 'Admin revoked and refunded subscription',
+      });
+      if (!result.ok) {
+        res.status(400).json({ error: result.error || 'Refund failed.' });
+        return;
+      }
+      res.json({
+        ok: true,
+        transaction: result.transaction,
+        overview: getAdminPremiumOverview(),
+      });
+    }
+  );
 
   // Guarantee /api/* routes always return JSON (never fall through to Vite SPA or HTML error pages)
   app.all('/api/*', (req: Request, res: Response) => {

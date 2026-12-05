@@ -4,6 +4,7 @@ import {
   CommunityItem,
   MatchCandidate,
   UserProfile,
+  UserSubscriptionState,
   VybePost,
 } from '../types/vybe';
 import { DiscoverVideoLounge } from './DiscoverVideoLounge';
@@ -16,12 +17,26 @@ interface DiscoverViewProps {
   communities: CommunityItem[];
   matchCandidates: MatchCandidate[];
   unreadCount: number;
+  pendingFriendRequestsCount?: number;
   userInitials: string;
   giftsVisible?: boolean;
   isSignedIn?: boolean;
   termsAccepted?: boolean;
   userUid?: string;
   availableCoins?: number;
+  premiumState?: UserSubscriptionState | null;
+  getAuthToken?: () => Promise<string | null>;
+  onConsumeDiscoverBoost?: (opts: {
+    sessionId?: string;
+    targetFilter?: string;
+  }) => Promise<{
+    ok: boolean;
+    duplicate?: boolean;
+    boostType?: 'free' | 'premium';
+    quota?: UserSubscriptionState['boostQuota'];
+    error?: string;
+  }>;
+  onOpenPremium?: () => void;
   onSpendDiscoverCoins?: (
     costVc: number,
     meta?: { callSeconds?: number; sessionId?: string }
@@ -47,12 +62,17 @@ export function DiscoverView({
   communities,
   matchCandidates,
   unreadCount,
+  pendingFriendRequestsCount = 0,
   userInitials,
   giftsVisible = false,
   isSignedIn = false,
   termsAccepted = false,
   userUid,
   availableCoins = 0,
+  premiumState = null,
+  getAuthToken,
+  onConsumeDiscoverBoost,
+  onOpenPremium,
   onSpendDiscoverCoins,
   onRequestSignIn,
   onSendGiftToCreator,
@@ -95,12 +115,17 @@ export function DiscoverView({
           standalone
           candidates={matchCandidates}
           unreadCount={unreadCount}
+          pendingFriendRequestsCount={pendingFriendRequestsCount}
           userInitials={userInitials}
           giftsVisible={giftsVisible}
           isSignedIn={isSignedIn}
           termsAccepted={termsAccepted}
           userUid={userUid}
           availableCoins={availableCoins}
+          premiumState={premiumState}
+          getAuthToken={getAuthToken}
+          onConsumeDiscoverBoost={onConsumeDiscoverBoost}
+          onOpenPremium={onOpenPremium}
           onSpendDiscoverCoins={onSpendDiscoverCoins}
           onRequestSignIn={onRequestSignIn}
           onOpenSection={onOpenSection}

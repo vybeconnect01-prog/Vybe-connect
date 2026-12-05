@@ -8,6 +8,7 @@ import {
   MonetizationOverview,
   ReceivedGiftRecord,
   UserProfile,
+  UserSubscriptionState,
   VybePost,
   WalletState,
   WithdrawalRecord,
@@ -31,7 +32,9 @@ interface CreatorStudioViewProps {
   monetizationOverview?: MonetizationOverview | null;
   creatorGiftDashboard?: CreatorGiftDashboardData | null;
   earningsDashboard?: CreatorEarningsDashboardData | null;
+  premiumState?: UserSubscriptionState | null;
   getAuthToken?: () => Promise<string | null>;
+  onOpenPremium?: () => void;
   onClaimRewards?: () => Promise<boolean | void> | void;
   onPromotePost?: (postId: string, tierId: string) => Promise<boolean | void> | void;
   onCreateShopItem?: (payload: {
@@ -62,7 +65,9 @@ export function CreatorStudioView({
   monetizationOverview = null,
   creatorGiftDashboard = null,
   earningsDashboard = null,
+  premiumState = null,
   getAuthToken,
+  onOpenPremium,
   onClaimRewards,
   onPromotePost,
   onCreateShopItem,
@@ -161,7 +166,9 @@ export function CreatorStudioView({
             receivedGifts={receivedGifts}
             giftCatalog={giftCatalog}
             economyConfig={economyConfig}
+            premiumState={premiumState}
             getAuthToken={getAuthToken}
+            onOpenPremium={onOpenPremium}
             onOpenCreate={onOpenCreate}
             onJumpToPost={onJumpToPost}
           />

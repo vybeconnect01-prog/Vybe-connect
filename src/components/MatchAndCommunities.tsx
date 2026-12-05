@@ -1,24 +1,47 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Calendar,
+  Crown,
   Flag,
   Globe,
+  Lock,
   Megaphone,
+  Palette,
   Plus,
   Send,
   ShieldBan,
+  SlidersHorizontal,
+  Sparkles,
   UserCheck,
   UserPlus,
   Users,
 } from 'lucide-react';
+import { PREMIUM_COMMUNITY_THEMES } from '../data/premiumConfig';
 import { COMMUNITY_CATEGORIES } from '../data/seedData';
-import { CommunityItem, MatchCandidate } from '../types/vybe';
+import {
+  AppSection,
+  CommunityItem,
+  MatchCandidate,
+  UserSubscriptionState,
+} from '../types/vybe';
+import { SponsoredPlacementCard } from './SponsoredPlacementCard';
 
 /* ================= 1. MATCH VIEW ================= */
 interface MatchViewProps {
   candidates: MatchCandidate[];
   userInterests: string[];
   embedded?: boolean;
+  premiumState?: UserSubscriptionState | null;
+  getAuthToken?: () => Promise<string | null>;
+  onUpdatePremiumPreferences?: (patch: {
+    discoveryPreferences?: {
+      preferredCity?: string;
+      sortMode?: 'relevance' | 'shared_interests' | 'recent_active';
+      verifiedOnly?: boolean;
+    };
+  }) => Promise<boolean> | void;
+  onOpenPremium?: () => void;
+  onOpenSection?: (section: AppSection) => void;
   onConnect: (id: string) => void;
   onBlock: (id: string) => void;
   onReport: (handle: string) => void;
@@ -29,6 +52,11 @@ export function MatchView({
   candidates,
   userInterests,
   embedded = false,
+  premiumState = null,
+  getAuthToken,
+  onUpdatePremiumPreferences,
+  onOpenPremium,
+  onOpenSection,
   onConnect,
   onBlock,
   onReport,
@@ -37,15 +65,91 @@ export function MatchView({
   const [selectedInterest, setSelectedInterest] = useState<string>('All');
   const [languageFilter, setLanguageFilter] = useState<string>('All');
 
-  const visible = candidates.filter((c) => {
-    if (c.status === 'blocked') return false;
-    const matchInterest =
-      selectedInterest === 'All' || c.interests.includes(selectedInterest);
-    const matchLang =
-      languageFilter === 'All' ||
-      c.language.toLowerCase().includes(languageFilter.toLowerCase());
-    return matchInterest && matchLang;
-  });
+  const isAdFree = Boolean(premiumState?.entitlements?.adFree);
+  const isConnectionPremium = Boolean(premiumState?.entitlements?.connectionPremium);
+
+  const [preferredCity, setPreferredCity] = useState<string>(
+    premiumState?.preferences?.discoveryPreferences?.preferredCity || ''
+  );
+  const [sortMode, setSortMode] = useState<'relevance' | 'shared_interests' | 'recent_active'>(
+    premiumState?.preferences?.discoveryPreferences?.sortMode || 'relevance'
+  );
+  const [verifiedOnly, setVerifiedOnly] = useState<boolean>(
+    Boolean(premiumState?.preferences?.discoveryPreferences?.verifiedOnly)
+  );
+  const [savingPrefs, setSavingPrefs] = useState(false);
+
+  useEffect(() => {
+    setPreferredCity(premiumState?.preferences?.discoveryPreferences?.preferredCity || '');
+    setSortMode(premiumState?.preferences?.discoveryPreferences?.sortMode || 'relevance');
+    setVerifiedOnly(Boolean(premiumState?.preferences?.discoveryPreferences?.verifiedOnly));
+  }, [
+    premiumState?.preferences?.discoveryPreferences?.preferredCity,
+    premiumState?.preferences?.discoveryPreferences?.sortMode,
+    premiumState?.preferences?.discoveryPreferences?.verifiedOnly,
+  ]);
+
+  const visible = useMemo(() => {
+    const cityNeedle = isConnectionPremium ? preferredCity.trim().toLowerCase() : '';
+    const base = candidates.filter((c) => {
+      if (c.status === 'blocked') return false;
+      const matchInterest =
+        selectedInterest === 'All' || c.interests.includes(selectedInterest);
+      const matchLang =
+        languageFilter === 'All' ||
+        c.language.toLowerCase().includes(languageFilter.toLowerCase());
+      const matchCity =
+        !cityNeedle ||
+        c.city.toLowerCase().includes(cityNeedle) ||
+        (c.country || '').toLowerCase().includes(cityNeedle);
+      const matchTrusted = !isConnectionPremium || !verifiedOnly || c.status === 'accepted';
+      return matchInterest && matchLang && matchCity && matchTrusted;
+    });
+
+    if (!isConnectionPremium) return base;
+
+    return [...base].sort((a, b) => {
+      if (sortMode === 'shared_interests') {
+        const aShared = a.interests.filter((i) => userInterests.includes(i)).length;
+        const bShared = b.interests.filter((i) => userInterests.includes(i)).length;
+        return bShared - aShared;
+      }
+      if (sortMode === 'recent_active') {
+        return b.id.localeCompare(a.id);
+      }
+      const aCityBoost =
+        cityNeedle && a.city.toLowerCase().includes(cityNeedle) ? 1 : 0;
+      const bCityBoost =
+        cityNeedle && b.city.toLowerCase().includes(cityNeedle) ? 1 : 0;
+      if (bCityBoost !== aCityBoost) return bCityBoost - aCityBoost;
+      return (
+        b.interests.filter((i) => userInterests.includes(i)).length -
+        a.interests.filter((i) => userInterests.includes(i)).length
+      );
+    });
+  }, [
+    candidates,
+    isConnectionPremium,
+    languageFilter,
+    sortMode,
+    preferredCity,
+    selectedInterest,
+    userInterests,
+    verifiedOnly,
+  ]);
+
+  const handleSavePrefs = async () => {
+    if (!isConnectionPremium || !onUpdatePremiumPreferences) return;
+    setSavingPrefs(true);
+    await onUpdatePremiumPreferences({
+      discoveryPreferences: {
+        preferredCity: preferredCity.trim(),
+        sortMode,
+        verifiedOnly,
+      },
+    });
+    setSavingPrefs(false);
+  };
 
   return (
     <section
@@ -62,7 +166,7 @@ export function MatchView({
               Interest <span className="vybe-gradient-text">Match</span>
             </h1>
             <p className="text-[11px] text-zinc-400">
-              18+ mutual-consent creator & friend discovery · No forced conversations
+              18+ mutual-consent creator &amp; friend discovery · No forced conversations
             </p>
           </div>
           <button
@@ -74,8 +178,19 @@ export function MatchView({
           </button>
         </div>
 
+        {!isAdFree && (
+          <SponsoredPlacementCard
+            surface="match"
+            adFree={isAdFree}
+            getAuthToken={getAuthToken}
+            onUpgrade={onOpenPremium}
+            onAction={(a) => onOpenSection?.(a as AppSection)}
+            className="mb-3"
+          />
+        )}
+
         {/* Filters */}
-        <div className="flex flex-wrap items-center gap-2 mb-4">
+        <div className="flex flex-wrap items-center gap-2 mb-3">
           <select
             aria-label="Filter by interest category"
             value={selectedInterest}
@@ -102,6 +217,77 @@ export function MatchView({
             <option value="Zulu">Zulu</option>
             <option value="Yoruba">Yoruba</option>
           </select>
+        </div>
+
+        {/* VYBE+ Connection Discovery Preferences */}
+        <div className="mb-4 rounded-xl border border-[#A020F0]/35 bg-[#121218] p-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+            <div className="flex items-center gap-1.5 text-xs font-extrabold text-white">
+              <SlidersHorizontal className="w-3.5 h-3.5 text-[#C084FC]" />
+              <span>VYBE+ Discovery Preferences</span>
+            </div>
+            {!isConnectionPremium && onOpenPremium && (
+              <button
+                type="button"
+                onClick={onOpenPremium}
+                className="min-h-[28px] px-2.5 py-1 rounded-lg bg-[#A020F0] text-white text-[10px] font-extrabold inline-flex items-center gap-1 cursor-pointer"
+              >
+                <Crown className="w-3 h-3" />
+                <span>Unlock with VYBE+</span>
+              </button>
+            )}
+          </div>
+
+          {isConnectionPremium ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                type="text"
+                value={preferredCity}
+                onChange={(e) => setPreferredCity(e.target.value)}
+                placeholder="Preferred city (e.g. Nairobi, Lagos)..."
+                aria-label="Preferred discovery city"
+                className="flex-1 min-w-[160px] bg-black border border-white/15 rounded-lg px-2.5 py-1.5 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-[#A020F0]"
+              />
+              <select
+                aria-label="Sort match discovery"
+                value={sortMode}
+                onChange={(e) =>
+                  setSortMode(e.target.value as 'relevance' | 'shared_interests' | 'recent_active')
+                }
+                className="bg-black border border-white/15 rounded-lg px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-[#A020F0]"
+              >
+                <option value="relevance">Sort: Relevance</option>
+                <option value="shared_interests">Sort: Shared Interests</option>
+                <option value="recent_active">Sort: Recent</option>
+              </select>
+              <button
+                type="button"
+                onClick={() => setVerifiedOnly((v) => !v)}
+                className={`px-2.5 py-1.5 rounded-lg text-xs font-bold border cursor-pointer ${
+                  verifiedOnly
+                    ? 'bg-[#A020F0]/20 border-[#A020F0]/60 text-[#D8B4FE]'
+                    : 'bg-black border-white/15 text-zinc-300'
+                }`}
+              >
+                {verifiedOnly ? 'Connected Only: On' : 'Connected Only: Off'}
+              </button>
+              <button
+                type="button"
+                disabled={savingPrefs}
+                onClick={() => void handleSavePrefs()}
+                className="px-3 py-1.5 rounded-lg bg-[#A020F0] hover:bg-[#8E1BD8] text-white text-xs font-extrabold cursor-pointer disabled:opacity-60"
+              >
+                {savingPrefs ? 'Saving...' : 'Save Preferences'}
+              </button>
+            </div>
+          ) : (
+            <div className="flex items-center gap-2 text-[11px] text-zinc-400">
+              <Lock className="w-3.5 h-3.5 text-[#C084FC] shrink-0" />
+              <span>
+                Filter mutual-consent discovery by city, shared-interest sorting, and trusted connections with VYBE+.
+              </span>
+            </div>
+          )}
         </div>
 
         {/* Candidate Cards */}
@@ -229,6 +415,15 @@ export function MatchView({
 interface CommunitiesViewProps {
   communities: CommunityItem[];
   initialCommunityId?: string | null;
+  premiumState?: UserSubscriptionState | null;
+  getAuthToken?: () => Promise<string | null>;
+  onOpenPremium?: () => void;
+  onOpenSection?: (section: AppSection) => void;
+  onUpdateCommunityTheme?: (
+    communityId: string,
+    theme: NonNullable<CommunityItem['premiumTheme']>,
+    spotlight?: string
+  ) => void;
   onToggleJoin: (communityId: string) => void;
   onCreateCommunity: (payload: {
     name: string;
@@ -243,6 +438,11 @@ interface CommunitiesViewProps {
 export function CommunitiesView({
   communities,
   initialCommunityId = null,
+  premiumState = null,
+  getAuthToken,
+  onOpenPremium,
+  onOpenSection,
+  onUpdateCommunityTheme,
   onToggleJoin,
   onCreateCommunity,
   onPostInCommunity,
@@ -252,6 +452,9 @@ export function CommunitiesView({
   const [activeCommunityId, setActiveCommunityId] = useState<string | null>(
     initialCommunityId
   );
+
+  const isAdFree = Boolean(premiumState?.entitlements?.adFree);
+  const isCommunityPremium = Boolean(premiumState?.entitlements?.communityPremium);
 
   useEffect(() => {
     if (initialCommunityId) {
@@ -265,6 +468,7 @@ export function CommunitiesView({
   const [newDesc, setNewDesc] = useState('');
   const [newVisibility, setNewVisibility] = useState<'public' | 'private'>('public');
   const [discussionText, setDiscussionText] = useState('');
+  const [spotlightDraft, setSpotlightDraft] = useState('');
 
   const filtered = communities.filter(
     (c) => selectedCategory === 'All' || c.category === selectedCategory
@@ -272,6 +476,10 @@ export function CommunitiesView({
 
   const activeCommunity =
     communities.find((c) => c.id === activeCommunityId) ?? null;
+
+  useEffect(() => {
+    setSpotlightDraft(activeCommunity?.premiumSpotlight || '');
+  }, [activeCommunity?.id, activeCommunity?.premiumSpotlight]);
 
   const handleCreateSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -315,6 +523,17 @@ export function CommunitiesView({
             <span>{showCreate ? 'Cancel' : 'Create Community'}</span>
           </button>
         </div>
+
+        {!isAdFree && (
+          <SponsoredPlacementCard
+            surface="communities"
+            adFree={isAdFree}
+            getAuthToken={getAuthToken}
+            onUpgrade={onOpenPremium}
+            onAction={(a) => onOpenSection?.(a as AppSection)}
+            className="mb-3"
+          />
+        )}
 
         {/* Create Community Form */}
         {showCreate && (
@@ -392,162 +611,273 @@ export function CommunitiesView({
         </div>
 
         {/* Active Community Room Detail OR Grid */}
-        {activeCommunity ? (
-          <div className="bg-card border border-white/10 rounded-2xl p-5 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-white/10">
-              <div>
-                <button
-                  type="button"
-                  onClick={() => setActiveCommunityId(null)}
-                  className="text-xs text-vybeCyan hover:underline mb-1 cursor-pointer"
-                >
-                  ← All Communities
-                </button>
-                <h2 className="font-display font-extrabold text-lg text-white">
-                  {activeCommunity.name}
-                </h2>
-                <p className="text-xs text-zinc-400">
-                  {activeCommunity.category} · {activeCommunity.visibility} ·{' '}
-                  {activeCommunity.membersCount.toLocaleString()} members
-                </p>
-              </div>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => onReportCommunity(activeCommunity.id)}
-                  className="px-3 py-2 rounded-xl bg-white/5 hover:bg-white/10 text-xs text-zinc-300 inline-flex items-center gap-1 cursor-pointer"
-                >
-                  <Flag className="w-3.5 h-3.5" /> Report
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onToggleJoin(activeCommunity.id)}
-                  className={`px-4 py-2 rounded-xl text-xs font-bold cursor-pointer ${
-                    activeCommunity.joined
-                      ? 'bg-white/10 text-white'
-                      : 'bg-vybePurple text-white'
-                  }`}
-                >
-                  {activeCommunity.joined ? 'Joined' : 'Join Community'}
-                </button>
-              </div>
-            </div>
-
-            {/* Pinned Announcement & Event */}
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-              <div className="bg-surface border border-white/10 rounded-xl p-3 flex items-start gap-2.5">
-                <Megaphone className="w-4 h-4 text-vybeCyan shrink-0 mt-0.5" />
+        {activeCommunity ? (() => {
+          const activeThemeMeta =
+            PREMIUM_COMMUNITY_THEMES.find(
+              (t) => t.id === (activeCommunity.premiumTheme || 'default')
+            ) ?? PREMIUM_COMMUNITY_THEMES[0];
+          return (
+            <div className={`bg-card border rounded-2xl p-5 space-y-4 ${activeThemeMeta.cardClass}`}>
+              <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-white/10">
                 <div>
-                  <div className="text-[11px] font-bold text-vybeCyan">
-                    Community Announcement
-                  </div>
-                  <p className="text-xs text-zinc-200 mt-0.5">
-                    {activeCommunity.announcement}
-                  </p>
-                </div>
-              </div>
-              {activeCommunity.upcomingEvent && (
-                <div className="bg-surface border border-white/10 rounded-xl p-3 flex items-start gap-2.5">
-                  <Calendar className="w-4 h-4 text-vybeCyan shrink-0 mt-0.5" />
-                  <div>
-                    <div className="text-[11px] font-bold text-vybeCyan">
-                      Upcoming Event
-                    </div>
-                    <p className="text-xs text-zinc-200 mt-0.5">
-                      {activeCommunity.upcomingEvent}
-                    </p>
-                  </div>
-                </div>
-              )}
-            </div>
-
-            {/* Community Feed Discussions */}
-            <div className="space-y-2.5 pt-2">
-              <h3 className="text-xs font-semibold text-zinc-400">
-                Group Discussions
-              </h3>
-              {activeCommunity.posts.map((p) => (
-                <div
-                  key={p.id}
-                  className="bg-surface border border-white/8 rounded-xl p-3"
-                >
-                  <div className="flex items-center justify-between text-xs mb-1">
-                    <span className="font-bold text-vybeCyan">{p.author}</span>
-                    <span className="text-zinc-500 text-[11px]">{p.time}</span>
-                  </div>
-                  <p className="text-xs text-zinc-200 leading-relaxed">{p.text}</p>
-                </div>
-              ))}
-            </div>
-
-            <form
-              onSubmit={handleDiscussionSubmit}
-              className="flex items-center gap-2 pt-2"
-            >
-              <input
-                type="text"
-                value={discussionText}
-                onChange={(e) => setDiscussionText(e.target.value)}
-                placeholder="Share a post or announcement with this community..."
-                className="flex-1 bg-surface border border-white/10 rounded-full px-4 py-2.5 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-vybeCyan"
-              />
-              <button
-                type="submit"
-                className="min-h-[40px] px-4 rounded-full bg-vybePurple text-white font-bold text-xs inline-flex items-center gap-1 cursor-pointer"
-              >
-                <span>Post</span>
-                <Send className="w-3.5 h-3.5" />
-              </button>
-            </form>
-          </div>
-        ) : (
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
-            {filtered.map((comm) => (
-              <div
-                key={comm.id}
-                className="bg-white/[0.03] border border-white/8 rounded-xl p-3 flex flex-col justify-between gap-2.5"
-              >
-                <div>
-                  <div className="flex items-center justify-between gap-2 text-[11px] text-zinc-400 mb-1">
-                    <span className="text-vybeCyan font-semibold">
-                      {comm.category}
-                    </span>
-                    <span className="capitalize">{comm.visibility}</span>
-                  </div>
-                  <h2 className="font-display font-bold text-sm text-white truncate">
-                    {comm.name}
-                  </h2>
-                  <p className="text-xs text-zinc-300 mt-1 line-clamp-2 leading-snug">
-                    {comm.description}
-                  </p>
-                  <div className="flex items-center gap-1.5 text-[11px] text-zinc-400 mt-2 font-mono tabular-nums">
-                    <Users className="w-3.5 h-3.5" />
-                    <span>{comm.membersCount.toLocaleString()} members</span>
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-1.5">
                   <button
                     type="button"
-                    onClick={() => setActiveCommunityId(comm.id)}
-                    className="flex-1 py-1.5 min-h-[32px] rounded-lg bg-white/[0.06] hover:bg-white/12 text-xs font-semibold text-white cursor-pointer transition"
+                    onClick={() => setActiveCommunityId(null)}
+                    className="text-xs text-vybeCyan hover:underline mb-1 cursor-pointer"
                   >
-                    Open Feed
+                    ← All Communities
+                  </button>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <h2 className="font-display font-extrabold text-lg text-white">
+                      {activeCommunity.name}
+                    </h2>
+                    {activeThemeMeta.badgeText && (
+                      <span className="px-2 py-0.5 rounded-md bg-black border border-[#A020F0]/50 text-[10px] font-bold text-[#D8B4FE]">
+                        {activeThemeMeta.badgeText}
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs text-zinc-400">
+                    {activeCommunity.category} · {activeCommunity.visibility} ·{' '}
+                    {activeCommunity.membersCount.toLocaleString()} members
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => onReportCommunity(activeCommunity.id)}
+                    className="px-3 py-2 rounded-xl bg-white/5 hover:bg-white/10 text-xs text-zinc-300 inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Flag className="w-3.5 h-3.5" /> Report
                   </button>
                   <button
                     type="button"
-                    onClick={() => onToggleJoin(comm.id)}
-                    className={`px-3 py-1.5 min-h-[32px] rounded-lg text-xs font-bold cursor-pointer transition ${
-                      comm.joined
-                        ? 'bg-white/10 text-zinc-200'
+                    onClick={() => onToggleJoin(activeCommunity.id)}
+                    className={`px-4 py-2 rounded-xl text-xs font-bold cursor-pointer ${
+                      activeCommunity.joined
+                        ? 'bg-white/10 text-white'
                         : 'bg-vybePurple text-white'
                     }`}
                   >
-                    {comm.joined ? 'Joined' : 'Join'}
+                    {activeCommunity.joined ? 'Joined' : 'Join Community'}
                   </button>
                 </div>
               </div>
-            ))}
+
+              {activeCommunity.premiumSpotlight && (
+                <div className="rounded-xl bg-[#A020F0]/15 border border-[#A020F0]/45 px-3.5 py-2.5 flex items-center gap-2 text-xs text-white">
+                  <Sparkles className="w-4 h-4 text-[#C084FC] shrink-0" />
+                  <span>{activeCommunity.premiumSpotlight}</span>
+                </div>
+              )}
+
+              {/* VYBE+ Community Appearance & Organizer Spotlight */}
+              <div className="rounded-xl bg-black/50 border border-white/10 p-3.5 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-xs font-extrabold text-white">
+                    <Palette className="w-3.5 h-3.5 text-[#C084FC]" />
+                    <span>VYBE+ Community Customization &amp; Spotlight</span>
+                  </div>
+                  {!isCommunityPremium && onOpenPremium && (
+                    <button
+                      type="button"
+                      onClick={onOpenPremium}
+                      className="px-2.5 py-1 rounded-lg bg-[#A020F0] text-white text-[10px] font-extrabold inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <Crown className="w-3 h-3" />
+                      <span>Unlock VYBE+</span>
+                    </button>
+                  )}
+                </div>
+
+                {isCommunityPremium && onUpdateCommunityTheme ? (
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap gap-1.5">
+                      {PREMIUM_COMMUNITY_THEMES.map((theme) => {
+                        const selected =
+                          (activeCommunity.premiumTheme || 'default') === theme.id;
+                        return (
+                          <button
+                            key={theme.id}
+                            type="button"
+                            onClick={() =>
+                              onUpdateCommunityTheme(
+                                activeCommunity.id,
+                                theme.id,
+                                spotlightDraft.trim() || undefined
+                              )
+                            }
+                            className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold border cursor-pointer transition ${
+                              selected
+                                ? 'bg-[#A020F0] border-[#C084FC] text-white'
+                                : 'bg-[#121218] border-white/10 text-zinc-300 hover:border-white/30'
+                            }`}
+                          >
+                            {theme.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        maxLength={90}
+                        value={spotlightDraft}
+                        onChange={(e) => setSpotlightDraft(e.target.value)}
+                        placeholder="Set organizer spotlight banner..."
+                        className="flex-1 bg-[#121218] border border-white/10 rounded-lg px-2.5 py-1.5 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-[#A020F0]"
+                      />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onUpdateCommunityTheme(
+                            activeCommunity.id,
+                            activeCommunity.premiumTheme || 'amethyst_club',
+                            spotlightDraft.trim()
+                          )
+                        }
+                        className="px-3 py-1.5 rounded-lg bg-[#A020F0] hover:bg-[#8E1BD8] text-white text-xs font-extrabold cursor-pointer"
+                      >
+                        Save Spotlight
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <p className="text-[11px] text-zinc-400">
+                    Customize community theme accents and pin a VYBE+ spotlight banner inside rooms with VYBE+.
+                  </p>
+                )}
+              </div>
+
+              {/* Pinned Announcement & Event */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                <div className="bg-surface border border-white/10 rounded-xl p-3 flex items-start gap-2.5">
+                  <Megaphone className="w-4 h-4 text-vybeCyan shrink-0 mt-0.5" />
+                  <div>
+                    <div className="text-[11px] font-bold text-vybeCyan">
+                      Community Announcement
+                    </div>
+                    <p className="text-xs text-zinc-200 mt-0.5">
+                      {activeCommunity.announcement}
+                    </p>
+                  </div>
+                </div>
+                {activeCommunity.upcomingEvent && (
+                  <div className="bg-surface border border-white/10 rounded-xl p-3 flex items-start gap-2.5">
+                    <Calendar className="w-4 h-4 text-vybeCyan shrink-0 mt-0.5" />
+                    <div>
+                      <div className="text-[11px] font-bold text-vybeCyan">
+                        Upcoming Event
+                      </div>
+                      <p className="text-xs text-zinc-200 mt-0.5">
+                        {activeCommunity.upcomingEvent}
+                      </p>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Community Feed Discussions */}
+              <div className="space-y-2.5 pt-2">
+                <h3 className="text-xs font-semibold text-zinc-400">
+                  Group Discussions
+                </h3>
+                {activeCommunity.posts.map((p) => (
+                  <div
+                    key={p.id}
+                    className="bg-surface border border-white/8 rounded-xl p-3"
+                  >
+                    <div className="flex items-center justify-between text-xs mb-1">
+                      <span className="font-bold text-vybeCyan">{p.author}</span>
+                      <span className="text-zinc-500 text-[11px]">{p.time}</span>
+                    </div>
+                    <p className="text-xs text-zinc-200 leading-relaxed">{p.text}</p>
+                  </div>
+                ))}
+              </div>
+
+              <form
+                onSubmit={handleDiscussionSubmit}
+                className="flex items-center gap-2 pt-2"
+              >
+                <input
+                  type="text"
+                  value={discussionText}
+                  onChange={(e) => setDiscussionText(e.target.value)}
+                  placeholder="Share a post or announcement with this community..."
+                  className="flex-1 bg-surface border border-white/10 rounded-full px-4 py-2.5 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-vybeCyan"
+                />
+                <button
+                  type="submit"
+                  className="min-h-[40px] px-4 rounded-full bg-vybePurple text-white font-bold text-xs inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <span>Post</span>
+                  <Send className="w-3.5 h-3.5" />
+                </button>
+              </form>
+            </div>
+          );
+        })() : (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+            {filtered.map((comm) => {
+              const themeMeta =
+                PREMIUM_COMMUNITY_THEMES.find(
+                  (t) => t.id === (comm.premiumTheme || 'default')
+                ) ?? PREMIUM_COMMUNITY_THEMES[0];
+              return (
+                <div
+                  key={comm.id}
+                  className={`border rounded-xl p-3 flex flex-col justify-between gap-2.5 ${themeMeta.cardClass}`}
+                >
+                  <div>
+                    <div className="flex items-center justify-between gap-2 text-[11px] text-zinc-400 mb-1">
+                      <span className="text-vybeCyan font-semibold">
+                        {comm.category}
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        {themeMeta.badgeText && (
+                          <span className="text-[10px] font-bold text-[#D8B4FE]">
+                            {themeMeta.badgeText}
+                          </span>
+                        )}
+                        <span className="capitalize">{comm.visibility}</span>
+                      </div>
+                    </div>
+                    <h2 className="font-display font-bold text-sm text-white truncate">
+                      {comm.name}
+                    </h2>
+                    <p className="text-xs text-zinc-300 mt-1 line-clamp-2 leading-snug">
+                      {comm.description}
+                    </p>
+                    <div className="flex items-center gap-1.5 text-[11px] text-zinc-400 mt-2 font-mono tabular-nums">
+                      <Users className="w-3.5 h-3.5" />
+                      <span>{comm.membersCount.toLocaleString()} members</span>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setActiveCommunityId(comm.id)}
+                      className="flex-1 py-1.5 min-h-[32px] rounded-lg bg-white/[0.06] hover:bg-white/12 text-xs font-semibold text-white cursor-pointer transition"
+                    >
+                      Open Feed
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onToggleJoin(comm.id)}
+                      className={`px-3 py-1.5 min-h-[32px] rounded-lg text-xs font-bold cursor-pointer transition ${
+                        comm.joined
+                          ? 'bg-white/10 text-zinc-200'
+                          : 'bg-vybePurple text-white'
+                      }`}
+                    >
+                      {comm.joined ? 'Joined' : 'Join'}
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
           </div>
         )}
       </div>
