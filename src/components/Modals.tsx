@@ -1,19 +1,27 @@
 import React, { Suspense, useEffect, useState } from 'react';
 import {
+  AlertTriangle,
+  AtSign,
   Award,
+  Camera,
   Check,
   Coins,
   Crown,
+  Disc3,
   Fingerprint,
   Gem,
+  Globe,
+  Link2,
   Loader2,
   Lock,
   Mail,
+  MapPin,
   Search,
   Settings,
   ShieldCheck,
   Sparkles,
   Star,
+  Trash2,
   TrendingUp,
   UserPlus,
   Users,
@@ -761,11 +769,55 @@ export function CreateVybeModal({
 }
 
 /* 4. EDIT PROFILE MODAL */
+export interface EditProfileSavePayload {
+  name: string;
+  handle: string;
+  bio: string;
+  location: string;
+  websiteUrl: string;
+  socialLink: string;
+  interests: string[];
+  avatarFile?: File | null;
+  coverFile?: File | null;
+  coverRemoved?: boolean;
+}
+
 interface EditProfileModalProps {
   open: boolean;
   user: UserProfile;
   onClose: () => void;
-  onSave: (name: string, bio: string, interests: string[]) => void;
+  onSave: (
+    payload: EditProfileSavePayload
+  ) => Promise<{ ok: boolean; error?: string } | void> | void;
+}
+
+function validateUsernameFormat(raw: string): string | null {
+  const cleaned = raw.trim().replace(/^@+/, '');
+  if (cleaned.length < 3 || cleaned.length > 24) {
+    return 'Username must be 3 to 24 characters.';
+  }
+  if (!/^[a-zA-Z0-9_.]+$/.test(cleaned)) {
+    return 'Use only letters, numbers, underscores, and dots.';
+  }
+  if (cleaned.startsWith('.') || cleaned.endsWith('.') || cleaned.includes('..')) {
+    return 'Username cannot start/end with a dot or use double dots.';
+  }
+  return null;
+}
+
+function validateOptionalUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const candidate = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return 'Link must use https:// or http://.';
+    }
+    return null;
+  } catch {
+    return 'Enter a valid URL (e.g. https://vybeconnect.app).';
+  }
 }
 
 export function EditProfileModal({
@@ -775,18 +827,60 @@ export function EditProfileModal({
   onSave,
 }: EditProfileModalProps) {
   const [name, setName] = useState(user.name);
+  const [usernameInput, setUsernameInput] = useState(user.handle.replace(/^@/, ''));
   const [bio, setBio] = useState(user.bio);
+  const [location, setLocation] = useState(user.location || user.country || '');
+  const [websiteUrl, setWebsiteUrl] = useState(user.websiteUrl || '');
+  const [socialLink, setSocialLink] = useState(user.socialLink || '');
   const [interests, setInterests] = useState<string[]>(user.interests);
+  const [avatarFile, setAvatarFile] = useState<File | null>(null);
+  const [coverFile, setCoverFile] = useState<File | null>(null);
+  const [coverRemoved, setCoverRemoved] = useState(false);
+  const [avatarPreview, setAvatarPreview] = useState<string | undefined>(user.avatarUrl);
+  const [coverPreview, setCoverPreview] = useState<string | undefined>(user.coverUrl);
+  const [saving, setSaving] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   useEffect(() => {
     if (open) {
       setName(user.name);
+      setUsernameInput(user.handle.replace(/^@/, ''));
       setBio(user.bio);
+      setLocation(user.location || user.country || '');
+      setWebsiteUrl(user.websiteUrl || '');
+      setSocialLink(user.socialLink || '');
       setInterests(user.interests);
+      setAvatarFile(null);
+      setCoverFile(null);
+      setCoverRemoved(false);
+      setAvatarPreview(user.avatarUrl);
+      setCoverPreview(user.coverUrl);
+      setSaving(false);
+      setErrorMsg(null);
     }
-  }, [open, user.name, user.bio, user.interests]);
+  }, [open, user]);
+
+  useEffect(() => {
+    return () => {
+      if (avatarPreview && avatarPreview.startsWith('blob:')) {
+        URL.revokeObjectURL(avatarPreview);
+      }
+    };
+  }, [avatarPreview]);
+
+  useEffect(() => {
+    return () => {
+      if (coverPreview && coverPreview.startsWith('blob:')) {
+        URL.revokeObjectURL(coverPreview);
+      }
+    };
+  }, [coverPreview]);
 
   if (!open) return null;
+
+  const usernameError = validateUsernameFormat(usernameInput);
+  const websiteError = validateOptionalUrl(websiteUrl);
+  const socialError = validateOptionalUrl(socialLink);
 
   const toggleInterest = (cat: string) => {
     setInterests((prev) =>
@@ -798,44 +892,232 @@ export function EditProfileModal({
     );
   };
 
+  const handleSelectAvatar = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (!file.type.startsWith('image/') && !/\.(png|jpe?g|webp|gif|heic|heif)$/i.test(file.name)) {
+      setErrorMsg('Please select a valid photo for your profile picture.');
+      return;
+    }
+    setErrorMsg(null);
+    setAvatarFile(file);
+    setAvatarPreview(URL.createObjectURL(file));
+  };
+
+  const handleSelectCover = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (!file.type.startsWith('image/') && !/\.(png|jpe?g|webp|gif|heic|heif)$/i.test(file.name)) {
+      setErrorMsg('Please select a valid photo for your cover banner.');
+      return;
+    }
+    setErrorMsg(null);
+    setCoverRemoved(false);
+    setCoverFile(file);
+    setCoverPreview(URL.createObjectURL(file));
+  };
+
+  const handleSubmit = async () => {
+    if (saving) return;
+    if (usernameError) {
+      setErrorMsg(usernameError);
+      return;
+    }
+    if (websiteError) {
+      setErrorMsg(`Website: ${websiteError}`);
+      return;
+    }
+    if (socialError) {
+      setErrorMsg(`Social link: ${socialError}`);
+      return;
+    }
+    setErrorMsg(null);
+    setSaving(true);
+    try {
+      const cleanHandle = `@${usernameInput.trim().replace(/^@+/, '')}`;
+      const result = await onSave({
+        name: name.trim() || user.name,
+        handle: cleanHandle,
+        bio: bio.trim(),
+        location: location.trim(),
+        websiteUrl: websiteUrl.trim(),
+        socialLink: socialLink.trim(),
+        interests,
+        avatarFile,
+        coverFile,
+        coverRemoved,
+      });
+      if (result && !result.ok) {
+        setErrorMsg(result.error || 'Could not update profile.');
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to save profile.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const initials = (name.trim() || user.name || 'VC')
+    .split(/\s+/)
+    .slice(0, 2)
+    .map((w) => w[0]?.toUpperCase() || '')
+    .join('');
+
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-5"
+      className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-5"
       role="dialog"
       aria-modal="true"
-      aria-label="Edit Creator Profile"
+      aria-label="Edit Profile"
     >
-      <div className="w-full max-w-md bg-surface border border-white/15 rounded-3xl p-5 shadow-2xl animate-slide-up">
-        <div className="flex items-center justify-between mb-4">
+      <div className="w-full sm:max-w-lg max-h-[92dvh] bg-[#12121B] border border-white/15 rounded-t-3xl sm:rounded-3xl shadow-2xl animate-slide-up flex flex-col overflow-hidden">
+        <div className="shrink-0 flex items-center justify-between px-5 py-4 border-b border-white/10">
           <h3 className="font-display font-extrabold text-base text-white">
-            Edit Creator Profile
+            Edit Profile
           </h3>
           <button
             type="button"
             onClick={onClose}
+            disabled={saving}
             aria-label="Close modal"
-            className="w-8 h-8 rounded-full hover:bg-white/10 flex items-center justify-center text-zinc-400 hover:text-white cursor-pointer"
+            className="w-8 h-8 rounded-full hover:bg-white/10 flex items-center justify-center text-zinc-400 hover:text-white cursor-pointer disabled:opacity-50"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        <div className="space-y-3.5">
+        <div className="flex-1 overflow-y-auto no-scrollbar px-5 py-4 space-y-4">
+          {/* Cover Photo + Overlapping Avatar Live Preview */}
           <div>
-            <label
-              htmlFor="edit-name"
-              className="block text-xs font-semibold text-zinc-400 mb-1"
+            <div className="relative h-28 sm:h-32 w-full rounded-2xl overflow-hidden border border-white/10 bg-gradient-to-br from-[#2A0845] via-[#17172A] to-[#005B6E]">
+              {coverPreview ? (
+                <img
+                  src={coverPreview}
+                  alt="Cover preview"
+                  className="w-full h-full object-cover"
+                />
+              ) : (
+                <div className="w-full h-full bg-[radial-gradient(circle_at_20%_25%,rgba(160,32,240,0.45),transparent_55%),radial-gradient(circle_at_85%_75%,rgba(0,240,255,0.28),transparent_55%)]" />
+              )}
+              <div className="absolute inset-0 bg-gradient-to-t from-black/55 via-transparent to-black/20" />
+              <div className="absolute top-2.5 right-2.5 flex items-center gap-1.5">
+                <label className="relative px-2.5 py-1.5 rounded-xl bg-black/70 hover:bg-black/85 border border-white/15 text-[11px] font-bold text-white inline-flex items-center gap-1.5 cursor-pointer transition">
+                  <Camera className="w-3.5 h-3.5 text-vybeCyan" />
+                  <span>{coverPreview ? 'Change cover' : 'Add cover'}</span>
+                  <input
+                    type="file"
+                    accept="image/*"
+                    aria-label="Select cover photo from phone"
+                    onChange={handleSelectCover}
+                    className="sr-only"
+                  />
+                </label>
+                {coverPreview && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCoverFile(null);
+                      setCoverPreview(undefined);
+                      setCoverRemoved(true);
+                    }}
+                    aria-label="Remove cover photo"
+                    title="Remove cover photo"
+                    className="w-8 h-8 rounded-xl bg-black/70 hover:bg-rose-500/80 border border-white/15 flex items-center justify-center text-white cursor-pointer transition"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="px-3 -mt-10 relative z-10 flex items-end justify-between">
+              <label className="relative block w-20 h-20 rounded-full p-0.5 bg-gradient-to-tr from-[#A020F0] to-[#00F0FF] ring-4 ring-[#12121B] cursor-pointer group">
+                <div className="w-full h-full rounded-full bg-zinc-900 overflow-hidden flex items-center justify-center font-display font-extrabold text-xl text-white">
+                  {avatarPreview ? (
+                    <img
+                      src={avatarPreview}
+                      alt="Profile avatar preview"
+                      className="w-full h-full object-cover"
+                    />
+                  ) : (
+                    initials
+                  )}
+                </div>
+                <span className="absolute -bottom-0.5 -right-0.5 w-7 h-7 rounded-full bg-vybePurple border-2 border-[#12121B] flex items-center justify-center text-white shadow group-hover:scale-105 transition">
+                  <Camera className="w-3.5 h-3.5" />
+                </span>
+                <input
+                  type="file"
+                  accept="image/*"
+                  aria-label="Select profile photo from phone"
+                  onChange={handleSelectAvatar}
+                  className="sr-only"
+                />
+              </label>
+              <span className="text-[11px] text-zinc-400 pb-1">
+                Tap photos to choose from gallery
+              </span>
+            </div>
+          </div>
+
+          {errorMsg && (
+            <div
+              role="alert"
+              className="rounded-xl bg-rose-500/15 border border-rose-500/35 px-3.5 py-2.5 text-xs text-rose-200 flex items-center gap-2"
             >
-              Display Name
-            </label>
-            <input
-              id="edit-name"
-              type="text"
-              maxLength={40}
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              className="w-full bg-card border border-white/10 rounded-xl px-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-vybeCyan"
-            />
+              <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+              <span>{errorMsg}</span>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label
+                htmlFor="edit-name"
+                className="block text-xs font-semibold text-zinc-400 mb-1"
+              >
+                Display Name
+              </label>
+              <input
+                id="edit-name"
+                type="text"
+                maxLength={40}
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                placeholder="Your name"
+                className="w-full bg-card border border-white/10 rounded-xl px-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-vybeCyan"
+              />
+            </div>
+
+            <div>
+              <label
+                htmlFor="edit-username"
+                className="block text-xs font-semibold text-zinc-400 mb-1"
+              >
+                Username
+              </label>
+              <div className="relative">
+                <AtSign className="w-3.5 h-3.5 text-vybeCyan absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  id="edit-username"
+                  type="text"
+                  maxLength={24}
+                  value={usernameInput}
+                  onChange={(e) => setUsernameInput(e.target.value.replace(/^@+/, ''))}
+                  placeholder="username"
+                  className={`w-full bg-card border rounded-xl pl-8 pr-3.5 py-2.5 text-xs text-white focus:outline-none ${
+                    usernameError
+                      ? 'border-rose-500/60 focus:border-rose-400'
+                      : 'border-white/10 focus:border-vybeCyan'
+                  }`}
+                />
+              </div>
+              {usernameError && (
+                <p className="text-[11px] text-rose-300 mt-1">{usernameError}</p>
+              )}
+            </div>
           </div>
 
           <div>
@@ -848,20 +1130,86 @@ export function EditProfileModal({
               </label>
               <span
                 className={`text-[11px] font-bold font-mono tabular-nums ${
-                  bio.length >= 130 ? 'text-vybePink' : 'text-vybeCyan'
+                  bio.length >= 145 ? 'text-vybePink' : 'text-vybeCyan'
                 }`}
               >
-                {bio.length} / 140
+                {bio.length} / 160
               </span>
             </div>
             <textarea
               id="edit-bio"
               rows={3}
-              maxLength={140}
+              maxLength={160}
               value={bio}
               onChange={(e) => setBio(e.target.value)}
+              placeholder="Tell creators and friends what you create..."
               className="w-full bg-card border border-white/10 rounded-xl p-3 text-xs text-white focus:outline-none focus:border-vybeCyan resize-none"
             />
+          </div>
+
+          <div>
+            <label
+              htmlFor="edit-location"
+              className="block text-xs font-semibold text-zinc-400 mb-1"
+            >
+              Location
+            </label>
+            <div className="relative">
+              <MapPin className="w-3.5 h-3.5 text-vybePink absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                id="edit-location"
+                type="text"
+                maxLength={80}
+                value={location}
+                onChange={(e) => setLocation(e.target.value)}
+                placeholder="City, Country (e.g. Nairobi, Kenya)"
+                className="w-full bg-card border border-white/10 rounded-xl pl-8 pr-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-vybeCyan"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label
+                htmlFor="edit-website"
+                className="block text-xs font-semibold text-zinc-400 mb-1"
+              >
+                Website
+              </label>
+              <div className="relative">
+                <Globe className="w-3.5 h-3.5 text-vybeCyan absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  id="edit-website"
+                  type="url"
+                  maxLength={240}
+                  value={websiteUrl}
+                  onChange={(e) => setWebsiteUrl(e.target.value)}
+                  placeholder="https://yoursite.com"
+                  className="w-full bg-card border border-white/10 rounded-xl pl-8 pr-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-vybeCyan"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label
+                htmlFor="edit-social"
+                className="block text-xs font-semibold text-zinc-400 mb-1"
+              >
+                Social Link
+              </label>
+              <div className="relative">
+                <Link2 className="w-3.5 h-3.5 text-purple-300 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  id="edit-social"
+                  type="url"
+                  maxLength={240}
+                  value={socialLink}
+                  onChange={(e) => setSocialLink(e.target.value)}
+                  placeholder="https://instagram.com/handle"
+                  className="w-full bg-card border border-white/10 rounded-xl pl-8 pr-3.5 py-2.5 text-xs text-white focus:outline-none focus:border-vybeCyan"
+                />
+              </div>
+            </div>
           </div>
 
           <div>
@@ -890,20 +1238,29 @@ export function EditProfileModal({
           </div>
         </div>
 
-        <div className="flex gap-2.5 mt-5">
+        <div className="shrink-0 flex gap-2.5 px-5 py-4 border-t border-white/10 bg-[#12121B]">
           <button
             type="button"
             onClick={onClose}
-            className="flex-1 py-2.5 min-h-[44px] rounded-xl bg-white/5 hover:bg-white/10 text-xs font-bold text-zinc-300 cursor-pointer transition"
+            disabled={saving}
+            className="flex-1 py-2.5 min-h-[44px] rounded-xl bg-white/5 hover:bg-white/10 text-xs font-bold text-zinc-300 cursor-pointer transition disabled:opacity-50"
           >
             Cancel
           </button>
           <button
             type="button"
-            onClick={() => onSave(name.trim() || user.name, bio.trim(), interests)}
-            className="flex-1 py-2.5 min-h-[44px] rounded-xl bg-vybePurple text-white text-xs font-extrabold hover:brightness-110 cursor-pointer transition"
+            disabled={saving || Boolean(usernameError)}
+            onClick={() => void handleSubmit()}
+            className="flex-1 py-2.5 min-h-[44px] rounded-xl bg-vybePurple text-white text-xs font-extrabold hover:brightness-110 cursor-pointer transition inline-flex items-center justify-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed"
           >
-            Save Changes
+            {saving ? (
+              <>
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                <span>Saving...</span>
+              </>
+            ) : (
+              <span>Save Changes</span>
+            )}
           </button>
         </div>
       </div>
@@ -1409,9 +1766,10 @@ export function MobileHubDrawer({
     { id: 'premium', label: 'VYBE+ Premium', icon: <Crown className="w-5 h-5 text-vybePurple" /> },
     // Row 2: Social & Discovery
     { id: 'friends', label: 'Friends', icon: <UserPlus className="w-5 h-5 text-vybeCyan" /> },
+    { id: 'sounds', label: 'Music', icon: <Disc3 className="w-5 h-5 text-vybePink" /> },
     { id: 'communities', label: 'Communities', icon: <Users className="w-5 h-5 text-vybeCyan" /> },
-    { id: 'leaderboard', label: 'Leaderboard', icon: <Award className="w-5 h-5 text-vybeCyan" /> },
     // Row 3: Creator & Account
+    { id: 'leaderboard', label: 'Leaderboard', icon: <Award className="w-5 h-5 text-vybeCyan" /> },
     { id: 'creator', label: 'Creator Studio', icon: <TrendingUp className="w-5 h-5 text-vybeCyan" /> },
     { id: 'settings', label: 'Settings', icon: <Settings className="w-5 h-5 text-vybeCyan" /> },
     { id: 'help', label: 'Help & Safety', icon: <ShieldCheck className="w-5 h-5 text-vybeCyan" /> },
@@ -1468,7 +1826,7 @@ export function MobileHubDrawer({
 
 /* 8. MODERATION REPORT MODAL */
 interface ReportModalProps {
-  target: { type: 'video' | 'user' | 'comment' | 'stream' | 'community'; id: string } | null;
+  target: { type: 'video' | 'user' | 'comment' | 'stream' | 'community' | 'sound'; id: string } | null;
   onClose: () => void;
   onSubmit: (reason: string) => void;
 }

@@ -16,6 +16,10 @@ import type {
 } from './components/CreatorEarningsWithdrawalPanel';
 import { DesktopCompanionPanel } from './components/DesktopCompanionPanel';
 import { DesktopSidebar } from './components/DesktopSidebar';
+import {
+  DiscoveryPreferencesModal,
+  WatchHistoryModal,
+} from './components/DiscoveryControlsModals';
 import { DiscoverView } from './components/DiscoverView';
 import { FriendsView } from './components/FriendsView';
 import { GlobalSearchBar } from './components/GlobalSearchBar';
@@ -51,6 +55,7 @@ import {
   TopUpModal,
 } from './components/Modals';
 import { ProfileView, ProfileViewerEntry } from './components/ProfileView';
+import { CreatorProfileView } from './components/CreatorProfileView';
 import {
   BiometricChallengeModal,
   BiometricSetupModal,
@@ -85,6 +90,7 @@ import {
   INITIAL_POSTS,
   INITIAL_USER,
   SAMPLE_LIVE_MESSAGES,
+  SEED_CREATOR_DIRECTORY,
 } from './data/seedData';
 import {
   auth,
@@ -104,7 +110,9 @@ import {
   deleteVideoIfRemote,
   endLiveStreamInFirestore,
   ensureUserDocuments,
+  fetchPublicCreatorProfileFromFirestore,
   incrementLiveStreamGiftsIfRemote,
+  isSeedPostId,
   loadGiftCatalogAndEconomyConfig,
   loadReceivedGiftsForUser,
   loadUserAccountCollections,
@@ -132,8 +140,12 @@ import {
   CommunityItem,
   CreatorEarningsDashboardData,
   CreatorGiftDashboardData,
+  CreatorProfileData,
   DirectMessageItem,
   DirectMessageThread,
+  DiscoveryFeedbackAction,
+  DiscoveryFeedbackTargetType,
+  DiscoveryPreferencesState,
   EarningsSummary,
   EconomyConfig,
   FeedMode,
@@ -157,10 +169,12 @@ import {
   StoredPlatformSound,
   SubscriptionPlanId,
   SupportTicket,
+  UserContentFeedbackRecord,
   UserProfile,
   UserSubscriptionState,
   VybePost,
   WalletState,
+  WatchHistoryEntry,
   WithdrawalChannelDetails,
   WithdrawalRecord,
   normalizeWithdrawalStatus,
@@ -261,6 +275,17 @@ export default function App() {
   const [activeSection, setActiveSection] = useState<AppSection>('home');
   const [feedMode, setFeedMode] = useState<FeedMode>('foryou');
   const [profileTab, setProfileTab] = useState<ProfileTab>('posted');
+  const [viewedCreator, setViewedCreator] = useState<CreatorProfileData | null>(null);
+  const [viewedCreatorLoading, setViewedCreatorLoading] = useState(false);
+  const creatorReturnSectionRef = useRef<AppSection>('home');
+  const creatorLoadSeqRef = useRef(0);
+
+  useEffect(() => {
+    if (activeSection !== 'creator_profile' && viewedCreator) {
+      setViewedCreator(null);
+      setViewedCreatorLoading(false);
+    }
+  }, [activeSection, viewedCreator]);
 
   const [user, setUser] = useState<UserProfile>(() => ({
     ...INITIAL_USER,
@@ -375,13 +400,21 @@ export default function App() {
   } | null>(null);
   const [createModalOpen, setCreateModalOpen] = useState(false);
   const [createPrefillTag, setCreatePrefillTag] = useState('');
+  const [preselectedStudioSound, setPreselectedStudioSound] = useState<{
+    id?: string;
+    title: string;
+    label: string;
+    artist?: string;
+    audioUrl?: string;
+    durationSec?: number;
+  } | null>(null);
   const [editProfileOpen, setEditProfileOpen] = useState(false);
   const [topUpOpen, setTopUpOpen] = useState(false);
   const [mobileHubOpen, setMobileHubOpen] = useState(false);
   const [globalSearchOpen, setGlobalSearchOpen] = useState(false);
   const [selectedCommunityId, setSelectedCommunityId] = useState<string | null>(null);
   const [reportTarget, setReportTarget] = useState<{
-    type: 'video' | 'user' | 'comment' | 'stream' | 'community';
+    type: 'video' | 'user' | 'comment' | 'stream' | 'community' | 'sound';
     id: string;
   } | null>(null);
   const [profileViewHistoryEnabled, setProfileViewHistoryEnabled] = useState<boolean>(() => {
@@ -394,6 +427,32 @@ export default function App() {
   const [profileViewers] = useState<ProfileViewerEntry[]>([]);
   const [followedHandles, setFollowedHandles] = useState<string[]>([]);
   const [followerHandles, setFollowerHandles] = useState<string[]>([]);
+  const [discoveryPrefs, setDiscoveryPrefs] = useState<DiscoveryPreferencesState>({
+    uid: '',
+    preferredTopics: [],
+    preferredGenres: [],
+    preferredLanguages: [],
+    preferredCity: '',
+    discoveryEnabled: true,
+    watchHistoryPaused: false,
+    showInMatch: true,
+    matchGoal: 'all',
+    locationScope: 'global',
+    resetEpoch: 0,
+    searchHistory: [],
+    updatedAt: '',
+  });
+  const [watchHistory, setWatchHistory] = useState<WatchHistoryEntry[]>([]);
+  const [watchHistoryTotal, setWatchHistoryTotal] = useState(0);
+  const [watchHistoryModalOpen, setWatchHistoryModalOpen] = useState(false);
+  const [watchHistoryLoading, setWatchHistoryLoading] = useState(false);
+  const [discoveryPrefsModalOpen, setDiscoveryPrefsModalOpen] = useState(false);
+  const [discoveryPrefsBusy, setDiscoveryPrefsBusy] = useState(false);
+  const [contentFeedback, setContentFeedback] = useState<UserContentFeedbackRecord[]>([]);
+  const [hasMoreForYou, setHasMoreForYou] = useState(true);
+  const [loadingMoreForYou, setLoadingMoreForYou] = useState(false);
+  const forYouOffsetRef = useRef(0);
+  const lastWatchSyncAtRef = useRef<Record<string, number>>({});
   const [biometricStatus, setBiometricStatus] = useState<BiometricSecurityStatus>(
     DEFAULT_BIOMETRIC_STATUS
   );
@@ -432,7 +491,15 @@ export default function App() {
     const syncProtectedAdminRoute = () => {
       if (window.location.pathname === '/admin' || window.location.hash === '#admin') {
         setActiveSection('admin');
+        return;
       }
+      setActiveSection((prev) => {
+        if (prev === 'creator_profile' && !window.history.state?.vybeCreatorUid) {
+          setViewedCreator(null);
+          return creatorReturnSectionRef.current || 'home';
+        }
+        return prev;
+      });
     };
     syncProtectedAdminRoute();
     window.addEventListener('hashchange', syncProtectedAdminRoute);
@@ -1095,6 +1162,13 @@ export default function App() {
         const targetUid = fbUser?.uid || user.uid || 'guest-preview';
         saveProfileAvatar(targetUid, dataUrl);
         setUser((prev) => ({ ...prev, avatarUrl: dataUrl }));
+        setPosts((prev) =>
+          prev.map((p) =>
+            p.isMine || p.authorUid === targetUid
+              ? { ...p, authorAvatarUrl: dataUrl }
+              : p
+          )
+        );
         showToast('Profile photo updated!', '📸');
 
         if (fbUser) {
@@ -1110,13 +1184,36 @@ export default function App() {
               },
               body: file,
             });
+            let resolvedUrl = dataUrl;
             if (res.ok) {
               const data = (await res.json()) as { url?: string };
               if (data.url) {
+                resolvedUrl = data.url;
                 saveProfileAvatar(targetUid, data.url);
                 setUser((prev) => ({ ...prev, avatarUrl: data.url }));
+                setPosts((prev) =>
+                  prev.map((p) =>
+                    p.isMine || p.authorUid === targetUid
+                      ? { ...p, authorAvatarUrl: data.url }
+                      : p
+                  )
+                );
               }
             }
+            void fetch('/api/economy/profile-sync', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${token}`,
+              },
+              body: JSON.stringify({
+                handle: user.handle,
+                displayName: user.name,
+                avatarUrl: resolvedUrl,
+              }),
+            }).catch(() => {
+              // ignore non-fatal avatar sync error
+            });
           } catch {
             // Keep local data URL avatar when server upload is unavailable
           }
@@ -1125,7 +1222,7 @@ export default function App() {
         showToast('Unable to load that photo. Please try another image.', '⚠️');
       }
     },
-    [fbUser, showToast, user.uid]
+    [fbUser, showToast, user.handle, user.name, user.uid]
   );
 
   // 1. Check server health, load catalog/economy config & recommendation ranking
@@ -1243,6 +1340,11 @@ export default function App() {
               authorName?: string;
               caption: string;
               sound?: string;
+              soundId?: string;
+              soundStartSec?: number;
+              soundEndSec?: number;
+              videoVolume?: number;
+              musicVolume?: number;
               visualTag?: string;
               themeIndex?: number;
               mediaUrl?: string;
@@ -1265,48 +1367,90 @@ export default function App() {
           if (!data || !Array.isArray(data.posts) || data.posts.length === 0) {
             return;
           }
-          const hydrated: VybePost[] = data.posts.map((sp) => ({
-            id: sp.id,
-            authorUid: sp.authorUid,
-            authorName: sp.authorName || 'Vybe Creator',
-            handle: sp.authorHandle,
-            avatarInitials: getInitials(sp.authorName || sp.authorHandle),
-            verified: false,
-            followed: false,
-            isMine: Boolean(
-              auth.currentUser?.uid && sp.authorUid === auth.currentUser.uid
-            ),
-            caption: sp.caption,
-            sound: sp.sound || 'Original Sound · Vybe Studio',
-            category: sp.category || 'Creators',
-            hashtags:
-              Array.isArray(sp.hashtags) && sp.hashtags.length > 0
-                ? sp.hashtags
-                : ['#VybeConnect'],
-            mediaUrl: sp.mediaUrl,
-            posterUrl: sp.posterUrl,
-            mediaType: sp.mediaType,
-            visualTag: sp.visualTag || `${sp.category || 'Creators'} · Community`,
-            themeIndex: typeof sp.themeIndex === 'number' ? sp.themeIndex : 0,
-            likes: sp.likes ?? 0,
-            liked: false,
-            saved: false,
-            saves: 0,
-            shares: 0,
-            views: sp.views ?? 0,
-            watchTimeScore: 90,
-            watchTimeMinutes: 1,
-            publishedAt: sp.createdAt,
-            status: 'published',
-            comments: Array.isArray(sp.comments)
-              ? sp.comments.map((c) => ({
-                  id: c.id,
-                  user: c.userHandle,
-                  text: c.text,
-                  time: 'Saved',
-                }))
-              : [],
-          }));
+          const hydrated: VybePost[] = data.posts.map((sp: {
+            id: string;
+            authorUid: string;
+            authorHandle: string;
+            authorName?: string;
+            authorAvatarUrl?: string;
+            caption: string;
+            sound?: string;
+            soundId?: string;
+            soundStartSec?: number;
+            soundEndSec?: number;
+            videoVolume?: number;
+            musicVolume?: number;
+            visualTag?: string;
+            themeIndex?: number;
+            mediaUrl?: string;
+            posterUrl?: string;
+            mediaType?: 'image' | 'video';
+            category: string;
+            hashtags: string[];
+            likes: number;
+            views: number;
+            comments: Array<{
+              id: string;
+              userHandle: string;
+              text: string;
+              createdAt: string;
+            }>;
+            createdAt: string;
+          }) => {
+            const seedCreator = SEED_CREATOR_DIRECTORY.find(
+              (c) =>
+                c.uid === sp.authorUid ||
+                c.handle.toLowerCase() === (sp.authorHandle || '').toLowerCase()
+            );
+            return {
+              id: sp.id,
+              authorUid: sp.authorUid,
+              authorName: sp.authorName || seedCreator?.name || 'Vybe Creator',
+              handle: sp.authorHandle,
+              avatarInitials: getInitials(sp.authorName || sp.authorHandle),
+              authorAvatarUrl: sp.authorAvatarUrl || seedCreator?.avatarUrl,
+              verified: Boolean(seedCreator?.verified),
+              followed: false,
+              isMine: Boolean(
+                auth.currentUser?.uid && sp.authorUid === auth.currentUser.uid
+              ),
+              caption: sp.caption,
+              sound: sp.sound || 'Original Sound · Vybe Studio',
+              soundId: sp.soundId,
+              soundStartSec: typeof sp.soundStartSec === 'number' ? sp.soundStartSec : undefined,
+              soundEndSec: typeof sp.soundEndSec === 'number' ? sp.soundEndSec : undefined,
+              videoVolume: typeof sp.videoVolume === 'number' ? sp.videoVolume : undefined,
+              musicVolume: typeof sp.musicVolume === 'number' ? sp.musicVolume : undefined,
+              category: sp.category || 'Creators',
+              hashtags:
+                Array.isArray(sp.hashtags) && sp.hashtags.length > 0
+                  ? sp.hashtags
+                  : ['#VybeConnect'],
+              mediaUrl: sp.mediaUrl,
+              posterUrl: sp.posterUrl,
+              mediaType: sp.mediaType,
+              visualTag: sp.visualTag || `${sp.category || 'Creators'} · Community`,
+              themeIndex: typeof sp.themeIndex === 'number' ? sp.themeIndex : 0,
+              likes: sp.likes ?? 0,
+              liked: false,
+              saved: false,
+              saves: 0,
+              shares: 0,
+              views: sp.views ?? 0,
+              watchTimeScore: 90,
+              watchTimeMinutes: 1,
+              publishedAt: sp.createdAt,
+              status: 'published',
+              comments: Array.isArray(sp.comments)
+                ? sp.comments.map((c) => ({
+                    id: c.id,
+                    user: c.userHandle,
+                    text: c.text,
+                    time: 'Saved',
+                  }))
+                : [],
+            };
+          });
           setPosts((prev) => {
             const existingIds = new Set(prev.map((p) => p.id));
             const uniqueNew = hydrated.filter((p) => !existingIds.has(p.id));
@@ -1393,6 +1537,24 @@ export default function App() {
         setTickets([]);
         setPremiumState(null);
         setPendingFriendRequestsCount(0);
+        setWatchHistory([]);
+        setWatchHistoryTotal(0);
+        setContentFeedback([]);
+        setDiscoveryPrefs({
+          uid: '',
+          preferredTopics: [],
+          preferredGenres: [],
+          preferredLanguages: [],
+          preferredCity: '',
+          discoveryEnabled: true,
+          watchHistoryPaused: false,
+          showInMatch: true,
+          matchGoal: 'all',
+          locationScope: 'global',
+          resetEpoch: 0,
+          searchHistory: [],
+          updatedAt: '',
+        });
         return;
       }
 
@@ -1475,6 +1637,13 @@ export default function App() {
                 senderHandle: string;
                 recipientHandle: string;
                 text: string;
+                messageType?: DirectMessageItem['messageType'];
+                mediaUrl?: string;
+                mimeType?: string;
+                fileName?: string;
+                fileSize?: number;
+                durationSec?: number;
+                clientRequestId?: string;
                 createdAt: string;
               }>;
             };
@@ -1483,6 +1652,17 @@ export default function App() {
               setThreads((prev) => {
                 const next = prev.map((t) => ({ ...t, messages: [...t.messages] }));
                 for (const m of ordered) {
+                  const mType = m.messageType || 'text';
+                  const previewLabel =
+                    mType === 'voice'
+                      ? `🎤 Voice note${m.durationSec ? ` (${Math.floor(m.durationSec / 60)}:${String(Math.round(m.durationSec % 60)).padStart(2, '0')})` : ''}`
+                      : mType === 'image'
+                      ? m.text && m.text !== '[image]' ? `📷 ${m.text}` : '📷 Photo'
+                      : mType === 'video'
+                      ? m.text && m.text !== '[video]' ? `🎬 ${m.text}` : '🎬 Video'
+                      : mType === 'file'
+                      ? `📎 ${m.fileName || m.text || 'Document'}`
+                      : m.text;
                   let thread = next.find((t) => t.id === m.threadId);
                   if (!thread) {
                     const peerHandle =
@@ -1492,7 +1672,8 @@ export default function App() {
                       handle: peerHandle,
                       name: peerHandle.replace(/^@/, ''),
                       initials: getInitials(peerHandle.replace(/^@/, '') || 'VC'),
-                      preview: m.text,
+                      isGroup: m.threadId.startsWith('grp-'),
+                      preview: previewLabel,
                       time: 'Saved',
                       unread: m.senderUid !== currentUser.uid,
                       messages: [],
@@ -1502,7 +1683,7 @@ export default function App() {
                   const duplicate = thread.messages.some(
                     (existing) =>
                       existing.id === m.id ||
-                      (existing.text === m.text && existing.sender === m.senderHandle)
+                      Boolean(m.clientRequestId && existing.clientRequestId === m.clientRequestId)
                   );
                   if (!duplicate) {
                     thread.messages.push({
@@ -1514,9 +1695,16 @@ export default function App() {
                         minute: '2-digit',
                       }),
                       isMe: m.senderUid === currentUser.uid,
-                      messageType: 'text',
+                      messageType: mType,
+                      mediaUrl: m.mediaUrl,
+                      mimeType: m.mimeType,
+                      fileName: m.fileName,
+                      fileSize: m.fileSize,
+                      durationSec: m.durationSec,
+                      clientRequestId: m.clientRequestId,
+                      uploadStatus: 'sent',
                     });
-                    thread.preview = m.text;
+                    thread.preview = previewLabel;
                     thread.time = 'Saved';
                     thread.needsWave = false;
                   }
@@ -1533,42 +1721,132 @@ export default function App() {
         void refreshPendingFriendRequests(currentUser, fallbackHandle);
         void refreshCreatorGiftDashboard(currentUser);
         void refreshEarningsDashboard(currentUser);
+        void (async () => {
+          try {
+            const t = await currentUser.getIdToken();
+            const h = { Authorization: `Bearer ${t}` };
+            const [pRes, fbRes, whRes] = await Promise.all([
+              fetch('/api/discovery/preferences', { headers: h }),
+              fetch('/api/discovery/feedback', { headers: h }),
+              fetch('/api/watch-history?limit=40', { headers: h }),
+            ]);
+            if (pRes.ok) {
+              const pd = (await pRes.json()) as { preferences?: DiscoveryPreferencesState };
+              if (pd.preferences) setDiscoveryPrefs(pd.preferences);
+            }
+            if (fbRes.ok) {
+              const fbd = (await fbRes.json()) as { feedback?: UserContentFeedbackRecord[] };
+              if (Array.isArray(fbd.feedback)) setContentFeedback(fbd.feedback);
+            }
+            if (whRes.ok) {
+              const whd = (await whRes.json()) as { entries?: WatchHistoryEntry[]; total?: number };
+              if (Array.isArray(whd.entries)) {
+                setWatchHistory(whd.entries);
+                setWatchHistoryTotal(whd.total ?? whd.entries.length);
+              }
+            }
+          } catch {
+            // optional offline
+          }
+        })();
         return;
       }
 
       setNeedsEmailVerification(false);
 
+      const fallbackDisplayName = (currentUser.displayName || 'Vybe Creator').slice(0, 60);
+      const fallbackRawBase =
+        (currentUser.email ? currentUser.email.split('@')[0] : fallbackDisplayName)
+          .toLowerCase()
+          .replace(/[^a-z0-9_]/g, '')
+          .slice(0, 24) || 'vybecreator';
+      const fallbackVerifiedHandle = `@${fallbackRawBase}`;
+
+      setUser((prev) => ({
+        ...prev,
+        uid: currentUser.uid,
+        name: fallbackDisplayName,
+        handle: fallbackVerifiedHandle,
+        avatarUrl: getSavedProfileAvatar(currentUser.uid) || prev.avatarUrl,
+      }));
+
       try {
-        const { profilePatch, wallet: loadedWallet } =
-          await ensureUserDocuments(currentUser, '1.0');
-        const resolvedHandle = profilePatch.handle || INITIAL_USER.handle;
-        setUser((prev) => ({
-          ...prev,
-          ...profilePatch,
+        let resolvedHandle = fallbackVerifiedHandle;
+        let profilePatch: Partial<UserProfile> = {
           uid: currentUser.uid,
-          avatarUrl:
-            profilePatch.avatarUrl ||
-            getSavedProfileAvatar(currentUser.uid) ||
-            prev.avatarUrl,
-        }));
-        setWallet(loadedWallet);
+          name: fallbackDisplayName,
+          handle: fallbackVerifiedHandle,
+        };
 
-        unsubWallet = subscribeToUserWallet(currentUser.uid, (nextWallet) => {
-          setWallet(nextWallet);
-        });
+        try {
+          const ensured = await ensureUserDocuments(currentUser, '1.0');
+          profilePatch = ensured.profilePatch;
+          resolvedHandle = profilePatch.handle || fallbackVerifiedHandle;
+          setUser((prev) => ({
+            ...prev,
+            ...profilePatch,
+            uid: currentUser.uid,
+            avatarUrl:
+              profilePatch.avatarUrl ||
+              getSavedProfileAvatar(currentUser.uid) ||
+              prev.avatarUrl,
+          }));
+          setWallet(ensured.wallet);
 
-        const adminUser =
-          Boolean(currentUser.emailVerified) &&
-          currentUser.email?.toLowerCase() === ADMIN_EMAIL;
-        const [collections, recv] = await Promise.all([
-          loadUserAccountCollections(currentUser.uid, adminUser),
-          loadReceivedGiftsForUser(resolvedHandle),
-        ]);
-        setTransactions(collections.transactions);
-        setWithdrawals(collections.withdrawals);
-        setReports(collections.reports);
-        setTickets(collections.tickets);
-        setReceivedGifts(recv);
+          unsubWallet = subscribeToUserWallet(currentUser.uid, (nextWallet) => {
+            setWallet(nextWallet);
+          });
+
+          const adminUser =
+            Boolean(currentUser.emailVerified) &&
+            currentUser.email?.toLowerCase() === ADMIN_EMAIL;
+          const [collections, recv] = await Promise.all([
+            loadUserAccountCollections(currentUser.uid, adminUser),
+            loadReceivedGiftsForUser(resolvedHandle),
+          ]);
+          setTransactions(collections.transactions);
+          setWithdrawals(collections.withdrawals);
+          setReports(collections.reports);
+          setTickets(collections.tickets);
+          setReceivedGifts(recv);
+
+          if (Object.keys(collections.remoteMatches).length > 0) {
+            setMatchCandidates((prev) =>
+              prev.map((m) => {
+                const rm = collections.remoteMatches[m.handle];
+                const mapped: typeof m.status =
+                  rm === 'declined' ? 'none' : rm ?? m.status;
+                return { ...m, status: mapped };
+              })
+            );
+          }
+
+          if (collections.remoteVideos.length > 0) {
+            setPosts((prev) => {
+              const existingIds = new Set(prev.map((p) => p.id));
+              const merged = [...prev];
+              for (const rv of collections.remoteVideos) {
+                if (!existingIds.has(rv.id)) {
+                  merged.unshift(rv);
+                }
+              }
+              return merged;
+            });
+          }
+
+          if (collections.remoteCommunities.length > 0) {
+            setCommunities((prev) => {
+              const existingIds = new Set(prev.map((c) => c.id));
+              const merged = [...prev];
+              for (const rc of collections.remoteCommunities) {
+                if (!existingIds.has(rc.id)) merged.push(rc);
+              }
+              return merged;
+            });
+          }
+        } catch (fsErr) {
+          console.warn('Firestore profile/collections sync skipped offline:', fsErr);
+        }
 
         try {
           const token = await currentUser.getIdToken();
@@ -1586,12 +1864,24 @@ export default function App() {
           });
           if (syncRes.ok) {
             const syncData = (await syncRes.json()) as {
-              account?: { accountStatus?: 'active' | 'suspended' };
+              account?: {
+                accountStatus?: 'active' | 'suspended';
+                avatarUrl?: string;
+                bio?: string;
+                interests?: string[];
+              };
             };
-            if (syncData.account?.accountStatus) {
+            if (syncData.account) {
               setUser((prev) => ({
                 ...prev,
-                accountStatus: syncData.account?.accountStatus,
+                accountStatus: syncData.account?.accountStatus ?? prev.accountStatus,
+                avatarUrl: syncData.account?.avatarUrl || prev.avatarUrl,
+                bio: syncData.account?.bio || prev.bio,
+                interests:
+                  Array.isArray(syncData.account?.interests) &&
+                  syncData.account.interests.length > 0
+                    ? syncData.account.interests
+                    : prev.interests,
               }));
             }
           }
@@ -1644,6 +1934,13 @@ export default function App() {
                 senderHandle: string;
                 recipientHandle: string;
                 text: string;
+                messageType?: DirectMessageItem['messageType'];
+                mediaUrl?: string;
+                mimeType?: string;
+                fileName?: string;
+                fileSize?: number;
+                durationSec?: number;
+                clientRequestId?: string;
                 createdAt: string;
               }>;
             };
@@ -1652,6 +1949,17 @@ export default function App() {
               setThreads((prev) => {
                 const next = prev.map((t) => ({ ...t, messages: [...t.messages] }));
                 for (const m of ordered) {
+                  const mType = m.messageType || 'text';
+                  const previewLabel =
+                    mType === 'voice'
+                      ? `🎤 Voice note${m.durationSec ? ` (${Math.floor(m.durationSec / 60)}:${String(Math.round(m.durationSec % 60)).padStart(2, '0')})` : ''}`
+                      : mType === 'image'
+                      ? m.text && m.text !== '[image]' ? `📷 ${m.text}` : '📷 Photo'
+                      : mType === 'video'
+                      ? m.text && m.text !== '[video]' ? `🎬 ${m.text}` : '🎬 Video'
+                      : mType === 'file'
+                      ? `📎 ${m.fileName || m.text || 'Document'}`
+                      : m.text;
                   let thread = next.find((t) => t.id === m.threadId);
                   if (!thread) {
                     const peerHandle =
@@ -1661,7 +1969,8 @@ export default function App() {
                       handle: peerHandle,
                       name: peerHandle.replace(/^@/, ''),
                       initials: getInitials(peerHandle.replace(/^@/, '') || 'VC'),
-                      preview: m.text,
+                      isGroup: m.threadId.startsWith('grp-'),
+                      preview: previewLabel,
                       time: 'Saved',
                       unread: m.senderUid !== currentUser.uid,
                       messages: [],
@@ -1671,7 +1980,7 @@ export default function App() {
                   const duplicate = thread.messages.some(
                     (existing) =>
                       existing.id === m.id ||
-                      (existing.text === m.text && existing.sender === m.senderHandle)
+                      Boolean(m.clientRequestId && existing.clientRequestId === m.clientRequestId)
                   );
                   if (!duplicate) {
                     thread.messages.push({
@@ -1683,9 +1992,16 @@ export default function App() {
                         minute: '2-digit',
                       }),
                       isMe: m.senderUid === currentUser.uid,
-                      messageType: 'text',
+                      messageType: mType,
+                      mediaUrl: m.mediaUrl,
+                      mimeType: m.mimeType,
+                      fileName: m.fileName,
+                      fileSize: m.fileSize,
+                      durationSec: m.durationSec,
+                      clientRequestId: m.clientRequestId,
+                      uploadStatus: 'sent',
                     });
-                    thread.preview = m.text;
+                    thread.preview = previewLabel;
                     thread.time = 'Saved';
                     thread.needsWave = false;
                   }
@@ -1697,46 +2013,39 @@ export default function App() {
         } catch {
           // Server profile sync optional offline
         }
-
-        if (Object.keys(collections.remoteMatches).length > 0) {
-          setMatchCandidates((prev) =>
-            prev.map((m) => {
-              const rm = collections.remoteMatches[m.handle];
-              const mapped: typeof m.status =
-                rm === 'declined' ? 'none' : rm ?? m.status;
-              return { ...m, status: mapped };
-            })
-          );
-        }
-
-        if (collections.remoteVideos.length > 0) {
-          setPosts((prev) => {
-            const existingIds = new Set(prev.map((p) => p.id));
-            const merged = [...prev];
-            for (const rv of collections.remoteVideos) {
-              if (!existingIds.has(rv.id)) {
-                merged.unshift(rv);
-              }
-            }
-            return merged;
-          });
-        }
-
-        if (collections.remoteCommunities.length > 0) {
-          setCommunities((prev) => {
-            const existingIds = new Set(prev.map((c) => c.id));
-            const merged = [...prev];
-            for (const rc of collections.remoteCommunities) {
-              if (!existingIds.has(rc.id)) merged.push(rc);
-            }
-            return merged;
-          });
-        }
         await refreshServerWallet(currentUser, resolvedHandle);
         void refreshPremiumStatus(currentUser);
         void refreshPendingFriendRequests(currentUser, resolvedHandle);
         void refreshCreatorGiftDashboard(currentUser);
         void refreshEarningsDashboard(currentUser);
+        void (async () => {
+          try {
+            const t = await currentUser.getIdToken();
+            const h = { Authorization: `Bearer ${t}` };
+            const [pRes, fbRes, whRes] = await Promise.all([
+              fetch('/api/discovery/preferences', { headers: h }),
+              fetch('/api/discovery/feedback', { headers: h }),
+              fetch('/api/watch-history?limit=40', { headers: h }),
+            ]);
+            if (pRes.ok) {
+              const pd = (await pRes.json()) as { preferences?: DiscoveryPreferencesState };
+              if (pd.preferences) setDiscoveryPrefs(pd.preferences);
+            }
+            if (fbRes.ok) {
+              const fbd = (await fbRes.json()) as { feedback?: UserContentFeedbackRecord[] };
+              if (Array.isArray(fbd.feedback)) setContentFeedback(fbd.feedback);
+            }
+            if (whRes.ok) {
+              const whd = (await whRes.json()) as { entries?: WatchHistoryEntry[]; total?: number };
+              if (Array.isArray(whd.entries)) {
+                setWatchHistory(whd.entries);
+                setWatchHistoryTotal(whd.total ?? whd.entries.length);
+              }
+            }
+          } catch {
+            // optional offline
+          }
+        })();
       } catch (err) {
         console.error('Failed to sync authenticated profile:', err);
       }
@@ -2608,6 +2917,101 @@ export default function App() {
               setFeedMode('foryou');
               showToast('You were removed from the current live room by the host.', '🛡️');
             }
+          } else if (msg.type === 'chat:message' && msg.payload) {
+            const p = msg.payload;
+            const threadId = String(p.threadId || '');
+            if (!threadId) return;
+            const msgId = String(p.id || `ws-dm-${Date.now()}`);
+            const clientReqId = typeof p.clientRequestId === 'string' ? p.clientRequestId : undefined;
+            const senderUid = typeof p.senderUid === 'string' ? p.senderUid : '';
+            const senderHandle = String(p.senderHandle || p.sender || '@member');
+            const recipientHandle = String(p.recipientHandle || '');
+            const text = String(p.text || '');
+            const rawType = p.messageType;
+            const mType: DirectMessageItem['messageType'] =
+              rawType === 'voice' || rawType === 'image' || rawType === 'video' || rawType === 'file'
+                ? rawType
+                : 'text';
+            const mediaUrl = typeof p.mediaUrl === 'string' ? p.mediaUrl : undefined;
+            const mimeType = typeof p.mimeType === 'string' ? p.mimeType : undefined;
+            const fileName = typeof p.fileName === 'string' ? p.fileName : undefined;
+            const fileSize = typeof p.fileSize === 'number' ? p.fileSize : undefined;
+            const durationSec = typeof p.durationSec === 'number' ? p.durationSec : undefined;
+            const myUid = auth.currentUser?.uid || '';
+            const isFromSelf =
+              (myUid && senderUid === myUid) ||
+              senderHandle.toLowerCase() === userHandleRef.current.toLowerCase();
+
+            const previewLabel =
+              mType === 'voice'
+                ? `🎤 Voice note${durationSec ? ` (${Math.floor(durationSec / 60)}:${String(Math.round(durationSec % 60)).padStart(2, '0')})` : ''}`
+                : mType === 'image'
+                ? text && text !== '[image]' ? `📷 ${text}` : '📷 Photo'
+                : mType === 'video'
+                ? text && text !== '[video]' ? `🎬 ${text}` : '🎬 Video'
+                : mType === 'file'
+                ? `📎 ${fileName || text || 'Document'}`
+                : text;
+
+            setThreads((prev) => {
+              const next = prev.map((t) => ({ ...t, messages: [...t.messages] }));
+              let target = next.find((t) => t.id === threadId);
+              if (!target) {
+                const peerHandle = isFromSelf ? recipientHandle || '@member' : senderHandle;
+                target = {
+                  id: threadId,
+                  handle: peerHandle,
+                  name: peerHandle.replace(/^@/, ''),
+                  initials: getInitials(peerHandle.replace(/^@/, '') || 'VC'),
+                  isGroup: threadId.startsWith('grp-'),
+                  preview: previewLabel,
+                  time: 'Just now',
+                  unread: !isFromSelf,
+                  messages: [],
+                };
+                next.unshift(target);
+              }
+              const existingIdx = target.messages.findIndex(
+                (existing) =>
+                  existing.id === msgId ||
+                  Boolean(clientReqId && existing.clientRequestId === clientReqId)
+              );
+              if (existingIdx >= 0) {
+                const existing = target.messages[existingIdx];
+                target.messages[existingIdx] = {
+                  ...existing,
+                  id: msgId,
+                  mediaUrl: mediaUrl || existing.mediaUrl,
+                  uploadStatus: 'sent',
+                };
+                return next;
+              }
+              target.messages.push({
+                id: msgId,
+                sender: senderHandle,
+                text,
+                time: p.createdAt
+                  ? new Date(String(p.createdAt)).toLocaleTimeString([], {
+                      hour: '2-digit',
+                      minute: '2-digit',
+                    })
+                  : 'Just now',
+                isMe: isFromSelf,
+                messageType: mType,
+                mediaUrl,
+                mimeType,
+                fileName,
+                fileSize,
+                durationSec,
+                clientRequestId: clientReqId,
+                uploadStatus: 'sent',
+              });
+              target.preview = previewLabel;
+              target.time = 'Just now';
+              target.needsWave = false;
+              if (!isFromSelf) target.unread = true;
+              return next;
+            });
           }
         } catch {
           // Ignore malformed WS events
@@ -2631,6 +3035,29 @@ export default function App() {
     };
   }, [pushSystemOsNotification, showToast]);
 
+  useEffect(() => {
+    if (!wsSocket || wsSocket.readyState !== WebSocket.OPEN) return;
+    let active = true;
+    const registerChat = async () => {
+      const token = fbUser ? await fbUser.getIdToken().catch(() => null) : null;
+      if (!active || wsSocket.readyState !== WebSocket.OPEN) return;
+      wsSocket.send(
+        JSON.stringify({
+          type: 'chat:register',
+          payload: {
+            handle: user.handle,
+            threadIds: threads.map((t) => t.id),
+            ...(token ? { token } : {}),
+          },
+        })
+      );
+    };
+    void registerChat();
+    return () => {
+      active = false;
+    };
+  }, [wsSocket, fbUser, user.handle, threads.length]);
+
   // 5. Web Audio Synth Engine & Uploaded Phone Music Sync
   const activePost = useMemo(
     () => posts.find((p) => p.id === activePostId) ?? posts[0],
@@ -2638,24 +3065,50 @@ export default function App() {
   );
 
   useEffect(() => {
+    setActivePhoneAudioUrl(null);
+  }, [activePostId]);
+
+  useEffect(() => {
     const audioEl = phoneAudioRef.current;
+    const isTabVisible =
+      typeof document === 'undefined' || document.visibilityState === 'visible';
+    const shouldPlayOnHome =
+      activeSection === 'home' && soundEnabled && feedMode !== 'live' && isTabVisible;
+
+    if (!shouldPlayOnHome) {
+      if (audioEl) {
+        audioEl.pause();
+      }
+      vybeSoundEngine.stop();
+      return;
+    }
+
     const matchedStoredSound = storedSounds.find(
-      (s) => s.label === activePost?.sound || s.title === activePost?.sound
+      (s) =>
+        s.moderationStatus !== 'removed' &&
+        ((activePost?.soundId && s.id === activePost.soundId) ||
+          s.label === activePost?.sound ||
+          s.title === activePost?.sound)
     );
     const resolvedAudioUrl = activePhoneAudioUrl || matchedStoredSound?.audioUrl || null;
 
     if (resolvedAudioUrl && audioEl) {
       vybeSoundEngine.stop();
-      if (audioEl.src !== resolvedAudioUrl && !audioEl.src.endsWith(resolvedAudioUrl)) {
+      const switchedTrack =
+        audioEl.src !== resolvedAudioUrl && !audioEl.src.endsWith(resolvedAudioUrl);
+      if (switchedTrack) {
         audioEl.src = resolvedAudioUrl;
+        if (typeof activePost?.soundStartSec === 'number' && activePost.soundStartSec > 0) {
+          audioEl.currentTime = activePost.soundStartSec;
+        }
       }
-      if (soundEnabled) {
-        void audioEl.play().catch(() => {
-          // Playback waiting for user gesture
-        });
-      } else {
-        audioEl.pause();
-      }
+      audioEl.volume = Math.max(
+        0,
+        Math.min(1, typeof activePost?.musicVolume === 'number' ? activePost.musicVolume : 0.85)
+      );
+      void audioEl.play().catch(() => {
+        // Playback waiting for user gesture
+      });
       return;
     }
 
@@ -2663,25 +3116,42 @@ export default function App() {
       audioEl.pause();
     }
 
-    if (soundEnabled && activeSection === 'home') {
-      const themeIdx = feedMode === 'live' ? 1 : activePost?.themeIndex ?? 0;
-      vybeSoundEngine.start(themeIdx);
-      vybeSoundEngine.setTheme(themeIdx);
-    } else {
-      vybeSoundEngine.stop();
-    }
+    const themeIdx = activePost?.themeIndex ?? 0;
+    vybeSoundEngine.start(themeIdx);
+    vybeSoundEngine.setTheme(themeIdx);
   }, [
     soundEnabled,
     activeSection,
     feedMode,
     activePost?.themeIndex,
     activePost?.sound,
+    activePost?.soundId,
+    activePost?.soundStartSec,
+    activePost?.musicVolume,
     activePhoneAudioUrl,
     storedSounds,
   ]);
 
+  // Strict lifecycle cleanup on tab hide / close / unmount
   useEffect(() => {
-    return () => vybeSoundEngine.stop();
+    const stopAllHomeAudio = () => {
+      if (phoneAudioRef.current) {
+        phoneAudioRef.current.pause();
+      }
+      vybeSoundEngine.stop();
+    };
+    const onVis = () => {
+      if (document.visibilityState === 'hidden') {
+        stopAllHomeAudio();
+      }
+    };
+    document.addEventListener('visibilitychange', onVis);
+    window.addEventListener('pagehide', stopAllHomeAudio);
+    return () => {
+      document.removeEventListener('visibilitychange', onVis);
+      window.removeEventListener('pagehide', stopAllHomeAudio);
+      stopAllHomeAudio();
+    };
   }, []);
 
   // 5b. Track active video watch time in minutes while watching Home Feed
@@ -2699,20 +3169,563 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [activeSection, feedMode, activePostId]);
 
-  const handleTrackWatchSeconds = useCallback((postId: string, seconds: number) => {
-    if (!postId || seconds <= 0) return;
-    setPosts((prev) =>
-      prev.map((p) =>
-        p.id === postId
-          ? {
-              ...p,
-              watchTimeMinutes: Math.round(((p.watchTimeMinutes ?? 0) + seconds / 60) * 100) / 100,
-              watchTimeScore: Math.min(100, Math.round((p.watchTimeScore ?? 80) + seconds * 0.2)),
-            }
-          : p
+  const blockedHandles = useMemo(() => {
+    const out = new Set<string>();
+    for (const f of contentFeedback) {
+      const h = (f.targetHandle || f.targetId || '').trim().toLowerCase();
+      if (f.action === 'block' && h) {
+        out.add(h);
+      }
+    }
+    for (const m of matchCandidates) {
+      if (m.status === 'blocked' && m.handle) {
+        out.add(m.handle.trim().toLowerCase());
+      }
+    }
+    return Array.from(out);
+  }, [contentFeedback, matchCandidates]);
+
+  const hiddenCreatorHandles = useMemo(() => {
+    const out = new Set<string>();
+    for (const f of contentFeedback) {
+      const h = (f.targetHandle || f.targetId || '').trim().toLowerCase();
+      if (f.action === 'hide_creator' && h) {
+        out.add(h);
+      }
+    }
+    return Array.from(out);
+  }, [contentFeedback]);
+
+  const notInterestedVideoIds = useMemo(() => {
+    const out = new Set<string>();
+    for (const f of contentFeedback) {
+      if (f.action === 'not_interested' && f.targetType === 'video' && f.targetId) {
+        out.add(f.targetId);
+      }
+    }
+    return out;
+  }, [contentFeedback]);
+
+  const skippedCandidateIds = useMemo(() => {
+    const out = new Set<string>();
+    for (const f of contentFeedback) {
+      if (f.action === 'skip' && f.targetId) {
+        out.add(f.targetId);
+      }
+    }
+    return out;
+  }, [contentFeedback]);
+
+  const visibleFeedPosts = useMemo(() => {
+    const blockedSet = new Set(blockedHandles);
+    const hiddenSet = new Set(hiddenCreatorHandles);
+    return posts.filter((p) => {
+      if (p.status !== 'published') return false;
+      const h = p.handle.trim().toLowerCase();
+      if (blockedSet.has(h) || hiddenSet.has(h)) return false;
+      if (notInterestedVideoIds.has(p.id)) return false;
+      return true;
+    });
+  }, [posts, blockedHandles, hiddenCreatorHandles, notInterestedVideoIds]);
+
+  const visibleMatchCandidates = useMemo(() => {
+    const blockedSet = new Set(blockedHandles);
+    const hiddenSet = new Set(hiddenCreatorHandles);
+    return matchCandidates.filter((c) => {
+      if (c.status === 'blocked') return false;
+      const h = c.handle.trim().toLowerCase();
+      if (blockedSet.has(h) || hiddenSet.has(h)) return false;
+      if (skippedCandidateIds.has(c.id)) return false;
+      return true;
+    });
+  }, [matchCandidates, blockedHandles, hiddenCreatorHandles, skippedCandidateIds]);
+
+  const emitRecommendationEvent = useCallback(
+    (
+      surface: 'foryou' | 'discover_creators' | 'match' | 'music' | 'search',
+      itemType: 'video' | 'creator' | 'match' | 'sound',
+      eventType:
+        | 'impression'
+        | 'click'
+        | 'watch_complete'
+        | 'like'
+        | 'save'
+        | 'follow'
+        | 'connect'
+        | 'not_interested'
+        | 'hide_creator'
+        | 'skip',
+      itemId: string,
+      category?: string
+    ) => {
+      if (!itemId) return;
+      void (async () => {
+        try {
+          const token = fbUser ? await fbUser.getIdToken().catch(() => null) : null;
+          await fetch('/api/recommendations/event', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...(token ? { Authorization: `Bearer ${token}` } : {}),
+            },
+            body: JSON.stringify({ surface, itemType, eventType, itemId, category }),
+          });
+        } catch {
+          // telemetry must never interrupt UI
+        }
+      })();
+    },
+    [fbUser]
+  );
+
+  const syncWatchHistoryServer = useCallback(
+    (post: VybePost, watchedSeconds: number, completed: boolean) => {
+      if (!fbUser || discoveryPrefs.watchHistoryPaused) return;
+      const now = Date.now();
+      const prevSync = lastWatchSyncAtRef.current[post.id] || 0;
+      if (!completed && now - prevSync < 3500) return;
+      lastWatchSyncAtRef.current[post.id] = now;
+
+      void (async () => {
+        try {
+          const token = await fbUser.getIdToken();
+          const res = await fetch('/api/watch-history', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({
+              postId: post.id,
+              creatorUid: post.authorUid,
+              creatorHandle: post.handle,
+              creatorName: post.authorName,
+              caption: post.caption,
+              category: post.category,
+              sound: post.sound,
+              soundId: post.soundId,
+              posterUrl: post.posterUrl || (post.mediaType === 'image' ? post.mediaUrl : ''),
+              mediaUrl: post.mediaUrl,
+              mediaType: post.mediaType,
+              durationSec: watchedSeconds,
+              completed,
+            }),
+          });
+          if (!res.ok) return;
+          const data = (await res.json()) as { entry?: WatchHistoryEntry };
+          if (data.entry) {
+            setWatchHistory((prev) => [
+              data.entry!,
+              ...prev.filter((w) => w.id !== data.entry!.id && w.postId !== data.entry!.postId),
+            ].slice(0, 60));
+            setWatchHistoryTotal((t) => Math.max(t, 1));
+          }
+        } catch {
+          // keep non-blocking
+        }
+      })();
+    },
+    [fbUser, discoveryPrefs.watchHistoryPaused]
+  );
+
+  const handleTrackWatchSeconds = useCallback(
+    (postId: string, seconds: number) => {
+      if (!postId || seconds <= 0) return;
+      let targetPost: VybePost | undefined;
+      setPosts((prev) =>
+        prev.map((p) => {
+          if (p.id !== postId) return p;
+          targetPost = p;
+          return {
+            ...p,
+            watchTimeMinutes:
+              Math.round(((p.watchTimeMinutes ?? 0) + seconds / 60) * 100) / 100,
+            watchTimeScore: Math.min(
+              100,
+              Math.round((p.watchTimeScore ?? 80) + seconds * 0.2)
+            ),
+          };
+        })
+      );
+      if (targetPost) {
+        syncWatchHistoryServer(targetPost, seconds, false);
+      }
+    },
+    [syncWatchHistoryServer]
+  );
+
+  const handleCompleteWatch = useCallback(
+    (postId: string, watchedSeconds = 15) => {
+      const target = posts.find((p) => p.id === postId);
+      if (!target) return;
+      syncWatchHistoryServer(target, Math.max(watchedSeconds, 5), true);
+      emitRecommendationEvent('foryou', 'video', 'watch_complete', postId, target.category);
+    },
+    [posts, syncWatchHistoryServer, emitRecommendationEvent]
+  );
+
+  const handleRecordSearchQuery = useCallback(
+    (queryText: string) => {
+      const clean = queryText.trim();
+      if (!clean || !fbUser) return;
+      void fbUser
+        .getIdToken()
+        .then((token) =>
+          fetch('/api/discovery/search-signal', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({ query: clean }),
+          })
+        )
+        .catch(() => {
+          // non-blocking search signal
+        });
+    },
+    [fbUser]
+  );
+
+  const handleSubmitDiscoveryFeedback = useCallback(
+    async (payload: {
+      targetType: DiscoveryFeedbackTargetType;
+      targetId: string;
+      targetHandle?: string;
+      action: DiscoveryFeedbackAction;
+      reason?: string;
+    }) => {
+      const resolvedHandle =
+        payload.targetHandle ||
+        (payload.targetType === 'creator' ? payload.targetId : '');
+      const syntheticId = `fb_local_${payload.action}_${payload.targetId}`;
+      const localRec: UserContentFeedbackRecord = {
+        id: syntheticId,
+        uid: fbUser?.uid || 'guest',
+        targetType: payload.targetType,
+        targetId: payload.targetId,
+        targetHandle: resolvedHandle,
+        action: payload.action,
+        reason: payload.reason,
+        createdAt: new Date().toISOString(),
+      };
+      setContentFeedback((prev) => [
+        localRec,
+        ...prev.filter(
+          (f) => !(f.targetId.toLowerCase() === payload.targetId.toLowerCase() && f.action === payload.action)
+        ),
+      ]);
+
+      if (!fbUser) return;
+      try {
+        const token = await fbUser.getIdToken();
+        const res = await fetch('/api/discovery/feedback', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ ...payload, targetHandle: resolvedHandle }),
+        });
+        if (res.ok) {
+          const data = (await res.json()) as { record?: UserContentFeedbackRecord };
+          if (data.record) {
+            setContentFeedback((prev) => [
+              data.record!,
+              ...prev.filter((f) => f.id !== syntheticId && f.id !== data.record!.id),
+            ]);
+          }
+        }
+      } catch {
+        // optimistic state retained
+      }
+    },
+    [fbUser]
+  );
+
+  const handleRemoveDiscoveryFeedback = useCallback(
+    async (item: {
+      id?: string;
+      targetHandle?: string;
+      action: DiscoveryFeedbackAction;
+    }) => {
+      const handleLower = (item.targetHandle || '').trim().toLowerCase();
+      setContentFeedback((prev) =>
+        prev.filter((f) => {
+          if (item.id && f.id === item.id) return false;
+          const fHandle = (f.targetHandle || f.targetId || '').trim().toLowerCase();
+          return !(handleLower && fHandle === handleLower && f.action === item.action);
+        })
+      );
+      if (item.action === 'block' && handleLower) {
+        setMatchCandidates((prev) =>
+          prev.map((m) =>
+            m.handle.toLowerCase() === handleLower && m.status === 'blocked'
+              ? { ...m, status: 'none' }
+              : m
+          )
+        );
+      }
+      if (!fbUser) return;
+      try {
+        const token = await fbUser.getIdToken();
+        await fetch('/api/discovery/feedback', {
+          method: 'DELETE',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify(item),
+        });
+        showToast(`Restored ${item.targetHandle || 'item'}`, '✓');
+      } catch {
+        // ignore network error
+      }
+    },
+    [fbUser, showToast]
+  );
+
+  const handleNotInterestedPost = useCallback(
+    (post: VybePost) => {
+      void handleSubmitDiscoveryFeedback({
+        targetType: 'video',
+        targetId: post.id,
+        targetHandle: post.handle,
+        action: 'not_interested',
+        reason: post.category,
+      });
+      emitRecommendationEvent('foryou', 'video', 'not_interested', post.id, post.category);
+      showToast('Got it — we will show fewer videos like this', '👎');
+    },
+    [handleSubmitDiscoveryFeedback, emitRecommendationEvent, showToast]
+  );
+
+  const handleHideCreator = useCallback(
+    (rawHandle: string, displayName?: string) => {
+      const cleanHandle = rawHandle.startsWith('@') ? rawHandle : `@${rawHandle}`;
+      void handleSubmitDiscoveryFeedback({
+        targetType: 'creator',
+        targetId: cleanHandle,
+        targetHandle: cleanHandle,
+        action: 'hide_creator',
+        reason: displayName || cleanHandle,
+      });
+      emitRecommendationEvent('discover_creators', 'creator', 'hide_creator', cleanHandle);
+      showToast(`Hid ${cleanHandle} from your discovery feeds`, '🙈');
+    },
+    [handleSubmitDiscoveryFeedback, emitRecommendationEvent, showToast]
+  );
+
+  const handleBlockAccount = useCallback(
+    (rawHandle: string, displayName?: string) => {
+      const cleanHandle = rawHandle.startsWith('@') ? rawHandle : `@${rawHandle}`;
+      void handleSubmitDiscoveryFeedback({
+        targetType: 'creator',
+        targetId: cleanHandle,
+        targetHandle: cleanHandle,
+        action: 'block',
+        reason: displayName || cleanHandle,
+      });
+      setMatchCandidates((prev) =>
+        prev.map((m) =>
+          m.handle.toLowerCase() === cleanHandle.toLowerCase() ? { ...m, status: 'blocked' } : m
+        )
+      );
+      setThreads((prev) =>
+        prev.filter((t) => t.handle.toLowerCase() !== cleanHandle.toLowerCase())
+      );
+      emitRecommendationEvent('discover_creators', 'creator', 'hide_creator', cleanHandle);
+      showToast(`Blocked ${cleanHandle}`, '🛡️');
+    },
+    [handleSubmitDiscoveryFeedback, emitRecommendationEvent, showToast]
+  );
+
+  const handleSkipMatchCandidate = useCallback(
+    (candidate: MatchCandidate) => {
+      void handleSubmitDiscoveryFeedback({
+        targetType: 'match',
+        targetId: candidate.id,
+        targetHandle: candidate.handle,
+        action: 'skip',
+        reason: candidate.handle,
+      });
+      emitRecommendationEvent('match', 'match', 'skip', candidate.id);
+      showToast(`Skipped ${candidate.handle}`, '⏭️');
+    },
+    [handleSubmitDiscoveryFeedback, emitRecommendationEvent, showToast]
+  );
+
+  const handleOpenWatchHistoryModal = useCallback(() => {
+    setWatchHistoryModalOpen(true);
+    if (!fbUser) return;
+    setWatchHistoryLoading(true);
+    void fbUser
+      .getIdToken()
+      .then((token) =>
+        fetch('/api/watch-history?limit=50', {
+          headers: { Authorization: `Bearer ${token}` },
+        })
       )
-    );
-  }, []);
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { entries?: WatchHistoryEntry[]; total?: number } | null) => {
+        if (data && Array.isArray(data.entries)) {
+          setWatchHistory(data.entries);
+          setWatchHistoryTotal(data.total ?? data.entries.length);
+        }
+      })
+      .finally(() => setWatchHistoryLoading(false));
+  }, [fbUser]);
+
+  const handleDeleteWatchHistoryEntry = useCallback(
+    async (entryId: string) => {
+      setWatchHistory((prev) => prev.filter((e) => e.id !== entryId));
+      setWatchHistoryTotal((t) => Math.max(0, t - 1));
+      if (!fbUser) return;
+      try {
+        const token = await fbUser.getIdToken();
+        await fetch(`/api/watch-history/${encodeURIComponent(entryId)}`, {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${token}` },
+        });
+      } catch {
+        // ignore network error
+      }
+    },
+    [fbUser]
+  );
+
+  const handleClearWatchHistory = useCallback(async () => {
+    setWatchHistory([]);
+    setWatchHistoryTotal(0);
+    if (!fbUser) {
+      showToast('Watch history cleared', '🗑️');
+      return;
+    }
+    try {
+      const token = await fbUser.getIdToken();
+      await fetch('/api/watch-history', {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      showToast('Private watch history cleared', '🗑️');
+    } catch {
+      showToast('Could not clear watch history right now', '⚠️');
+    }
+  }, [fbUser]);
+
+  const handleUpdateDiscoveryPrefs = useCallback(
+    async (patch: Partial<DiscoveryPreferencesState>) => {
+      setDiscoveryPrefs((prev) => ({ ...prev, ...patch }));
+      if (!fbUser) {
+        showToast('Discovery preferences updated', '✓');
+        return;
+      }
+      setDiscoveryPrefsBusy(true);
+      try {
+        const token = await fbUser.getIdToken();
+        const res = await fetch('/api/discovery/preferences', {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify(patch),
+        });
+        if (res.ok) {
+          const data = (await res.json()) as { preferences?: DiscoveryPreferencesState };
+          if (data.preferences) setDiscoveryPrefs(data.preferences);
+        }
+        showToast('Discovery preferences saved', '✓');
+      } finally {
+        setDiscoveryPrefsBusy(false);
+      }
+    },
+    [fbUser]
+  );
+
+  const handleResetRecommendations = useCallback(async () => {
+    setContentFeedback((prev) => prev.filter((f) => f.action === 'block'));
+    forYouOffsetRef.current = 0;
+    if (fbUser) {
+      setDiscoveryPrefsBusy(true);
+      try {
+        const token = await fbUser.getIdToken();
+        await fetch('/api/discovery/reset', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ keepBlocked: true }),
+        });
+      } finally {
+        setDiscoveryPrefsBusy(false);
+      }
+    }
+    showToast('Recommendations reset cleanly', '✨');
+  }, [fbUser]);
+
+  const handleLoadMoreForYou = useCallback(async () => {
+    if (loadingMoreForYou) return;
+    setLoadingMoreForYou(true);
+    try {
+      const token = fbUser ? await fbUser.getIdToken().catch(() => null) : null;
+      const nextOffset = forYouOffsetRef.current + 12;
+      const res = await fetch('/api/recommendations/feed', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          userInterests: user.interests,
+          followedHandles,
+          blockedHandles,
+          offset: nextOffset,
+          limit: 12,
+          videos: visibleFeedPosts.map((p) => ({
+            id: p.id,
+            category: p.category,
+            handle: p.handle,
+            sound: p.sound,
+            soundId: p.soundId,
+            hashtags: p.hashtags,
+            watchTimeScore: p.watchTimeScore,
+            likes: p.likes,
+            shares: p.shares,
+            commentsCount: p.comments.length,
+            saves: p.saves,
+            liked: p.liked,
+            saved: p.saved,
+            reposted: p.reposted,
+            followed: p.followed,
+            publishedAt: p.publishedAt,
+          })),
+        }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as {
+          ranked?: { id: string }[];
+          hasMore?: boolean;
+        };
+        forYouOffsetRef.current = nextOffset;
+        setHasMoreForYou(Boolean(data.hasMore));
+      } else {
+        setHasMoreForYou(false);
+      }
+    } catch {
+      setHasMoreForYou(false);
+    } finally {
+      setLoadingMoreForYou(false);
+    }
+  }, [
+    loadingMoreForYou,
+    fbUser,
+    user.interests,
+    followedHandles,
+    blockedHandles,
+    visibleFeedPosts,
+  ]);
 
   const handleRegisterView = useCallback(
     (postId: string) => {
@@ -2721,7 +3734,7 @@ export default function App() {
         prev.map((p) => {
           if (p.id !== postId) return p;
           const nextViews = (p.views ?? 0) + 1;
-          if (fbUser?.emailVerified) {
+          if (fbUser?.emailVerified && !isSeedPostId(postId)) {
             void updateVideoMetricsIfRemote(postId, { viewsCount: nextViews });
           }
           return { ...p, views: nextViews };
@@ -3314,7 +4327,7 @@ export default function App() {
           deltaForOwnPost = delta;
         }
         const nextLikes = Math.max(0, p.likes + delta);
-        if (fbUser?.emailVerified) {
+        if (fbUser?.emailVerified && !isSeedPostId(postId)) {
           void updateVideoMetricsIfRemote(postId, { likesCount: nextLikes });
         }
         return { ...p, liked: nextLiked, likes: nextLikes };
@@ -3354,7 +4367,7 @@ export default function App() {
           isOwnPost = true;
         }
         const nextLikes = p.likes + 1;
-        if (fbUser?.emailVerified) {
+        if (fbUser?.emailVerified && !isSeedPostId(postId)) {
           void updateVideoMetricsIfRemote(postId, { likesCount: nextLikes });
         }
         return { ...p, liked: true, likes: nextLikes };
@@ -3389,7 +4402,7 @@ export default function App() {
         if (p.id !== postId) return p;
         const nextSaved = !p.saved;
         const nextSaves = p.saves + (nextSaved ? 1 : -1);
-        if (fbUser?.emailVerified) {
+        if (fbUser?.emailVerified && !isSeedPostId(postId)) {
           void updateVideoMetricsIfRemote(postId, { savesCount: nextSaves });
         }
         showToast(nextSaved ? 'Saved to Profile bookmarks' : 'Removed from Saved', '🔖');
@@ -3513,7 +4526,7 @@ export default function App() {
     setPosts((prev) =>
       prev.map((p) => (p.id === postId ? { ...p, shares: nextShares } : p))
     );
-    if (fbUser?.emailVerified) {
+    if (fbUser?.emailVerified && !isSeedPostId(postId)) {
       void updateVideoMetricsIfRemote(postId, { sharesCount: nextShares });
     }
     const shareUrl = `${window.location.origin}/?v=${post.id}`;
@@ -3546,7 +4559,7 @@ export default function App() {
           },
           ...p.comments,
         ];
-        if (fbUser?.emailVerified) {
+        if (fbUser?.emailVerified && !isSeedPostId(postId)) {
           void addCommentIfRemoteVideo(postId, fbUser.uid, user.handle, text);
           void updateVideoMetricsIfRemote(postId, {
             commentsCount: nextComments.length,
@@ -3839,6 +4852,11 @@ export default function App() {
   const handlePublishVybe = async ({
     caption,
     sound,
+    soundId,
+    soundStartSec,
+    soundEndSec,
+    videoVolume,
+    musicVolume,
     category,
     themeIndex,
     mediaUrl,
@@ -3848,6 +4866,11 @@ export default function App() {
   }: {
     caption: string;
     sound: string;
+    soundId?: string;
+    soundStartSec?: number;
+    soundEndSec?: number;
+    videoVolume?: number;
+    musicVolume?: number;
     category: string;
     themeIndex: number;
     mediaUrl?: string;
@@ -3858,6 +4881,7 @@ export default function App() {
     if (asDraft) {
       setCreateModalOpen(false);
       setCreatePrefillTag('');
+      setPreselectedStudioSound(null);
       showToast('Vybe draft saved locally in Studio', '💾');
       return;
     }
@@ -3873,11 +4897,17 @@ export default function App() {
       authorName: user.name,
       handle: user.handle,
       avatarInitials: getInitials(user.name),
+      authorAvatarUrl: user.avatarUrl,
       verified: user.verified,
       followed: false,
       isMine: true,
       caption,
       sound,
+      soundId,
+      soundStartSec,
+      soundEndSec,
+      videoVolume,
+      musicVolume,
       category,
       hashtags: hashtags.length > 0 ? hashtags : ['#VybeConnect'],
       mediaUrl,
@@ -3901,6 +4931,7 @@ export default function App() {
     setActivePostId(newPost.id);
     setCreateModalOpen(false);
     setCreatePrefillTag('');
+    setPreselectedStudioSound(null);
     setActiveSection('home');
     setFeedMode('foryou');
     showToast('Your Vybe is published to For You!', '🚀');
@@ -3923,6 +4954,12 @@ export default function App() {
           newPost.posterUrl.length < 250_000
             ? newPost.posterUrl
             : undefined;
+        const safeAuthorAvatarUrl =
+          newPost.authorAvatarUrl &&
+          !newPost.authorAvatarUrl.startsWith('blob:') &&
+          newPost.authorAvatarUrl.length < 250_000
+            ? newPost.authorAvatarUrl
+            : undefined;
         await fetch('/api/social/posts', {
           method: 'POST',
           headers: {
@@ -3933,8 +4970,14 @@ export default function App() {
             id: newPost.id,
             authorHandle: newPost.handle,
             authorName: newPost.authorName,
+            authorAvatarUrl: safeAuthorAvatarUrl,
             caption: newPost.caption,
             sound: newPost.sound,
+            soundId: newPost.soundId,
+            soundStartSec: newPost.soundStartSec,
+            soundEndSec: newPost.soundEndSec,
+            videoVolume: newPost.videoVolume,
+            musicVolume: newPost.musicVolume,
             visualTag: newPost.visualTag,
             themeIndex: newPost.themeIndex,
             mediaUrl: safeMediaUrl,
@@ -3944,6 +4987,13 @@ export default function App() {
             hashtags: newPost.hashtags,
           }),
         });
+        if (newPost.soundId) {
+          const soundsRes = await fetch('/api/sounds');
+          if (soundsRes.ok) {
+            const sd = (await soundsRes.json()) as { sounds?: StoredPlatformSound[] };
+            if (Array.isArray(sd.sounds)) setStoredSounds(sd.sounds);
+          }
+        }
       } catch {
         // Firestore persistence already succeeded
       }
@@ -4051,10 +5101,7 @@ export default function App() {
   const handleMatchBlock = async (candidateId: string) => {
     const target = matchCandidates.find((c) => c.id === candidateId);
     if (!target) return;
-    setMatchCandidates((prev) =>
-      prev.map((c) => (c.id === candidateId ? { ...c, status: 'blocked' } : c))
-    );
-    showToast(`Blocked ${target.handle}`, '🛡️');
+    handleBlockAccount(target.handle, target.name);
     if (fbUser) {
       await upsertMatchInFirestore(fbUser.uid, target, 'blocked');
     }
@@ -4148,50 +5195,84 @@ export default function App() {
   const handleSendDirectMessage = async (
     threadId: string,
     text: string,
-    messageType: DirectMessageItem['messageType'] = 'text'
-  ) => {
+    messageType: DirectMessageItem['messageType'] = 'text',
+    meta?: {
+      mediaUrl?: string;
+      mimeType?: string;
+      fileName?: string;
+      fileSize?: number;
+      durationSec?: number;
+      clientRequestId?: string;
+    }
+  ): Promise<void> => {
     const thread = threads.find((t) => t.id === threadId);
     if (!thread) return;
 
+    const cleanText = text.trim();
+    const resolvedType: NonNullable<DirectMessageItem['messageType']> = messageType || 'text';
+    if (!cleanText && !meta?.mediaUrl) return;
+
+    const clientRequestId =
+      meta?.clientRequestId ||
+      `creq_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const localId = `dm_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const previewLabel =
+      resolvedType === 'voice'
+        ? `🎤 Voice note${meta?.durationSec ? ` (${Math.floor(meta.durationSec / 60)}:${String(Math.round(meta.durationSec % 60)).padStart(2, '0')})` : ''}`
+        : resolvedType === 'image'
+        ? cleanText && cleanText !== '[image]' ? `📷 ${cleanText}` : '📷 Photo'
+        : resolvedType === 'video'
+        ? cleanText && cleanText !== '[video]' ? `🎬 ${cleanText}` : '🎬 Video'
+        : resolvedType === 'file'
+        ? `📎 ${meta?.fileName || cleanText || 'Document'}`
+        : cleanText;
+
+    const displayText =
+      cleanText || (meta?.fileName ? meta.fileName : `[${resolvedType}]`);
+
     setThreads((prev) =>
-      prev.map((t) =>
-        t.id === threadId
-          ? {
-              ...t,
-              preview: text,
+      prev.map((t) => {
+        if (t.id !== threadId) return t;
+        const exists = t.messages.some((m) => m.clientRequestId === clientRequestId);
+        if (exists) return t;
+        return {
+          ...t,
+          preview: previewLabel,
+          time: 'Just now',
+          unread: false,
+          needsWave: false,
+          messages: [
+            ...t.messages,
+            {
+              id: localId,
+              sender: user.handle,
+              text: displayText,
               time: 'Just now',
-              unread: false,
-              needsWave: false,
-              messages: [
-                ...t.messages,
-                {
-                  id: `dm-${Date.now()}`,
-                  sender: user.handle,
-                  text,
-                  time: 'Just now',
-                  isMe: true,
-                  messageType,
-                },
-              ],
-            }
-          : t
-      )
+              isMe: true,
+              messageType: resolvedType,
+              mediaUrl: meta?.mediaUrl,
+              mimeType: meta?.mimeType,
+              fileName: meta?.fileName,
+              fileSize: meta?.fileSize,
+              durationSec: meta?.durationSec,
+              clientRequestId,
+              uploadStatus: 'sent',
+            },
+          ],
+        };
+      })
     );
 
-    if (wsRef.current?.readyState === WebSocket.OPEN) {
-      wsRef.current.send(
-        JSON.stringify({
-          type: 'chat:message',
-          roomId: threadId,
-          payload: { sender: user.handle, text, messageType },
-        })
-      );
-    }
-
+    let persistedOnServer = false;
     if (fbUser) {
       try {
         const token = await fbUser.getIdToken();
-        await fetch('/api/social/messages', {
+        const serverSafeMediaUrl =
+          meta?.mediaUrl &&
+          (meta.mediaUrl.startsWith('/uploads/') || meta.mediaUrl.startsWith('https://'))
+            ? meta.mediaUrl
+            : undefined;
+        const res = await fetch('/api/social/messages', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -4201,11 +5282,37 @@ export default function App() {
             threadId,
             senderHandle: user.handle,
             recipientHandle: thread.handle,
-            text,
+            text: displayText,
+            messageType: resolvedType,
+            mediaUrl: serverSafeMediaUrl,
+            mimeType: meta?.mimeType,
+            fileName: meta?.fileName,
+            fileSize: meta?.fileSize,
+            durationSec: meta?.durationSec,
+            clientRequestId,
           }),
         });
+        if (res.ok) {
+          persistedOnServer = true;
+          const data = (await res.json()) as { message?: { id?: string } };
+          if (data?.message?.id) {
+            const serverId = data.message.id;
+            setThreads((prev) =>
+              prev.map((t) =>
+                t.id === threadId
+                  ? {
+                      ...t,
+                      messages: t.messages.map((m) =>
+                        m.clientRequestId === clientRequestId ? { ...m, id: serverId } : m
+                      ),
+                    }
+                  : t
+              )
+            );
+          }
+        }
       } catch {
-        // Server DM fallback handled offline
+        // Server DM fallback handled below
       }
       if (fbUser.emailVerified) {
         await sendMessageToFirestore({
@@ -4213,10 +5320,33 @@ export default function App() {
           threadId,
           senderHandle: user.handle,
           recipientHandle: thread.handle,
-          text,
-          messageType: messageType || 'text',
+          text: displayText,
+          messageType: resolvedType,
         });
       }
+    }
+
+    if (!persistedOnServer && wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(
+        JSON.stringify({
+          type: 'chat:message',
+          roomId: threadId,
+          payload: {
+            id: localId,
+            sender: user.handle,
+            senderHandle: user.handle,
+            recipientHandle: thread.handle,
+            text: displayText,
+            messageType: resolvedType,
+            mediaUrl: meta?.mediaUrl,
+            mimeType: meta?.mimeType,
+            fileName: meta?.fileName,
+            fileSize: meta?.fileSize,
+            durationSec: meta?.durationSec,
+            clientRequestId,
+          },
+        })
+      );
     }
   };
 
@@ -5026,6 +6156,344 @@ export default function App() {
     }
   };
 
+  const handleOpenCreatorProfile = useCallback(
+    async (post: VybePost) => {
+      const currentUid = fbUser?.uid || user.uid;
+      const isSelf = Boolean(
+        post.isMine || (currentUid && post.authorUid && post.authorUid === currentUid)
+      );
+      if (isSelf) {
+        setActiveSection('profile');
+        return;
+      }
+
+      const reqSeq = ++creatorLoadSeqRef.current;
+      const cleanHandle = post.handle.startsWith('@') ? post.handle : `@${post.handle}`;
+      const handleLower = cleanHandle.toLowerCase();
+
+      if (activeSection !== 'creator_profile') {
+        creatorReturnSectionRef.current = activeSection;
+      }
+      setActivePostId(post.id);
+
+      const seedMeta = SEED_CREATOR_DIRECTORY.find(
+        (c) =>
+          (post.authorUid && c.uid === post.authorUid) ||
+          c.handle.toLowerCase() === handleLower
+      );
+      const matchCandidate = matchCandidates.find(
+        (m) => m.handle.toLowerCase() === handleLower
+      );
+      const threadAvatar = threads.find(
+        (t) => t.handle.toLowerCase() === handleLower
+      )?.avatarUrl;
+
+      const localPosts = posts.filter(
+        (p) =>
+          ((post.authorUid && p.authorUid === post.authorUid) ||
+            p.handle.toLowerCase() === handleLower) &&
+          p.status === 'published' &&
+          !p.isPrivate
+      );
+      const localLikes = localPosts.reduce(
+        (sum, p) => sum + Math.max(0, Number(p.likes) || 0),
+        0
+      );
+      const initialAvatar =
+        post.authorAvatarUrl || seedMeta?.avatarUrl || threadAvatar || undefined;
+      const initialName =
+        post.authorName || seedMeta?.name || matchCandidate?.name || cleanHandle.replace(/^@/, '');
+      const initialFollowed =
+        followedHandles.some((h) => h.toLowerCase() === handleLower) ||
+        localPosts.some((p) => p.followed) ||
+        Boolean(post.followed);
+
+      const initialProfile: CreatorProfileData = {
+        uid: post.authorUid || seedMeta?.uid || cleanHandle,
+        handle: cleanHandle,
+        name: initialName,
+        bio:
+          seedMeta?.bio ||
+          matchCandidate?.bio ||
+          `${initialName} is creating on Vybe Connect.`,
+        avatarUrl: initialAvatar,
+        avatarInitials:
+          post.avatarInitials || seedMeta?.avatarInitials || getInitials(initialName),
+        verified: Boolean(post.verified || seedMeta?.verified),
+        city: seedMeta?.city || matchCandidate?.city,
+        country: seedMeta?.country || matchCandidate?.country,
+        specialty: seedMeta?.specialty || post.category,
+        interests:
+          seedMeta?.interests ||
+          matchCandidate?.interests ||
+          (post.category ? [post.category] : []),
+        followersCount: seedMeta?.followersCount || '1',
+        followingCount: seedMeta?.followingCount ?? 0,
+        likesCount: seedMeta?.likesCount || formatNumber(localLikes),
+        isFollowed: initialFollowed,
+        posts: localPosts.length > 0 ? localPosts : [post],
+      };
+
+      setViewedCreator(initialProfile);
+      setViewedCreatorLoading(true);
+      setActiveSection('creator_profile');
+
+      try {
+        if (typeof window !== 'undefined' && window.history?.pushState) {
+          if (!window.history.state?.vybeCreatorUid) {
+            window.history.pushState(
+              { ...(window.history.state || {}), vybeCreatorUid: initialProfile.uid },
+              ''
+            );
+          } else {
+            window.history.replaceState(
+              { ...(window.history.state || {}), vybeCreatorUid: initialProfile.uid },
+              ''
+            );
+          }
+        }
+      } catch {
+        // ignore history API errors in restricted sandbox
+      }
+
+      try {
+        const token = fbUser ? await fbUser.getIdToken().catch(() => null) : null;
+        const [srvRes, fsCreator] = await Promise.all([
+          fetch(
+            `/api/creators/profile?uid=${encodeURIComponent(
+              initialProfile.uid
+            )}&handle=${encodeURIComponent(cleanHandle)}`,
+            token ? { headers: { Authorization: `Bearer ${token}` } } : undefined
+          )
+            .then((r) => (r.ok ? r.json() : null))
+            .catch(() => null),
+          fetchPublicCreatorProfileFromFirestore(initialProfile.uid),
+        ]);
+
+        if (creatorLoadSeqRef.current !== reqSeq) return;
+
+        const srvProfile = (srvRes as {
+          found?: boolean;
+          profile?: {
+            uid: string;
+            handle: string;
+            displayName: string;
+            bio: string;
+            avatarUrl?: string;
+            verified: boolean;
+            interests: string[];
+            followersCount: number;
+            followingCount: number;
+            likesCount: number;
+            isFollowed: boolean;
+            posts: Array<{
+              id: string;
+              authorUid: string;
+              authorHandle: string;
+              authorName: string;
+              authorAvatarUrl?: string;
+              caption: string;
+              sound?: string;
+              visualTag?: string;
+              themeIndex?: number;
+              mediaUrl?: string;
+              posterUrl?: string;
+              mediaType?: 'image' | 'video';
+              category: string;
+              hashtags: string[];
+              likes: number;
+              views: number;
+              reposts?: number;
+              comments: Array<{
+                id: string;
+                userHandle: string;
+                text: string;
+                createdAt: string;
+              }>;
+              createdAt: string;
+            }>;
+          } | null;
+        } | null)?.profile;
+
+        setViewedCreator((prev) => {
+          if (!prev || creatorLoadSeqRef.current !== reqSeq) return prev;
+          const mappedSrvPosts: VybePost[] = Array.isArray(srvProfile?.posts)
+            ? srvProfile.posts.map((sp) => ({
+                id: sp.id,
+                authorUid: sp.authorUid,
+                authorName: sp.authorName || srvProfile.displayName || prev.name,
+                handle: sp.authorHandle || prev.handle,
+                avatarInitials: getInitials(sp.authorName || prev.name),
+                authorAvatarUrl: sp.authorAvatarUrl || srvProfile.avatarUrl || prev.avatarUrl,
+                verified: Boolean(srvProfile.verified || prev.verified),
+                followed: Boolean(srvProfile.isFollowed || prev.isFollowed),
+                isMine: false,
+                caption: sp.caption,
+                sound: sp.sound || 'Original Sound · Vybe Studio',
+                category: sp.category || 'Creators',
+                hashtags: Array.isArray(sp.hashtags) ? sp.hashtags : [],
+                mediaUrl: sp.mediaUrl,
+                posterUrl: sp.posterUrl,
+                mediaType: sp.mediaType,
+                visualTag: sp.visualTag || `${sp.category || 'Creators'} · Community`,
+                themeIndex: typeof sp.themeIndex === 'number' ? sp.themeIndex : 0,
+                likes: sp.likes ?? 0,
+                liked: false,
+                saved: false,
+                saves: 0,
+                shares: 0,
+                views: sp.views ?? 0,
+                watchTimeScore: 90,
+                publishedAt: sp.createdAt,
+                status: 'published',
+                comments: Array.isArray(sp.comments)
+                  ? sp.comments.map((c) => ({
+                      id: c.id,
+                      user: c.userHandle,
+                      text: c.text,
+                      time: 'Saved',
+                    }))
+                  : [],
+              }))
+            : [];
+
+          const mergedPostsMap = new Map<string, VybePost>();
+          for (const lp of prev.posts) mergedPostsMap.set(lp.id, lp);
+          for (const sp of mappedSrvPosts) {
+            if (!mergedPostsMap.has(sp.id)) mergedPostsMap.set(sp.id, sp);
+          }
+
+          const resolvedName =
+            fsCreator?.name || srvProfile?.displayName || prev.name;
+          const resolvedHandle =
+            fsCreator?.handle || srvProfile?.handle || prev.handle;
+          const resolvedBio =
+            fsCreator?.bio || srvProfile?.bio || prev.bio;
+          const resolvedAvatar =
+            srvProfile?.avatarUrl || prev.avatarUrl;
+          const resolvedInterests =
+            fsCreator?.interests && fsCreator.interests.length > 0
+              ? fsCreator.interests
+              : srvProfile?.interests && srvProfile.interests.length > 0
+              ? srvProfile.interests
+              : prev.interests;
+
+          return {
+            ...prev,
+            uid: fsCreator?.uid || srvProfile?.uid || prev.uid,
+            handle: resolvedHandle,
+            name: resolvedName,
+            bio: resolvedBio,
+            avatarUrl: resolvedAvatar,
+            avatarInitials:
+              fsCreator?.avatarInitials || getInitials(resolvedName) || prev.avatarInitials,
+            verified: Boolean(fsCreator?.verified || srvProfile?.verified || prev.verified),
+            interests: resolvedInterests,
+            followersCount:
+              typeof fsCreator?.followersCount === 'number' && fsCreator.followersCount > 0
+                ? formatNumber(fsCreator.followersCount)
+                : srvProfile && srvProfile.followersCount > 0 && !seedMeta
+                ? formatNumber(srvProfile.followersCount)
+                : prev.followersCount,
+            followingCount:
+              typeof fsCreator?.followingCount === 'number'
+                ? fsCreator.followingCount
+                : srvProfile && srvProfile.followingCount > 0
+                ? srvProfile.followingCount
+                : prev.followingCount,
+            likesCount:
+              typeof fsCreator?.likesCount === 'number' && fsCreator.likesCount > 0
+                ? formatNumber(fsCreator.likesCount)
+                : srvProfile && srvProfile.likesCount > 0 && !seedMeta
+                ? formatNumber(srvProfile.likesCount)
+                : prev.likesCount,
+            isFollowed: Boolean(srvProfile?.isFollowed || prev.isFollowed),
+            posts: Array.from(mergedPostsMap.values()),
+          };
+        });
+      } finally {
+        if (creatorLoadSeqRef.current === reqSeq) {
+          setViewedCreatorLoading(false);
+        }
+      }
+    },
+    [
+      activeSection,
+      fbUser,
+      followedHandles,
+      matchCandidates,
+      posts,
+      threads,
+      user.uid,
+    ]
+  );
+
+  const openCreatorProfileByHandle = useCallback(
+    (rawHandle: string) => {
+      const cleanHandle = rawHandle.startsWith('@') ? rawHandle : `@${rawHandle}`;
+      const matchingPost = posts.find(
+        (p) => p.handle.toLowerCase() === cleanHandle.toLowerCase()
+      );
+      if (matchingPost) {
+        void handleOpenCreatorProfile(matchingPost);
+        return;
+      }
+      const seedCreator = SEED_CREATOR_DIRECTORY.find(
+        (c) => c.handle.toLowerCase() === cleanHandle.toLowerCase()
+      );
+      const matchCand = matchCandidates.find(
+        (m) => m.handle.toLowerCase() === cleanHandle.toLowerCase()
+      );
+      void handleOpenCreatorProfile({
+        id: `profile_${cleanHandle}`,
+        authorUid: seedCreator?.uid || '',
+        authorName:
+          seedCreator?.name || matchCand?.name || cleanHandle.replace(/^@/, ''),
+        handle: cleanHandle,
+        avatarInitials: getInitials(
+          seedCreator?.name || matchCand?.name || cleanHandle
+        ),
+        authorAvatarUrl:
+          seedCreator?.avatarUrl ||
+          (matchCand as (MatchCandidate & { avatarUrl?: string }) | undefined)?.avatarUrl,
+        verified: Boolean(seedCreator?.verified),
+        followed: followedHandles.some(
+          (h) => h.toLowerCase() === cleanHandle.toLowerCase()
+        ),
+        isMine: false,
+        caption: '',
+        sound: '',
+        category: seedCreator?.specialty || 'Creators',
+        hashtags: [],
+        visualTag: 'Creator',
+        themeIndex: 0,
+        likes: 0,
+        liked: false,
+        saved: false,
+        saves: 0,
+        shares: 0,
+        watchTimeScore: 90,
+        status: 'published',
+        comments: [],
+      });
+    },
+    [followedHandles, handleOpenCreatorProfile, matchCandidates, posts]
+  );
+
+  const handleCloseCreatorProfile = useCallback(() => {
+    setViewedCreator(null);
+    setViewedCreatorLoading(false);
+    const returnTarget = creatorReturnSectionRef.current || 'home';
+    setActiveSection(returnTarget);
+    try {
+      if (typeof window !== 'undefined' && window.history?.state?.vybeCreatorUid) {
+        window.history.back();
+      }
+    } catch {
+      // ignore history errors
+    }
+  }, []);
+
   const handleHashtagClick = (tag: string) => {
     setDiscoverQuery(tag);
     setActiveSection('sounds');
@@ -5037,12 +6505,13 @@ export default function App() {
     home: 'Feed',
     discover: 'Discover',
     friends: 'Friends',
-    sounds: 'Sounds & Music',
+    sounds: 'Music',
     recommendations: 'Discover',
     match: 'Match',
     communities: 'Communities',
     inbox: 'Chat & Inbox',
     profile: 'Profile',
+    creator_profile: viewedCreator?.handle || 'Creator Profile',
     wallet: 'Wallet & Ledger',
     giftstore: 'Gift Store',
     creator: 'Creator Studio',
@@ -5313,6 +6782,7 @@ export default function App() {
         {activeSection !== 'home' &&
           activeSection !== 'inbox' &&
           activeSection !== 'profile' &&
+          activeSection !== 'creator_profile' &&
           activeSection !== 'discover' &&
           activeSection !== 'sounds' && (
           <div className="lg:hidden shrink-0 h-12 bg-[#10101B] border-b border-white/10 px-4 flex items-center justify-between">
@@ -5382,7 +6852,7 @@ export default function App() {
             <div className="w-full h-full lg:flex lg:items-center lg:justify-center">
               <div className="w-full h-full lg:max-w-[540px] lg:border-x lg:border-white/8 overflow-hidden">
                 <FeedView
-                  posts={posts.filter((p) => p.status === 'published')}
+                  posts={visibleFeedPosts}
                   feedMode={feedMode}
                   activePostId={activePostId}
                   soundEnabled={soundEnabled}
@@ -5402,7 +6872,9 @@ export default function App() {
                   liveMessages={liveMessages}
                   ws={wsSocket}
                   userHandle={user.handle}
+                  currentUserAvatarUrl={user.avatarUrl}
                   onTrackWatchSeconds={handleTrackWatchSeconds}
+                  onCompleteWatch={handleCompleteWatch}
                   onRegisterView={handleRegisterView}
                   onSwitchFeedMode={setFeedMode}
                   onActivePostChange={setActivePostId}
@@ -5411,6 +6883,7 @@ export default function App() {
                   onDoubleTapLike={handleDoubleTapLike}
                   onToggleSave={handleToggleSave}
                   onToggleFollow={handleToggleFollow}
+                  onOpenCreatorProfile={(post) => void handleOpenCreatorProfile(post)}
                   onOpenComments={(id) => setCommentPostId(id)}
                   onOpenGiftTray={(handle, isLive) => {
                     if (economyConfig.giftsVisible || isLive) setGiftTarget({ handle, isLive });
@@ -5424,6 +6897,14 @@ export default function App() {
                   onReportTarget={(targetType, targetId) =>
                     setReportTarget({ type: targetType, id: targetId })
                   }
+                  onNotInterestedPost={handleNotInterestedPost}
+                  onHideCreator={(post) => handleHideCreator(post.handle, post.authorName)}
+                  onBlockAccount={(post) => handleBlockAccount(post.handle, post.authorName)}
+                  onOpenWatchHistory={handleOpenWatchHistoryModal}
+                  onOpenDiscoveryPreferences={() => setDiscoveryPrefsModalOpen(true)}
+                  hasMoreForYou={hasMoreForYou}
+                  loadingMoreForYou={loadingMoreForYou}
+                  onLoadMoreForYou={() => void handleLoadMoreForYou()}
                   onHashtagClick={handleHashtagClick}
                   onOpenDiscover={() => setGlobalSearchOpen((s) => !s)}
                   onOpenFriends={() => setActiveSection('friends')}
@@ -5470,9 +6951,9 @@ export default function App() {
             <DiscoverView
               initialTab={activeSection === 'recommendations' ? 'recommendations' : 'lounge'}
               user={user}
-              posts={posts}
+              posts={visibleFeedPosts}
               communities={communities}
-              matchCandidates={matchCandidates}
+              matchCandidates={visibleMatchCandidates}
               unreadCount={unreadNotificationsCount}
               pendingFriendRequestsCount={pendingFriendRequestsCount}
               userInitials={getInitials(user.name)}
@@ -5482,6 +6963,10 @@ export default function App() {
               userUid={fbUser?.uid}
               availableCoins={fbUser ? wallet.purchasedCoins + (wallet.bonusCoins ?? 0) : 0}
               premiumState={premiumState}
+              initialSearchQuery={discoverQuery}
+              followedHandles={followedHandles}
+              blockedHandles={blockedHandles}
+              hiddenHandles={hiddenCreatorHandles}
               getAuthToken={getAuthToken}
               onConsumeDiscoverBoost={handleConsumeDiscoverBoost}
               onOpenPremium={() => setActiveSection('premium')}
@@ -5499,6 +6984,7 @@ export default function App() {
                 setFeedMode('foryou');
               }}
               onToggleFollowPost={handleToggleFollow}
+              onToggleFollowByHandle={handleToggleFollowByHandle}
               onToggleJoinCommunity={handleToggleCommunityJoin}
               onOpenCommunity={(communityId) => {
                 setSelectedCommunityId(communityId);
@@ -5509,10 +6995,13 @@ export default function App() {
                 setCreateModalOpen(true);
               }}
               onTuneInterests={() => setEditProfileOpen(true)}
-              onSearchCreator={(handle) => {
-                setDiscoverQuery(handle);
-                setActiveSection('sounds');
-              }}
+              onSearchCreator={openCreatorProfileByHandle}
+              onNotInterestedPost={handleNotInterestedPost}
+              onHideCreatorHandle={handleHideCreator}
+              onBlockHandle={handleBlockAccount}
+              onOpenWatchHistory={handleOpenWatchHistoryModal}
+              onOpenDiscoveryPreferences={() => setDiscoveryPrefsModalOpen(true)}
+              onRecordSearchQuery={handleRecordSearchQuery}
             />
           )}
 
@@ -5560,50 +7049,68 @@ export default function App() {
           {activeSection === 'sounds' && (
             <SoundsDiscoverView
               searchQuery={discoverQuery}
-              communities={communities}
-              giftsVisible={economyConfig.giftsVisible}
-              customSounds={customSounds}
+              posts={visibleFeedPosts}
+              user={user}
               storedSounds={storedSounds}
+              followedHandles={followedHandles}
+              blockedHandles={blockedHandles}
+              hiddenHandles={hiddenCreatorHandles}
+              discoveryPreferences={discoveryPrefs}
+              getAuthToken={getAuthToken}
               onSearchChange={setDiscoverQuery}
-              onJoinChallenge={(tag) => {
-                setCreatePrefillTag(tag);
-                setCreateModalOpen(true);
-              }}
-              onOpenSection={setActiveSection}
-              onOpenCommunity={(communityId) => {
-                setSelectedCommunityId(communityId);
-                setActiveSection('communities');
-              }}
-              onUploadPhoneMusic={(file) => {
-                void handleUploadPhoneMusic(file);
-              }}
-              onSelectSound={(title, themeIdx, audioUrl, soundId) => {
-                setActivePhoneAudioUrl(audioUrl ?? null);
-                setSoundEnabled(true);
-                if (!audioUrl && typeof themeIdx === 'number') {
-                  vybeSoundEngine.start(themeIdx);
-                  vybeSoundEngine.setTheme(themeIdx);
-                }
-                if (soundId) {
-                  void fetch(`/api/sounds/${encodeURIComponent(soundId)}/use`, {
-                    method: 'POST',
-                  }).catch(() => {
-                    // ignore non-critical counter increment error
-                  });
-                }
-                setPosts((prev) =>
-                  prev.map((p) => (p.id === activePostId ? { ...p, sound: title } : p))
-                );
-                showToast(`Selected sound: ${title}`, '🎵');
-              }}
               onBackToFeed={() => setActiveSection('home')}
+              onJumpToPost={(postId) => {
+                setActivePostId(postId);
+                setActiveSection('home');
+                setFeedMode('foryou');
+              }}
+              onOpenCreatorProfileByHandle={openCreatorProfileByHandle}
+              onToggleFollowHandle={(handle) => handleToggleFollowByHandle(handle)}
+              onNotInterestedTrack={(trackId, _uploaderHandle, genre) => {
+                void handleSubmitDiscoveryFeedback({
+                  targetType: 'sound',
+                  targetId: trackId,
+                  action: 'not_interested',
+                  reason: genre,
+                });
+              }}
+              onOpenDiscoveryPreferences={() => setDiscoveryPrefsModalOpen(true)}
+              onUseSound={(track) => {
+                setPreselectedStudioSound(track);
+                setCreateModalOpen(true);
+                showToast(`Using "${track.title}" in Vybe Studio`, '🎵');
+              }}
+              onSoundUploaded={(savedSound) => {
+                setStoredSounds((prev) => [
+                  savedSound,
+                  ...prev.filter((s) => s.id !== savedSound.id),
+                ]);
+                setCustomSounds((prev) => [
+                  savedSound.label,
+                  ...prev.filter((s) => s !== savedSound.label),
+                ]);
+              }}
+              onSoundUpdated={(updated) => {
+                setStoredSounds((prev) =>
+                  prev.map((s) => (s.id === updated.id ? updated : s))
+                );
+              }}
+              onShowToast={showToast}
             />
           )}
 
           {activeSection === 'match' && (
             <MatchView
-              candidates={matchCandidates}
+              candidates={visibleMatchCandidates}
               userInterests={user.interests}
+              userCountry={user.country}
+              userLanguage={user.language}
+              followedHandles={followedHandles}
+              blockedHandles={blockedHandles}
+              joinedCommunityCategories={communities
+                .filter((c) => c.joined)
+                .map((c) => c.category)}
+              discoveryPreferences={discoveryPrefs}
               premiumState={premiumState}
               getAuthToken={getAuthToken}
               onUpdatePremiumPreferences={(patch) =>
@@ -5613,8 +7120,13 @@ export default function App() {
               onOpenSection={setActiveSection}
               onConnect={handleMatchConnect}
               onBlock={handleMatchBlock}
+              onSkip={handleSkipMatchCandidate}
+              onHideCreator={handleHideCreator}
+              onToggleFollowHandle={(handle) => handleToggleFollowByHandle(handle)}
+              onOpenCreatorProfileByHandle={openCreatorProfileByHandle}
               onReport={(handle) => setReportTarget({ type: 'user', id: handle })}
               onOpenPrivacySettings={() => setActiveSection('settings')}
+              onOpenDiscoveryPreferences={() => setDiscoveryPrefsModalOpen(true)}
             />
           )}
 
@@ -5639,11 +7151,13 @@ export default function App() {
           {activeSection === 'inbox' && (
             <InboxView
               user={user}
+              uid={fbUser?.uid ?? null}
               notifications={visibleNotifications}
               threads={threads}
               giftsVisible={economyConfig.giftsVisible}
               premiumState={premiumState}
               getAuthToken={getAuthToken}
+              onShowToast={showToast}
               onOpenPremium={() => setActiveSection('premium')}
               onNavigateSection={setActiveSection}
               onMarkAllRead={handleMarkAllRead}
@@ -5701,6 +7215,8 @@ export default function App() {
               }}
               onSwitchProfileTab={setProfileTab}
               onOpenEditProfile={() => setEditProfileOpen(true)}
+              onOpenWatchHistory={handleOpenWatchHistoryModal}
+              watchHistoryCount={watchHistoryTotal}
               onOpenHub={() => setMobileHubOpen(true)}
               onOpenSearch={() => setGlobalSearchOpen((s) => !s)}
               onJumpToPost={(postId) => {
@@ -5710,6 +7226,65 @@ export default function App() {
               }}
               onDeletePost={(postId) => void handleDeletePost(postId)}
               onUploadAvatar={(file) => void handleUploadProfileAvatar(file)}
+            />
+          )}
+
+          {activeSection === 'creator_profile' && viewedCreator && (
+            <CreatorProfileView
+              creator={viewedCreator}
+              posts={posts}
+              followedHandles={followedHandles}
+              giftsVisible={economyConfig.giftsVisible}
+              loading={viewedCreatorLoading}
+              onBack={handleCloseCreatorProfile}
+              onToggleFollowHandle={(handle) => handleToggleFollowByHandle(handle)}
+              onMessageCreator={(target) => {
+                const cleanHandle = target.handle.startsWith('@')
+                  ? target.handle
+                  : `@${target.handle}`;
+                setThreads((prev) => {
+                  const exists = prev.some(
+                    (t) => t.handle.toLowerCase() === cleanHandle.toLowerCase()
+                  );
+                  if (exists) return prev;
+                  return [
+                    {
+                      id: `dm-${cleanHandle.replace(/[^a-zA-Z0-9]/g, '').toLowerCase()}`,
+                      handle: cleanHandle,
+                      name: target.name || cleanHandle.replace(/^@/, ''),
+                      initials: getInitials(
+                        target.name || cleanHandle.replace(/^@/, '') || 'VC'
+                      ),
+                      avatarUrl: target.avatarUrl,
+                      needsWave: true,
+                      preview: `Say hi to ${cleanHandle}`,
+                      time: 'Just now',
+                      unread: false,
+                      messages: [],
+                    },
+                    ...prev,
+                  ];
+                });
+                handleOpenChatInbox();
+              }}
+              onSendGift={(handle) => {
+                if (economyConfig.giftsVisible) setGiftTarget({ handle, isLive: false });
+              }}
+              onReportCreator={(handle) => setReportTarget({ type: 'user', id: handle })}
+              onHideCreator={(handle, name) => {
+                handleHideCreator(handle, name);
+                handleCloseCreatorProfile();
+              }}
+              onBlockCreator={(handle, name) => {
+                handleBlockAccount(handle, name);
+                handleCloseCreatorProfile();
+              }}
+              onJumpToPost={(postId) => {
+                setActivePostId(postId);
+                setViewedCreator(null);
+                setActiveSection('home');
+                setFeedMode('foryou');
+              }}
             />
           )}
 
@@ -5844,6 +7419,12 @@ export default function App() {
               onSubmitTicket={handleSubmitTicket}
               onOpenLegal={() => setActiveSection('legal')}
               onOpenHelpAndSafety={() => setActiveSection('help')}
+              onOpenWatchHistory={handleOpenWatchHistoryModal}
+              onOpenDiscoveryPreferences={() => setDiscoveryPrefsModalOpen(true)}
+              onClearWatchHistory={() => void handleClearWatchHistory()}
+              onResetRecommendations={() => void handleResetRecommendations()}
+              watchHistoryPaused={discoveryPrefs.watchHistoryPaused}
+              blockedAccountsCount={blockedHandles.length + hiddenCreatorHandles.length}
               onOpenAuth={() => setAuthModalOpen(true)}
               onSignOut={() => void handleSignOut()}
             />
@@ -6144,6 +7725,8 @@ export default function App() {
         onOpenTopUp={() => setTopUpOpen(true)}
         onUploadPhoneMusic={handleUploadPhoneMusic}
         customSounds={customSounds}
+        preselectedSound={preselectedStudioSound}
+        storedSounds={storedSounds}
         onSendLiveChat={(text) => {
           setLiveMessages((prev) => [
             ...prev.slice(-30),
@@ -6237,7 +7820,8 @@ export default function App() {
         onClose={() => {
           setCreateModalOpen(false);
           setCreatePrefillTag('');
-            }}
+          setPreselectedStudioSound(null);
+        }}
         onPublish={(payload) => void handlePublishVybe(payload)}
       />
 
@@ -6245,18 +7829,83 @@ export default function App() {
         open={editProfileOpen}
         user={user}
         onClose={() => setEditProfileOpen(false)}
-        onSave={async (name, bio, interests) => {
-          setUser((prev) => ({ ...prev, name, bio, interests }));
+        onSave={async (payload) => {
+          const nextName = payload.name.trim() || user.name;
+          const nextHandle = payload.handle.startsWith('@')
+            ? payload.handle
+            : `@${payload.handle}`;
+          let nextAvatarUrl = user.avatarUrl;
+          let nextCoverUrl = payload.coverRemoved ? undefined : user.coverUrl;
+          if (payload.avatarFile) {
+            try {
+              nextAvatarUrl = await encodeAvatarFileToDataUrl(payload.avatarFile);
+              saveProfileAvatar(fbUser?.uid || user.uid || 'guest-preview', nextAvatarUrl);
+            } catch {
+              // ignore avatar encode error
+            }
+          }
+          if (payload.coverFile) {
+            try {
+              nextCoverUrl = await encodeAvatarFileToDataUrl(payload.coverFile);
+            } catch {
+              // ignore cover encode error
+            }
+          }
+          setUser((prev) => ({
+            ...prev,
+            name: nextName,
+            handle: nextHandle,
+            bio: payload.bio,
+            location: payload.location,
+            websiteUrl: payload.websiteUrl,
+            socialLink: payload.socialLink,
+            interests: payload.interests,
+            avatarUrl: nextAvatarUrl,
+            coverUrl: nextCoverUrl,
+          }));
+          setPosts((prev) =>
+            prev.map((p) =>
+              p.isMine || p.authorUid === (fbUser?.uid || user.uid)
+                ? {
+                    ...p,
+                    authorName: nextName,
+                    handle: nextHandle,
+                    authorAvatarUrl: nextAvatarUrl,
+                  }
+                : p
+            )
+          );
           setEditProfileOpen(false);
           showToast('Profile updated!', '✨');
           if (fbUser) {
             await updatePublicProfileInFirestore(fbUser.uid, {
-              displayName: name,
-              bio,
-              interests,
-              avatarInitials: getInitials(name),
+              displayName: nextName,
+              username: nextHandle,
+              bio: payload.bio,
+              interests: payload.interests,
+              avatarInitials: getInitials(nextName),
             });
+            try {
+              const token = await fbUser.getIdToken();
+              await fetch('/api/economy/profile-sync', {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: `Bearer ${token}`,
+                },
+                body: JSON.stringify({
+                  handle: nextHandle,
+                  displayName: nextName,
+                  bio: payload.bio,
+                  interests: payload.interests,
+                  avatarUrl: nextAvatarUrl,
+                }),
+              });
+            } catch {
+              // Non-blocking backend profile metadata sync
+            }
           }
+          return { ok: true };
         }}
       />
 
@@ -6298,21 +7947,66 @@ export default function App() {
         onSelectSection={(section) => setActiveSection(section)}
       />
 
+      <WatchHistoryModal
+        open={watchHistoryModalOpen}
+        entries={watchHistory}
+        total={watchHistoryTotal}
+        paused={discoveryPrefs.watchHistoryPaused}
+        loading={watchHistoryLoading}
+        isAuthenticated={Boolean(fbUser)}
+        onClose={() => setWatchHistoryModalOpen(false)}
+        onJumpToPost={(postId) => {
+          setWatchHistoryModalOpen(false);
+          setActivePostId(postId);
+          setActiveSection('home');
+          setFeedMode('foryou');
+        }}
+        onOpenCreatorByHandle={(handle) => {
+          setWatchHistoryModalOpen(false);
+          openCreatorProfileByHandle(handle);
+        }}
+        onDeleteEntry={(entryId) => void handleDeleteWatchHistoryEntry(entryId)}
+        onClearAll={() => void handleClearWatchHistory()}
+        onTogglePaused={(paused) => void handleUpdateDiscoveryPrefs({ watchHistoryPaused: paused })}
+        onOpenAuth={() => {
+          setWatchHistoryModalOpen(false);
+          setAuthModalOpen(true);
+        }}
+      />
+
+      <DiscoveryPreferencesModal
+        open={discoveryPrefsModalOpen}
+        preferences={discoveryPrefs}
+        feedbackList={contentFeedback}
+        busy={discoveryPrefsBusy}
+        onClose={() => setDiscoveryPrefsModalOpen(false)}
+        onSavePreferences={(patch) => void handleUpdateDiscoveryPrefs(patch)}
+        onRemoveFeedback={(item) => void handleRemoveDiscoveryFeedback(item)}
+        onResetRecommendations={() => void handleResetRecommendations()}
+        onClearWatchHistory={() => void handleClearWatchHistory()}
+      />
+
       <GlobalSearchBar
         open={globalSearchOpen}
         query={discoverQuery}
         onQueryChange={setDiscoverQuery}
         onClose={() => setGlobalSearchOpen(false)}
-        posts={posts}
+        posts={visibleFeedPosts}
         communities={communities}
-        candidates={matchCandidates}
-        onSelectUser={(handle) => {
-          setDiscoverQuery(handle);
+        candidates={visibleMatchCandidates}
+        storedSounds={storedSounds}
+        blockedHandles={blockedHandles}
+        onRecordSearchQuery={handleRecordSearchQuery}
+        onSelectMusic={(musicQuery) => {
+          setDiscoverQuery(musicQuery);
           setActiveSection('sounds');
+        }}
+        onSelectUser={(handle) => {
+          openCreatorProfileByHandle(handle);
         }}
         onSelectHashtag={(tag) => {
           setDiscoverQuery(tag);
-          setActiveSection('sounds');
+          setActiveSection('recommendations');
         }}
         onSelectCommunity={(communityId) => {
           setSelectedCommunityId(communityId);
@@ -6320,7 +8014,7 @@ export default function App() {
         }}
         onOpenDiscover={(qText) => {
           setDiscoverQuery(qText);
-          setActiveSection('sounds');
+          setActiveSection('recommendations');
         }}
       />
 

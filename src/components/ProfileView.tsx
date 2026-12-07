@@ -3,14 +3,23 @@ import {
   Bookmark,
   Camera,
   Crown,
+  ExternalLink,
   EyeOff,
+  Film,
   Footprints,
+  Globe,
+  Grid3X3,
   Heart,
+  Image as ImageIcon,
+  Link2,
   Lock,
+  MapPin,
   Pencil,
   Play,
   Repeat2,
   Search,
+  Settings,
+  Share2,
   ShieldCheck,
   Trash2,
   UserCheck,
@@ -36,6 +45,25 @@ export interface ProfileViewerEntry {
   viewedAt: string;
 }
 
+function toSafeHttpUrl(raw?: string): { href: string; label: string } | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const normalized = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  try {
+    const parsed = new URL(normalized);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    const host = parsed.hostname.replace(/^www\./i, '');
+    const pathPart = parsed.pathname && parsed.pathname !== '/' ? parsed.pathname : '';
+    return {
+      href: parsed.toString(),
+      label: `${host}${pathPart}`.slice(0, 36),
+    };
+  } catch {
+    return null;
+  }
+}
+
 interface ProfileViewProps {
   user: UserProfile;
   posts: VybePost[];
@@ -44,9 +72,13 @@ interface ProfileViewProps {
   profileViewHistoryEnabled?: boolean;
   followedHandles?: string[];
   followerHandles?: string[];
+  pendingFriendRequestsCount?: number;
   premiumState?: UserSubscriptionState | null;
   getAuthToken?: () => Promise<string | null>;
   onOpenPremium?: () => void;
+  onOpenFriends?: () => void;
+  onOpenSettings?: () => void;
+  onShareProfile?: () => void;
   onToggleFollowHandle?: (handle: string) => void;
   onToggleLikePost?: (postId: string) => void;
   onToggleProfileViewHistory?: (enabled: boolean) => void;
@@ -57,6 +89,7 @@ interface ProfileViewProps {
   onJumpToPost: (postId: string) => void;
   onDeletePost: (postId: string) => void;
   onUploadAvatar?: (file: File) => void;
+  onUploadCover?: (file: File) => void;
 }
 
 export function ProfileView({
@@ -67,9 +100,13 @@ export function ProfileView({
   profileViewHistoryEnabled = true,
   followedHandles = [],
   followerHandles = [],
+  pendingFriendRequestsCount = 0,
   premiumState = null,
   getAuthToken,
   onOpenPremium,
+  onOpenFriends,
+  onOpenSettings,
+  onShareProfile,
   onToggleFollowHandle,
   onToggleLikePost,
   onToggleProfileViewHistory,
@@ -80,6 +117,7 @@ export function ProfileView({
   onJumpToPost,
   onDeletePost,
   onUploadAvatar,
+  onUploadCover,
 }: ProfileViewProps) {
   const [deleteTargetPost, setDeleteTargetPost] = useState<VybePost | null>(null);
   const [profileViewsOpen, setProfileViewsOpen] = useState(false);
@@ -87,11 +125,19 @@ export function ProfileView({
   const [statsModal, setStatsModal] = useState<'following' | 'followers' | 'likes' | null>(null);
   const [postSort, setPostSort] = useState<'latest' | 'popular'>('latest');
   const avatarInputRef = useRef<HTMLInputElement | null>(null);
+  const coverInputRef = useRef<HTMLInputElement | null>(null);
   const longPressTimerRef = useRef<number | null>(null);
   const longPressTriggeredRef = useRef(false);
 
+  const isOwnedPost = (p: VybePost) =>
+    Boolean(
+      p.isMine ||
+        (user.uid && user.uid !== 'guest-preview' && p.authorUid === user.uid) ||
+        (user.handle && p.handle.toLowerCase() === user.handle.toLowerCase())
+    );
+
   const startPostLongPress = (post: VybePost) => {
-    if (profileTab !== 'posted' && profileTab !== 'private') return;
+    if (profileTab !== 'posted' && profileTab !== 'videos' && profileTab !== 'private') return;
     if (longPressTimerRef.current) {
       window.clearTimeout(longPressTimerRef.current);
     }
@@ -110,16 +156,19 @@ export function ProfileView({
   };
 
   const myPosts = posts
-    .filter((p) => p.isMine && !p.isPrivate)
+    .filter((p) => isOwnedPost(p) && !p.isPrivate && p.status !== 'removed')
     .sort((a, b) => (postSort === 'popular' ? b.likes - a.likes : 0));
-  const privatePosts = posts.filter((p) => p.isMine && p.isPrivate);
-  const repostedPosts = posts.filter((p) => p.reposted);
-  const savedPosts = posts.filter((p) => p.saved);
-  const likedPosts = posts.filter((p) => p.liked);
+  const myVideos = myPosts.filter((p) => p.mediaType === 'video' || !p.mediaUrl);
+  const privatePosts = posts.filter((p) => isOwnedPost(p) && p.isPrivate && p.status !== 'removed');
+  const repostedPosts = posts.filter((p) => p.reposted && p.status !== 'removed');
+  const savedPosts = posts.filter((p) => p.saved && p.status !== 'removed');
+  const likedPosts = posts.filter((p) => p.liked && p.status !== 'removed');
 
   const visibleItems =
     profileTab === 'posted'
       ? myPosts
+      : profileTab === 'videos'
+      ? myVideos
       : profileTab === 'private'
       ? privatePosts
       : profileTab === 'reposts'
@@ -149,11 +198,6 @@ export function ProfileView({
       : profileEffect === 'pulse_ring'
       ? 'bg-gradient-to-br from-[#A020F0] to-[#C084FC] ring-2 ring-[#A020F0]/50 shadow-[0_0_26px_rgba(160,32,240,0.45)]'
       : 'vybe-gradient-bg shadow-[0_0_24px_rgba(160,32,240,0.3)]';
-  const tierLabel = isPremiumActive
-    ? premiumState?.planId === 'vybe_plus_annual'
-      ? 'VYBE+ Annual'
-      : 'VYBE+ Monthly'
-    : 'Member';
 
   const followingMap = new Map<string, string>();
   followedHandles.forEach((h) => {
@@ -187,138 +231,216 @@ export function ProfileView({
     new Set(followerHandles.map((h) => h.trim()).filter(Boolean))
   );
   const myLikesReceived = posts
-    .filter((p) => p.isMine)
+    .filter((p) => isOwnedPost(p))
     .reduce((sum, p) => sum + Math.max(0, Number(p.likes) || 0), 0);
   const displayFollowing = Math.max(user.followingCount || 0, followingList.length);
   const displayFollowers =
     followerList.length > 0 && (!user.followersCount || user.followersCount === '0')
       ? formatNumber(followerList.length)
-      : user.followersCount;
-  const numericLikes = Number(user.likesCount);
+      : user.followersCount || '0';
+  const numericLikes = Number(String(user.likesCount).replace(/[^0-9.]/g, ''));
+  const hasSuffixLikes = /[KMB]/i.test(String(user.likesCount));
   const displayLikes =
-    !Number.isNaN(numericLikes) && myLikesReceived > numericLikes
+    !hasSuffixLikes && !Number.isNaN(numericLikes) && myLikesReceived > numericLikes
       ? formatNumber(myLikesReceived)
-      : user.likesCount;
+      : user.likesCount || formatNumber(myLikesReceived);
+
+  const displayLocation = (user.location || user.country || '').trim();
+  const safeWebsite = toSafeHttpUrl(user.websiteUrl);
+  const safeSocial = toSafeHttpUrl(user.socialLink);
+
+  const primaryTabs: Array<{
+    id: ProfileTab;
+    label: string;
+    count: number;
+    icon: React.ReactNode;
+  }> = [
+    {
+      id: 'posted',
+      label: 'Posts',
+      count: myPosts.length,
+      icon: <Grid3X3 className="w-4 h-4 shrink-0" />,
+    },
+    {
+      id: 'videos',
+      label: 'Videos',
+      count: myVideos.length,
+      icon: <Film className="w-4 h-4 shrink-0" />,
+    },
+    {
+      id: 'reposts',
+      label: 'Reposts',
+      count: repostedPosts.length,
+      icon: <Repeat2 className="w-4 h-4 shrink-0" />,
+    },
+    {
+      id: 'liked',
+      label: 'Likes',
+      count: likedPosts.length,
+      icon: <Heart className="w-4 h-4 shrink-0" />,
+    },
+  ];
 
   return (
-    <section className="w-full h-full overflow-y-auto no-scrollbar bg-obsidian pt-5 pb-24 lg:pb-8 px-4 lg:px-8">
-      <div className="max-w-4xl mx-auto">
-        {/* Top Profile Header */}
-        <div className="flex items-center justify-between gap-2 mb-4">
-          <div className="flex items-center gap-2 min-w-0">
-            <span className="font-display font-extrabold text-base lg:text-lg text-white truncate">
-              {user.name}
-            </span>
-            {user.verified && (
-              <ShieldCheck
-                className="w-4 h-4 text-vybeCyan shrink-0"
-                aria-label="Verified creator"
-              />
-            )}
-            {showPremiumBadge ? (
-              <VybePremiumBadge active={isPremiumActive} showBadge size="xs" />
-            ) : (
-              <span className="text-[11px] font-bold text-zinc-400 shrink-0 inline-flex items-center gap-1 whitespace-nowrap">
-                <span>· {tierLabel}</span>
+    <section className="w-full h-full overflow-y-auto no-scrollbar bg-obsidian pb-24 lg:pb-8">
+      {/* Top Profile Utility Bar */}
+      <header className="sticky top-0 z-20 bg-[#10101B]/95 backdrop-blur-md border-b border-white/8 px-4 lg:px-8 h-13 flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0">
+          <span className="font-display font-extrabold text-base text-white truncate">
+            {user.name}
+          </span>
+          {user.verified && (
+            <ShieldCheck
+              className="w-4 h-4 text-vybeCyan shrink-0"
+              aria-label="Verified creator"
+            />
+          )}
+          {showPremiumBadge && (
+            <VybePremiumBadge active={isPremiumActive} showBadge size="xs" />
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              setProfileViewsOpen(true);
+              if (isPremiumActive && getAuthToken) {
+                void getAuthToken().then(async (token) => {
+                  if (!token) return;
+                  try {
+                    const res = await fetch('/api/creator/analytics?range=daily', {
+                      headers: { Authorization: `Bearer ${token}` },
+                    });
+                    if (!res.ok) return;
+                    const data = (await res.json()) as {
+                      analytics?: {
+                        recentProfileVisitors?: Array<{
+                          id: string;
+                          viewerName: string;
+                          viewerHandle: string;
+                          visitedAt: string;
+                        }>;
+                      };
+                    };
+                    const rows = data.analytics?.recentProfileVisitors ?? [];
+                    setServerProfileVisitors(
+                      rows.map((r) => ({
+                        id: r.id,
+                        name: r.viewerName || r.viewerHandle,
+                        handle: r.viewerHandle,
+                        viewedAt: new Date(r.visitedAt).toLocaleString(),
+                      }))
+                    );
+                  } catch {
+                    // Non-blocking fallback to local viewers
+                  }
+                });
+              }
+            }}
+            aria-label="Profile views"
+            title="Profile views (Footsteps)"
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white/8 hover:bg-white/15 border border-white/10 text-zinc-200 hover:text-vybeCyan transition cursor-pointer shrink-0"
+          >
+            <Footprints className="w-3.5 h-3.5 text-vybeCyan" />
+            {(serverProfileVisitors.length > 0 ? serverProfileVisitors.length : profileViewers.length) > 0 && (
+              <span className="text-[10px] font-mono font-bold tabular-nums">
+                {serverProfileVisitors.length > 0 ? serverProfileVisitors.length : profileViewers.length}
               </span>
             )}
-            <button
-              type="button"
-              onClick={() => {
-                setProfileViewsOpen(true);
-                if (isPremiumActive && getAuthToken) {
-                  void getAuthToken().then(async (token) => {
-                    if (!token) return;
-                    try {
-                      const res = await fetch('/api/creator/analytics?range=daily', {
-                        headers: { Authorization: `Bearer ${token}` },
-                      });
-                      if (!res.ok) return;
-                      const data = (await res.json()) as {
-                        analytics?: {
-                          recentProfileVisitors?: Array<{
-                            id: string;
-                            viewerName: string;
-                            viewerHandle: string;
-                            visitedAt: string;
-                          }>;
-                        };
-                      };
-                      const rows = data.analytics?.recentProfileVisitors ?? [];
-                      setServerProfileVisitors(
-                        rows.map((r) => ({
-                          id: r.id,
-                          name: r.viewerName || r.viewerHandle,
-                          handle: r.viewerHandle,
-                          viewedAt: new Date(r.visitedAt).toLocaleString(),
-                        }))
-                      );
-                    } catch {
-                      // Non-blocking fallback to local viewers
-                    }
-                  });
-                }
-              }}
-              aria-label="Profile views"
-              title="Profile views (Footsteps)"
-              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white/8 hover:bg-white/15 border border-white/10 text-zinc-200 hover:text-vybeCyan transition cursor-pointer shrink-0"
-            >
-              <Footprints className="w-3.5 h-3.5 text-vybeCyan" />
-              {(serverProfileVisitors.length > 0 ? serverProfileVisitors.length : profileViewers.length) > 0 && (
-                <span className="text-[10px] font-mono font-bold tabular-nums">
-                  {serverProfileVisitors.length > 0 ? serverProfileVisitors.length : profileViewers.length}
-                </span>
-              )}
-            </button>
-          </div>
-
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={onOpenEditProfile}
-              className="hidden sm:inline-flex min-h-[38px] px-3.5 py-1.5 rounded-xl glass text-xs font-semibold text-zinc-200 hover:text-white border border-white/10 items-center gap-1.5 cursor-pointer whitespace-nowrap"
-            >
-              <Pencil className="w-3.5 h-3.5" />
-              <span>Edit Profile</span>
-            </button>
-            <button
-              type="button"
-              onClick={onOpenSearch}
-              aria-label="Toggle platform search"
-              title="Search users, #hashtags, communities"
-              className="w-9 h-9 rounded-xl glass border border-white/10 hover:border-vybeCyan/50 flex items-center justify-center text-zinc-200 hover:text-vybeCyan transition cursor-pointer shrink-0"
-            >
-              <Search className="w-4 h-4" />
-            </button>
-            <button
-              type="button"
-              onClick={onOpenHub}
-              aria-label="Open Shop and platform sections menu"
-              title="Shop & All Sections"
-              className="w-9 h-9 rounded-xl glass border border-white/10 hover:border-vybeCyan/50 flex items-center justify-center text-zinc-200 hover:text-vybeCyan transition cursor-pointer shrink-0"
-            >
-              <svg viewBox="0 0 20 20" fill="currentColor" className="w-4 h-4" aria-hidden="true">
-                <rect x="2" y="2" width="7" height="7" rx="1.8" />
-                <rect x="11" y="2" width="7" height="7" rx="1.8" />
-                <rect x="2" y="11" width="7" height="7" rx="1.8" />
-                <rect x="11" y="11" width="7" height="7" rx="1.8" />
-              </svg>
-            </button>
-          </div>
+          </button>
         </div>
 
-        {/* Avatar, Handle, Premium Theme Surface & Bio */}
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={onOpenSearch}
+            aria-label="Toggle platform search"
+            title="Search users, #hashtags, communities"
+            className="w-9 h-9 rounded-xl glass border border-white/10 hover:border-vybeCyan/50 flex items-center justify-center text-zinc-200 hover:text-vybeCyan transition cursor-pointer shrink-0"
+          >
+            <Search className="w-4 h-4" />
+          </button>
+          {onOpenSettings && (
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              aria-label="Open settings"
+              title="Settings & Privacy"
+              className="w-9 h-9 rounded-xl glass border border-white/10 hover:border-vybeCyan/50 flex items-center justify-center text-zinc-200 hover:text-vybeCyan transition cursor-pointer shrink-0"
+            >
+              <Settings className="w-4 h-4" />
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onOpenHub}
+            aria-label="Open Shop and platform sections menu"
+            title="Shop & All Sections"
+            className="w-9 h-9 rounded-xl glass border border-white/10 hover:border-vybeCyan/50 flex items-center justify-center text-zinc-200 hover:text-vybeCyan transition cursor-pointer shrink-0"
+          >
+            <svg viewBox="0 0 20 20" fill="currentColor" className="w-4 h-4" aria-hidden="true">
+              <rect x="2" y="2" width="7" height="7" rx="1.8" />
+              <rect x="11" y="2" width="7" height="7" rx="1.8" />
+              <rect x="2" y="11" width="7" height="7" rx="1.8" />
+              <rect x="11" y="11" width="7" height="7" rx="1.8" />
+            </svg>
+          </button>
+        </div>
+      </header>
+
+      <div className="max-w-4xl mx-auto">
+        {/* Cover Photo Banner */}
         <div
-          className={`flex flex-col items-center text-center mt-2 rounded-2xl border p-5 transition ${activeProfileTheme.bannerClass}`}
+          className={`relative h-36 sm:h-48 w-full overflow-hidden border-b border-white/10 ${
+            user.coverUrl ? 'bg-[#10101B]' : activeProfileTheme.bannerClass
+          }`}
         >
-          <div className="relative w-24 h-24">
+          {user.coverUrl ? (
+            <img
+              src={user.coverUrl}
+              alt={`${user.name} cover`}
+              className="w-full h-full object-cover"
+            />
+          ) : (
+            <div className="w-full h-full bg-[radial-gradient(circle_at_18%_22%,rgba(160,32,240,0.45),transparent_52%),radial-gradient(circle_at_84%_72%,rgba(0,240,255,0.28),transparent_52%),linear-gradient(145deg,#18122B_0%,#10101B_100%)]" />
+          )}
+          <div className="absolute inset-0 bg-gradient-to-t from-[#10101B] via-[#10101B]/25 to-black/20" />
+
+          {onUploadCover ? (
+            <label
+              htmlFor="vybe-profile-cover-input"
+              aria-label="Upload cover photo from phone gallery"
+              className="absolute top-3 right-3 sm:right-5 px-3 py-1.5 rounded-xl bg-black/65 hover:bg-black/85 backdrop-blur-md border border-white/15 text-[11px] font-bold text-white inline-flex items-center gap-1.5 cursor-pointer transition"
+            >
+              <Camera className="w-3.5 h-3.5 text-vybeCyan" />
+              <span>{user.coverUrl ? 'Edit cover' : 'Add cover'}</span>
+              <input
+                id="vybe-profile-cover-input"
+                ref={coverInputRef}
+                type="file"
+                accept="image/*"
+                aria-label="Choose cover photo from phone gallery"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file) {
+                    onUploadCover(file);
+                  }
+                  e.target.value = '';
+                }}
+                className="sr-only"
+              />
+            </label>
+          ) : null}
+        </div>
+
+        {/* Overlapping Profile Identity Section */}
+        <div className="px-4 lg:px-8">
+          <div className="relative -mt-12 sm:-mt-14 flex items-end justify-between gap-3">
             <label
               htmlFor="vybe-profile-avatar-input"
               aria-label="Upload profile photo from phone gallery"
               title="Tap to open phone gallery and upload profile photo"
-              className={`group relative block w-24 h-24 rounded-full p-1 hover:brightness-110 active:scale-95 transition cursor-pointer ${avatarRingClass}`}
+              className={`group relative block w-24 h-24 sm:w-28 sm:h-28 rounded-full p-1 ring-4 ring-[#10101B] hover:brightness-110 active:scale-95 transition cursor-pointer shrink-0 ${avatarRingClass}`}
             >
-              <div className="w-full h-full rounded-full bg-zinc-900 flex items-center justify-center font-display font-extrabold text-2xl text-white overflow-hidden">
+              <div className="w-full h-full rounded-full bg-zinc-900 flex items-center justify-center font-display font-extrabold text-2xl sm:text-3xl text-white overflow-hidden">
                 {user.avatarUrl ? (
                   <img
                     src={user.avatarUrl}
@@ -329,7 +451,7 @@ export function ProfileView({
                   initials
                 )}
               </div>
-              <span className="pointer-events-none absolute bottom-0 right-0 z-10 w-7 h-7 rounded-full bg-vybePurple border-2 border-obsidian flex items-center justify-center text-white shadow-md group-hover:scale-105 transition">
+              <span className="pointer-events-none absolute bottom-0.5 right-0.5 z-10 w-7 h-7 rounded-full bg-vybePurple border-2 border-[#10101B] flex items-center justify-center text-white shadow-md group-hover:scale-105 transition">
                 <Camera className="w-3.5 h-3.5" />
               </span>
               <input
@@ -345,347 +467,391 @@ export function ProfileView({
                   }
                   e.target.value = '';
                 }}
-                className="absolute inset-0 w-full h-full opacity-0 cursor-pointer rounded-full z-20"
+                className="sr-only"
               />
             </label>
+
+            {/* Primary Owner Buttons (Desktop & Tablet aligned right; Mobile compact & clean) */}
+            <div className="flex flex-wrap items-center justify-end gap-2 pb-1">
+              <button
+                type="button"
+                onClick={onOpenEditProfile}
+                className="min-h-[38px] px-4 py-1.5 rounded-xl bg-white/10 hover:bg-white/15 border border-white/15 text-xs font-bold text-white inline-flex items-center gap-1.5 cursor-pointer transition whitespace-nowrap"
+              >
+                <Pencil className="w-3.5 h-3.5 text-vybeCyan" />
+                <span>Edit Profile</span>
+              </button>
+
+              {onOpenFriends && (
+                <button
+                  type="button"
+                  onClick={onOpenFriends}
+                  className="relative min-h-[38px] px-4 py-1.5 rounded-xl vybe-gradient-bg hover:brightness-110 text-xs font-extrabold text-white inline-flex items-center gap-1.5 cursor-pointer transition shadow-md whitespace-nowrap"
+                >
+                  <UserPlus className="w-3.5 h-3.5" />
+                  <span>Add Friends</span>
+                  {pendingFriendRequestsCount > 0 && (
+                    <span className="ml-0.5 px-1.5 py-0.2 rounded-full bg-black/40 text-[10px] font-mono tabular-nums">
+                      {pendingFriendRequestsCount}
+                    </span>
+                  )}
+                </button>
+              )}
+
+              {onShareProfile && (
+                <button
+                  type="button"
+                  onClick={onShareProfile}
+                  aria-label="Share profile"
+                  title="Share profile"
+                  className="w-9 h-9 rounded-xl glass border border-white/10 hover:border-vybeCyan/50 flex items-center justify-center text-zinc-200 hover:text-vybeCyan cursor-pointer transition shrink-0"
+                >
+                  <Share2 className="w-4 h-4" />
+                </button>
+              )}
+            </div>
           </div>
-          <div className="mt-3 flex items-center justify-center gap-2 flex-wrap">
-            <h2 className="font-display font-bold text-base text-white">
-              {user.handle}
-            </h2>
-            {showPremiumBadge && (
-              <VybePremiumBadge active={isPremiumActive} showBadge size="xs" />
+
+          {/* Display Name, Username, Badge, Bio, Location & Links */}
+          <div className="mt-3 space-y-2">
+            <div>
+              <div className="flex items-center gap-2 flex-wrap">
+                <h1 className="font-display font-extrabold text-xl sm:text-2xl text-white">
+                  {user.name}
+                </h1>
+                {user.verified && (
+                  <ShieldCheck
+                    className="w-4.5 h-4.5 text-vybeCyan shrink-0"
+                    aria-label="Verified creator"
+                  />
+                )}
+                {showPremiumBadge && (
+                  <VybePremiumBadge active={isPremiumActive} showBadge size="xs" />
+                )}
+              </div>
+              <div className="text-xs font-bold text-vybeCyan mt-0.5">
+                {user.handle}
+              </div>
+            </div>
+
+            {customTagline && (
+              <div className="text-xs font-semibold text-[#D8B4FE]">
+                {customTagline}
+              </div>
+            )}
+
+            {user.bio && (
+              <p className="text-xs sm:text-[13px] text-zinc-200 max-w-xl leading-relaxed">
+                {user.bio}
+              </p>
+            )}
+
+            {(displayLocation || safeWebsite || safeSocial) && (
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-zinc-400 pt-0.5">
+                {displayLocation && (
+                  <span className="inline-flex items-center gap-1.5 text-zinc-300">
+                    <MapPin className="w-3.5 h-3.5 text-vybePink shrink-0" />
+                    <span>{displayLocation}</span>
+                  </span>
+                )}
+                {safeWebsite && (
+                  <a
+                    href={safeWebsite.href}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 text-vybeCyan hover:text-white underline-offset-2 hover:underline transition"
+                  >
+                    <Globe className="w-3.5 h-3.5 shrink-0" />
+                    <span>{safeWebsite.label}</span>
+                    <ExternalLink className="w-3 h-3 opacity-75 shrink-0" />
+                  </a>
+                )}
+                {safeSocial && (
+                  <a
+                    href={safeSocial.href}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 text-purple-300 hover:text-white underline-offset-2 hover:underline transition"
+                  >
+                    <Link2 className="w-3.5 h-3.5 shrink-0" />
+                    <span>{safeSocial.label}</span>
+                    <ExternalLink className="w-3 h-3 opacity-75 shrink-0" />
+                  </a>
+                )}
+              </div>
+            )}
+
+            {user.interests.length > 0 && (
+              <div className="flex flex-wrap gap-1.5 pt-1">
+                {user.interests.map((interest) => (
+                  <span
+                    key={interest}
+                    className="text-[11px] font-medium text-zinc-300 bg-white/5 border border-white/10 rounded-lg px-2.5 py-0.5"
+                  >
+                    {interest}
+                  </span>
+                ))}
+              </div>
             )}
           </div>
-          {customTagline && (
-            <div className="text-[11px] font-semibold text-[#D8B4FE] mt-1">
-              {customTagline}
-            </div>
-          )}
-          <p className="text-xs text-zinc-300 mt-1.5 max-w-sm leading-relaxed">
-            {user.bio}
-          </p>
-          {user.interests.length > 0 && (
-            <div className="flex flex-wrap justify-center gap-1.5 mt-3">
-              {user.interests.map((interest) => (
-                <span
-                  key={interest}
-                  className="text-[11px] text-zinc-300 bg-card border border-white/10 rounded-lg px-2.5 py-0.5"
-                >
-                  {interest}
-                </span>
-              ))}
-            </div>
-          )}
 
-          {/* Mobile Profile Actions (keeps top-right corner clean for Search + Menu Grid) */}
-          <div className="flex sm:hidden flex-wrap items-center justify-center gap-2 mt-4">
+          {/* Stats Row (Followers / Following / Likes) */}
+          <div className="grid grid-cols-3 gap-2 mt-4 py-2.5 border-y border-white/10">
             <button
               type="button"
-              onClick={onOpenEditProfile}
-              className="min-h-[38px] px-4 py-1.5 rounded-xl glass text-xs font-semibold text-zinc-200 hover:text-white border border-white/10 inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+              onClick={() => setStatsModal('followers')}
+              aria-label={`View Followers (${displayFollowers})`}
+              className="text-center py-1.5 rounded-xl hover:bg-white/6 active:scale-95 transition cursor-pointer"
             >
-              <Pencil className="w-3.5 h-3.5" />
-              <span>Edit Profile</span>
+              <div className="font-display font-extrabold text-base sm:text-lg text-white font-mono tabular-nums">
+                {displayFollowers}
+              </div>
+              <div className="text-[11px] text-zinc-400">Followers</div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setStatsModal('following')}
+              aria-label={`View Following (${displayFollowing})`}
+              className="text-center py-1.5 rounded-xl hover:bg-white/6 active:scale-95 transition cursor-pointer border-x border-white/10"
+            >
+              <div className="font-display font-extrabold text-base sm:text-lg text-white font-mono tabular-nums">
+                {formatNumber(displayFollowing)}
+              </div>
+              <div className="text-[11px] text-zinc-400">Following</div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setStatsModal('likes')}
+              aria-label={`View Likes (${displayLikes})`}
+              className="text-center py-1.5 rounded-xl hover:bg-white/6 active:scale-95 transition cursor-pointer"
+            >
+              <div className="font-display font-extrabold text-base sm:text-lg text-white font-mono tabular-nums">
+                {displayLikes}
+              </div>
+              <div className="text-[11px] text-zinc-400">Likes</div>
             </button>
           </div>
-        </div>
 
-        {/* Stats Row (Following / Followers / Likes) */}
-        <div className="flex items-center justify-center gap-4 sm:gap-7 mt-5 py-2.5 border-y border-white/10">
-          <button
-            type="button"
-            onClick={() => setStatsModal('following')}
-            aria-label={`View Following (${displayFollowing})`}
-            className="text-center px-3 py-1.5 rounded-xl hover:bg-white/6 active:scale-95 transition cursor-pointer"
-          >
-            <div className="font-display font-extrabold text-base text-white font-mono tabular-nums">
-              {formatNumber(displayFollowing)}
-            </div>
-            <div className="text-[11px] text-zinc-400">Following</div>
-          </button>
-          <div className="w-px h-6 bg-white/10" />
-          <button
-            type="button"
-            onClick={() => setStatsModal('followers')}
-            aria-label={`View Followers (${displayFollowers})`}
-            className="text-center px-3 py-1.5 rounded-xl hover:bg-white/6 active:scale-95 transition cursor-pointer"
-          >
-            <div className="font-display font-extrabold text-base text-white font-mono tabular-nums">
-              {displayFollowers}
-            </div>
-            <div className="text-[11px] text-zinc-400">Followers</div>
-          </button>
-          <div className="w-px h-6 bg-white/10" />
-          <button
-            type="button"
-            onClick={() => setStatsModal('likes')}
-            aria-label={`View Likes (${displayLikes})`}
-            className="text-center px-3 py-1.5 rounded-xl hover:bg-white/6 active:scale-95 transition cursor-pointer"
-          >
-            <div className="font-display font-extrabold text-base text-white font-mono tabular-nums">
-              {displayLikes}
-            </div>
-            <div className="text-[11px] text-zinc-400">Likes</div>
-          </button>
-        </div>
-
-        {/* Profile 5-Icon Navigation Bar beneath Following / Followers / Likes */}
-        <div
-          role="tablist"
-          aria-label="Profile content sections"
-          className="flex items-center border-b border-white/10 mt-2"
-        >
-          {/* 1. Posts Vertical Bars Grid + Dropdown Caret */}
-          <button
-            type="button"
-            role="tab"
-            aria-selected={profileTab === 'posted'}
-            aria-label={`Posts (${myPosts.length}) — tap to toggle ${
-              postSort === 'latest' ? 'popular' : 'latest'
-            } sort`}
-            title={`Posts (${myPosts.length}) · Sort: ${
-              postSort === 'latest' ? 'Latest' : 'Most Liked'
-            }`}
-            onClick={() => {
-              if (profileTab === 'posted') {
-                setPostSort((s) => (s === 'latest' ? 'popular' : 'latest'));
-              } else {
-                onSwitchProfileTab('posted');
-              }
-            }}
-            className={`relative flex-1 py-3 flex items-center justify-center gap-1 transition cursor-pointer ${
-              profileTab === 'posted'
-                ? 'text-white'
-                : 'text-zinc-500 hover:text-zinc-300'
-            }`}
-          >
-            <svg
-              aria-hidden="true"
-              viewBox="0 0 20 20"
-              fill="currentColor"
-              className="w-[19px] h-[19px]"
+          {/* Profile Content Tabs: Posts, Videos, Reposts, Likes + Owner Private/Saved */}
+          <div className="flex items-center justify-between gap-2 border-b border-white/10 mt-1">
+            <div
+              role="tablist"
+              aria-label="Profile content sections"
+              className="flex items-center flex-1 overflow-x-auto no-scrollbar"
             >
-              <rect x="2.2" y="2.5" width="2.5" height="6.2" rx="1" />
-              <rect x="8.7" y="2.5" width="2.5" height="6.2" rx="1" />
-              <rect x="15.2" y="2.5" width="2.5" height="6.2" rx="1" />
-              <rect x="2.2" y="11.3" width="2.5" height="6.2" rx="1" />
-              <rect x="8.7" y="11.3" width="2.5" height="6.2" rx="1" />
-              <rect x="15.2" y="11.3" width="2.5" height="6.2" rx="1" />
-            </svg>
-            <svg
-              aria-hidden="true"
-              viewBox="0 0 10 6"
-              fill="currentColor"
-              className={`w-2 h-2 transition-transform ${
-                postSort === 'popular' ? 'rotate-180' : ''
-              }`}
-            >
-              <path d="M1 1l4 4 4-4H1z" />
-            </svg>
-            {profileTab === 'posted' && (
-              <span className="absolute bottom-0 left-1/2 -translate-x-1/2 w-10 h-[2.5px] rounded-full bg-white" />
-            )}
-          </button>
+              {primaryTabs.map((t) => {
+                const active = profileTab === t.id;
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => {
+                      if ((t.id === 'posted' || t.id === 'videos') && active) {
+                        setPostSort((s) => (s === 'latest' ? 'popular' : 'latest'));
+                      } else {
+                        onSwitchProfileTab(t.id);
+                      }
+                    }}
+                    className={`relative flex-1 min-w-[74px] py-3 px-2 flex items-center justify-center gap-1.5 text-xs font-bold whitespace-nowrap transition cursor-pointer ${
+                      active ? 'text-white' : 'text-zinc-500 hover:text-zinc-300'
+                    }`}
+                  >
+                    {t.icon}
+                    <span>{t.label}</span>
+                    {t.count > 0 && (
+                      <span className="text-[10px] font-mono tabular-nums text-zinc-400">
+                        {t.count}
+                      </span>
+                    )}
+                    {active && (
+                      <span className="absolute bottom-0 left-3 right-3 h-[2.5px] rounded-full bg-vybeCyan" />
+                    )}
+                  </button>
+                );
+              })}
 
-          {/* 2. Private Videos (Lock) */}
-          <button
-            type="button"
-            role="tab"
-            aria-selected={profileTab === 'private'}
-            aria-label={`Private videos (${privatePosts.length})`}
-            title={`Private (${privatePosts.length})`}
-            onClick={() => onSwitchProfileTab('private')}
-            className={`relative flex-1 py-3 flex items-center justify-center transition cursor-pointer ${
-              profileTab === 'private'
-                ? 'text-white'
-                : 'text-zinc-500 hover:text-zinc-300'
-            }`}
-          >
-            <Lock className="w-[19px] h-[19px]" />
-            {profileTab === 'private' && (
-              <span className="absolute bottom-0 left-1/2 -translate-x-1/2 w-10 h-[2.5px] rounded-full bg-white" />
-            )}
-          </button>
+              {/* Owner-only Private & Saved quick tabs preserved without clutter */}
+              <button
+                type="button"
+                role="tab"
+                aria-selected={profileTab === 'private'}
+                aria-label={`Private posts (${privatePosts.length})`}
+                title={`Private (${privatePosts.length})`}
+                onClick={() => onSwitchProfileTab('private')}
+                className={`relative px-3 py-3 flex items-center justify-center transition cursor-pointer shrink-0 ${
+                  profileTab === 'private' ? 'text-white' : 'text-zinc-500 hover:text-zinc-300'
+                }`}
+              >
+                <Lock className="w-4 h-4" />
+                {profileTab === 'private' && (
+                  <span className="absolute bottom-0 left-2 right-2 h-[2.5px] rounded-full bg-vybeCyan" />
+                )}
+              </button>
 
-          {/* 3. Reposted Videos (Repeat2) */}
-          <button
-            type="button"
-            role="tab"
-            aria-selected={profileTab === 'reposts'}
-            aria-label={`Reposted videos (${repostedPosts.length})`}
-            title={`Reposts (${repostedPosts.length})`}
-            onClick={() => onSwitchProfileTab('reposts')}
-            className={`relative flex-1 py-3 flex items-center justify-center transition cursor-pointer ${
-              profileTab === 'reposts'
-                ? 'text-white'
-                : 'text-zinc-500 hover:text-zinc-300'
-            }`}
-          >
-            <Repeat2 className="w-[21px] h-[21px]" />
-            {profileTab === 'reposts' && (
-              <span className="absolute bottom-0 left-1/2 -translate-x-1/2 w-10 h-[2.5px] rounded-full bg-white" />
-            )}
-          </button>
-
-          {/* 4. Saved / Bookmarked Videos (Bookmark) */}
-          <button
-            type="button"
-            role="tab"
-            aria-selected={profileTab === 'saved'}
-            aria-label={`Saved videos (${savedPosts.length})`}
-            title={`Saved (${savedPosts.length})`}
-            onClick={() => onSwitchProfileTab('saved')}
-            className={`relative flex-1 py-3 flex items-center justify-center transition cursor-pointer ${
-              profileTab === 'saved'
-                ? 'text-white'
-                : 'text-zinc-500 hover:text-zinc-300'
-            }`}
-          >
-            <Bookmark className="w-[19px] h-[19px]" />
-            {profileTab === 'saved' && (
-              <span className="absolute bottom-0 left-1/2 -translate-x-1/2 w-10 h-[2.5px] rounded-full bg-white" />
-            )}
-          </button>
-
-          {/* 5. Liked Videos (Heart) */}
-          <button
-            type="button"
-            role="tab"
-            aria-selected={profileTab === 'liked'}
-            aria-label={`Liked videos (${likedPosts.length})`}
-            title={`Liked (${likedPosts.length})`}
-            onClick={() => onSwitchProfileTab('liked')}
-            className={`relative flex-1 py-3 flex items-center justify-center transition cursor-pointer ${
-              profileTab === 'liked'
-                ? 'text-white'
-                : 'text-zinc-500 hover:text-zinc-300'
-            }`}
-          >
-            <Heart className="w-[19px] h-[19px]" />
-            {profileTab === 'liked' && (
-              <span className="absolute bottom-0 left-1/2 -translate-x-1/2 w-10 h-[2.5px] rounded-full bg-white" />
-            )}
-          </button>
-        </div>
-
-        {/* Vybes Thumbnail Grid */}
-        {visibleItems.length === 0 ? (
-          <div className="py-12 text-center space-y-1.5">
-            <div className="text-xs font-semibold text-zinc-400">
-              {profileTab === 'private'
-                ? 'Your private Vybes are visible only to you'
-                : profileTab === 'reposts'
-                ? 'No reposted Vybes yet'
-                : profileTab === 'saved'
-                ? 'No saved Vybes yet'
-                : profileTab === 'liked'
-                ? 'No liked Vybes yet'
-                : 'No posted Vybes yet'}
-            </div>
-            <div className="text-[11px] text-zinc-500">
-              {profileTab === 'private'
-                ? 'Drafts or private videos saved only for you appear here.'
-                : profileTab === 'reposts'
-                ? 'Videos you repost from the feed appear here.'
-                : profileTab === 'saved'
-                ? 'Bookmark videos on the feed to keep them here.'
-                : profileTab === 'liked'
-                ? 'Tap or double-tap any video on the feed to like it.'
-                : 'Create your first Vybe to showcase it here.'}
+              <button
+                type="button"
+                role="tab"
+                aria-selected={profileTab === 'saved'}
+                aria-label={`Saved posts (${savedPosts.length})`}
+                title={`Saved (${savedPosts.length})`}
+                onClick={() => onSwitchProfileTab('saved')}
+                className={`relative px-3 py-3 flex items-center justify-center transition cursor-pointer shrink-0 ${
+                  profileTab === 'saved' ? 'text-white' : 'text-zinc-500 hover:text-zinc-300'
+                }`}
+              >
+                <Bookmark className="w-4 h-4" />
+                {profileTab === 'saved' && (
+                  <span className="absolute bottom-0 left-2 right-2 h-[2.5px] rounded-full bg-vybeCyan" />
+                )}
+              </button>
             </div>
           </div>
-        ) : (
-          <div className="grid grid-cols-3 md:grid-cols-4 gap-2 mt-3">
-            {visibleItems.map((post) => {
-              const theme = VIBE_THEMES[post.themeIndex % VIBE_THEMES.length];
-              return (
-                <div
-                  key={post.id}
-                  role="button"
-                  tabIndex={0}
-                  onClick={() => {
-                    if (longPressTriggeredRef.current) {
-                      longPressTriggeredRef.current = false;
-                      return;
-                    }
-                    onJumpToPost(post.id);
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault();
+
+          {/* Media Grid */}
+          {visibleItems.length === 0 ? (
+            <div className="py-14 text-center space-y-1.5">
+              <div className="text-xs font-semibold text-zinc-300">
+                {profileTab === 'videos'
+                  ? 'No videos posted yet'
+                  : profileTab === 'private'
+                  ? 'Your private Vybes are visible only to you'
+                  : profileTab === 'reposts'
+                  ? 'No reposted posts yet'
+                  : profileTab === 'saved'
+                  ? 'No saved posts yet'
+                  : profileTab === 'liked'
+                  ? 'No liked posts yet'
+                  : 'No posts published yet'}
+              </div>
+              <div className="text-[11px] text-zinc-500">
+                {profileTab === 'videos'
+                  ? 'Record or upload a video using Create to showcase it here.'
+                  : profileTab === 'private'
+                  ? 'Drafts or private videos saved only for you appear here.'
+                  : profileTab === 'reposts'
+                  ? 'Posts you repost from the feed appear here.'
+                  : profileTab === 'saved'
+                  ? 'Bookmark posts on the feed to keep them here.'
+                  : profileTab === 'liked'
+                  ? 'Tap the heart or double-tap any post on the feed to like it.'
+                  : 'Create your first post to showcase it on your profile.'}
+              </div>
+            </div>
+          ) : (
+            <div className="grid grid-cols-3 md:grid-cols-4 gap-2 mt-3">
+              {visibleItems.map((post) => {
+                const theme = VIBE_THEMES[post.themeIndex % VIBE_THEMES.length];
+                const canDelete =
+                  isOwnedPost(post) &&
+                  (profileTab === 'posted' ||
+                    profileTab === 'videos' ||
+                    profileTab === 'private');
+                return (
+                  <div
+                    key={post.id}
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => {
+                      if (longPressTriggeredRef.current) {
+                        longPressTriggeredRef.current = false;
+                        return;
+                      }
                       onJumpToPost(post.id);
-                    }
-                  }}
-                  onTouchStart={() => startPostLongPress(post)}
-                  onTouchEnd={cancelPostLongPress}
-                  onTouchMove={cancelPostLongPress}
-                  onTouchCancel={cancelPostLongPress}
-                  onMouseDown={() => startPostLongPress(post)}
-                  onMouseUp={cancelPostLongPress}
-                  onMouseLeave={cancelPostLongPress}
-                  onContextMenu={(e) => {
-                    if (profileTab === 'posted' || profileTab === 'private') {
-                      e.preventDefault();
-                      cancelPostLongPress();
-                      setDeleteTargetPost(post);
-                    }
-                  }}
-                  className="relative aspect-[3/4] rounded-xl overflow-hidden border border-white/10 hover:border-vybeCyan/60 p-2.5 flex flex-col justify-between text-left cursor-pointer group transition select-none"
-                  style={{ background: theme.gradient }}
-                >
-                  {post.mediaUrl &&
-                    (post.mediaType === 'video' ? (
-                      <video
-                        src={post.mediaUrl}
-                        muted
-                        playsInline
-                        preload="metadata"
-                        className="absolute inset-0 w-full h-full object-cover opacity-85 group-hover:scale-105 transition duration-500"
-                      />
-                    ) : (
-                      <img
-                        src={post.mediaUrl}
-                        alt={post.visualTag}
-                        className="absolute inset-0 w-full h-full object-cover opacity-80 group-hover:scale-105 transition duration-500"
-                      />
-                    ))}
-                  <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/20 to-black/35" />
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        onJumpToPost(post.id);
+                      }
+                    }}
+                    onTouchStart={() => startPostLongPress(post)}
+                    onTouchEnd={cancelPostLongPress}
+                    onTouchMove={cancelPostLongPress}
+                    onTouchCancel={cancelPostLongPress}
+                    onMouseDown={() => startPostLongPress(post)}
+                    onMouseUp={cancelPostLongPress}
+                    onMouseLeave={cancelPostLongPress}
+                    onContextMenu={(e) => {
+                      if (canDelete) {
+                        e.preventDefault();
+                        cancelPostLongPress();
+                        setDeleteTargetPost(post);
+                      }
+                    }}
+                    className="relative aspect-[3/4] rounded-xl overflow-hidden border border-white/10 hover:border-vybeCyan/60 p-2.5 flex flex-col justify-between text-left cursor-pointer group transition select-none"
+                    style={{ background: theme.gradient }}
+                  >
+                    {post.mediaUrl &&
+                      (post.mediaType === 'video' ? (
+                        <video
+                          src={post.mediaUrl}
+                          poster={post.posterUrl}
+                          muted
+                          playsInline
+                          preload="metadata"
+                          className="absolute inset-0 w-full h-full object-cover group-hover:scale-105 transition duration-500"
+                        />
+                      ) : (
+                        <img
+                          src={post.mediaUrl}
+                          alt={post.visualTag}
+                          className="absolute inset-0 w-full h-full object-cover group-hover:scale-105 transition duration-500"
+                        />
+                      ))}
+                    <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/15 to-black/25" />
 
-                  <div className="relative z-10 flex items-start justify-between gap-1 w-full">
-                    <span className="text-[10px] font-semibold text-white/90 truncate">
-                      {post.visualTag.split('·')[0].trim()}
-                    </span>
-                    {(profileTab === 'posted' || profileTab === 'private') && (
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setDeleteTargetPost(post);
-                        }}
-                        aria-label={`Delete ${post.caption}`}
-                        title="Delete uploaded content"
-                        className="w-7 h-7 rounded-full bg-black/60 hover:bg-rose-500 border border-white/15 flex items-center justify-center text-white transition cursor-pointer shrink-0"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    )}
-                  </div>
+                    <div className="relative z-10 flex items-start justify-between gap-1 w-full">
+                      <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-white/90 truncate">
+                        {post.mediaType === 'image' ? (
+                          <ImageIcon className="w-3 h-3 text-vybeCyan shrink-0" />
+                        ) : (
+                          <Film className="w-3 h-3 text-vybePink shrink-0" />
+                        )}
+                        <span className="truncate">
+                          {post.visualTag.split('·')[0].trim()}
+                        </span>
+                      </span>
+                      {canDelete && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setDeleteTargetPost(post);
+                          }}
+                          aria-label={`Delete ${post.caption}`}
+                          title="Delete uploaded content"
+                          className="w-7 h-7 rounded-full bg-black/60 hover:bg-rose-500 border border-white/15 flex items-center justify-center text-white transition cursor-pointer shrink-0"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
 
-                  <div className="relative z-10 w-full">
-                    <p className="text-[11px] text-white font-medium line-clamp-2 leading-snug mb-1.5">
-                      {post.caption}
-                    </p>
-                    <div className="text-[11px] font-bold text-vybeCyan flex items-center gap-1 font-mono tabular-nums">
-                      <Play className="w-3 h-3 fill-vybeCyan" />
-                      <span>{formatNumber(post.likes)}</span>
+                    <div className="relative z-10 w-full">
+                      <p className="text-[11px] text-white font-medium line-clamp-2 leading-snug mb-1.5">
+                        {post.caption}
+                      </p>
+                      <div className="flex items-center justify-between text-[11px] font-bold font-mono tabular-nums">
+                        <span className="text-vybeCyan flex items-center gap-1">
+                          <Play className="w-3 h-3 fill-vybeCyan" />
+                          <span>{formatNumber(post.views || post.likes)}</span>
+                        </span>
+                        <span className="text-zinc-300 flex items-center gap-1">
+                          <Heart className="w-3 h-3 text-vybePink fill-vybePink" />
+                          <span>{formatNumber(post.likes)}</span>
+                        </span>
+                      </div>
                     </div>
                   </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
+                );
+              })}
+            </div>
+          )}
+        </div>
       </div>
 
       {/* Delete Uploaded Content Confirmation Modal */}

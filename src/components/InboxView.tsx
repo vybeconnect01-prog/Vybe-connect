@@ -1,18 +1,25 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  AlertCircle,
   ArrowLeft,
   Bell,
   Camera,
   CheckCheck,
   ChevronDown,
   ChevronRight,
+  Download,
   FileText,
+  Film,
   Flag,
+  FolderOpen,
   Image as ImageIcon,
+  Loader2,
   Mic,
   MicOff,
+  Pause,
   Phone,
   PhoneOff,
+  Play,
   Plus,
   Search,
   Send,
@@ -37,25 +44,207 @@ import {
 } from '../types/vybe';
 import { getInitials } from '../utils/formatters';
 import { CREATOR_MEDIA } from '../assets/creatorMedia';
-import { SponsoredPlacementCard } from './SponsoredPlacementCard';
+import {
+  classifyChatAttachment,
+  formatFileSize,
+  uploadMediaWithFallback,
+} from '../lib/mediaUpload';
 import { VybePremiumBadge } from './VybePremiumBadge';
 import { StatusCreator, WhatsAppStatusRow } from './WhatsAppStatusRow';
 
+export interface ChatMessageAttachmentMeta {
+  mediaUrl?: string;
+  mimeType?: string;
+  fileName?: string;
+  fileSize?: number;
+  durationSec?: number;
+  clientRequestId?: string;
+}
+
+interface PendingChatAttachment {
+  id: string;
+  file: File;
+  kind: 'image' | 'video' | 'voice' | 'file';
+  previewUrl: string;
+  fileName: string;
+  fileSize: number;
+  mimeType: string;
+}
+
+interface VoiceNoteDraft {
+  blob: Blob;
+  url: string;
+  mimeType: string;
+  durationSec: number;
+}
+
+function getSafeMediaHref(url?: string): string | null {
+  if (!url || typeof url !== 'string') return null;
+  const trimmed = url.trim();
+  if (
+    trimmed.startsWith('/uploads/') ||
+    trimmed.startsWith('https://') ||
+    trimmed.startsWith('blob:') ||
+    trimmed.startsWith('data:image/') ||
+    trimmed.startsWith('data:audio/') ||
+    trimmed.startsWith('data:video/')
+  ) {
+    return trimmed;
+  }
+  return null;
+}
+
+function formatDurationClock(sec?: number): string {
+  const safe = Math.max(0, Math.round(sec || 0));
+  const m = Math.floor(safe / 60);
+  const s = safe % 60;
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+function VoiceMessagePlayer({
+  mediaUrl,
+  durationSec,
+  fallbackText,
+  isMe,
+}: {
+  mediaUrl?: string;
+  durationSec?: number;
+  fallbackText: string;
+  isMe: boolean;
+}) {
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const [playing, setPlaying] = useState(false);
+  const [elapsed, setElapsed] = useState(0);
+  const [total, setTotal] = useState(durationSec ?? 0);
+  const [audioFailed, setAudioFailed] = useState(false);
+
+  const safeUrl = getSafeMediaHref(mediaUrl);
+
+  useEffect(() => {
+    setTotal(durationSec ?? 0);
+  }, [durationSec]);
+
+  useEffect(() => {
+    const el = audioRef.current;
+    if (!el) return;
+    const onTime = () => setElapsed(el.currentTime || 0);
+    const onMeta = () => {
+      if (Number.isFinite(el.duration) && el.duration > 0) {
+        setTotal(el.duration);
+      }
+    };
+    const onEnd = () => {
+      setPlaying(false);
+      setElapsed(0);
+    };
+    const onErr = () => {
+      setPlaying(false);
+      setAudioFailed(true);
+    };
+    el.addEventListener('timeupdate', onTime);
+    el.addEventListener('loadedmetadata', onMeta);
+    el.addEventListener('ended', onEnd);
+    el.addEventListener('error', onErr);
+    return () => {
+      el.removeEventListener('timeupdate', onTime);
+      el.removeEventListener('loadedmetadata', onMeta);
+      el.removeEventListener('ended', onEnd);
+      el.removeEventListener('error', onErr);
+    };
+  }, [safeUrl]);
+
+  const togglePlay = async () => {
+    const el = audioRef.current;
+    if (!el || !safeUrl) return;
+    try {
+      if (playing) {
+        el.pause();
+        setPlaying(false);
+      } else {
+        await el.play();
+        setPlaying(true);
+      }
+    } catch {
+      setPlaying(false);
+      setAudioFailed(true);
+    }
+  };
+
+  const pct = total > 0 ? Math.min(100, Math.round((elapsed / total) * 100)) : 0;
+
+  if (!safeUrl || audioFailed) {
+    return (
+      <div className="flex items-center gap-2 min-w-[170px]">
+        <div
+          className={`w-7 h-7 rounded-full flex items-center justify-center shrink-0 ${
+            isMe ? 'bg-white/20 text-white' : 'bg-vybePink/20 text-vybePink'
+          }`}
+        >
+          <Mic className="w-3.5 h-3.5" />
+        </div>
+        <div className="min-w-0">
+          <div className="text-xs font-semibold truncate">{fallbackText || 'Voice note'}</div>
+          {durationSec ? (
+            <div className="text-[10px] opacity-80 font-mono tabular-nums">
+              {formatDurationClock(durationSec)}
+            </div>
+          ) : null}
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex items-center gap-2.5 min-w-[195px] max-w-[260px]">
+      <audio ref={audioRef} src={safeUrl} preload="metadata" className="hidden" />
+      <button
+        type="button"
+        onClick={() => void togglePlay()}
+        aria-label={playing ? 'Pause voice note' : 'Play voice note'}
+        className={`w-8 h-8 rounded-full flex items-center justify-center shrink-0 cursor-pointer transition ${
+          isMe
+            ? 'bg-white text-vybePurple hover:scale-105'
+            : 'bg-vybePink text-white hover:brightness-110'
+        }`}
+      >
+        {playing ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5 ml-0.5" />}
+      </button>
+      <div className="flex-1 min-w-0 space-y-1">
+        <div className="h-1.5 w-full rounded-full bg-black/30 overflow-hidden">
+          <div
+            className={`h-full rounded-full transition-all ${
+              isMe ? 'bg-white' : 'bg-vybePink'
+            }`}
+            style={{ width: `${pct}%` }}
+          />
+        </div>
+        <div className="flex items-center justify-between text-[10px] opacity-85 font-mono tabular-nums">
+          <span>{playing ? formatDurationClock(elapsed) : 'Voice note'}</span>
+          <span>{formatDurationClock(total)}</span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 interface InboxViewProps {
   user: UserProfile;
+  uid?: string | null;
   notifications: InboxNotification[];
   threads: DirectMessageThread[];
   giftsVisible?: boolean;
   premiumState?: UserSubscriptionState | null;
   getAuthToken?: () => Promise<string | null>;
+  onShowToast?: (message: string, icon?: string) => void;
   onOpenPremium?: () => void;
   onNavigateSection?: (section: AppSection) => void;
   onMarkAllRead: () => void;
   onSendDirectMessage: (
     threadId: string,
     text: string,
-    messageType: DirectMessageItem['messageType']
-  ) => void;
+    messageType: DirectMessageItem['messageType'],
+    meta?: ChatMessageAttachmentMeta
+  ) => void | Promise<void>;
   onMarkThreadRead: (threadId: string) => void;
   onBlockThread: (threadId: string) => void;
   onDeleteThread: (threadId: string) => void;
@@ -140,11 +329,13 @@ const INITIAL_STATUS_CREATORS: StatusCreator[] = [
 
 export function InboxView({
   user,
+  uid = null,
   notifications,
   threads,
   giftsVisible = false,
   premiumState = null,
   getAuthToken,
+  onShowToast,
   onOpenPremium,
   onNavigateSection,
   onMarkAllRead,
@@ -159,7 +350,6 @@ export function InboxView({
   systemPermission = 'default',
   onSyncSystemNotifications,
 }: InboxViewProps) {
-  const isAdFree = Boolean(premiumState?.entitlements?.adFree);
   const isPremiumActive = Boolean(premiumState?.entitlements?.isActive);
   const showPremiumBadge =
     isPremiumActive && premiumState?.preferences?.showBadge !== false;
@@ -186,6 +376,51 @@ export function InboxView({
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const [activeStatusOnline, setActiveStatusOnline] = useState(true);
   const [replyText, setReplyText] = useState('');
+
+  // Media / Document Picker & Upload State
+  const [attachmentSheetOpen, setAttachmentSheetOpen] = useState(false);
+  const [pendingAttachments, setPendingAttachments] = useState<PendingChatAttachment[]>([]);
+  const pendingAttachmentsRef = useRef<PendingChatAttachment[]>([]);
+  pendingAttachmentsRef.current = pendingAttachments;
+  const [composerError, setComposerError] = useState<string | null>(null);
+  const [uploadingState, setUploadingState] = useState<{
+    active: boolean;
+    progress: number;
+    label: string;
+  }>({ active: false, progress: 0, label: '' });
+  const isSendingRef = useRef(false);
+  const [lightboxImage, setLightboxImage] = useState<{ url: string; caption?: string } | null>(
+    null
+  );
+
+  const mediaLibraryInputRef = useRef<HTMLInputElement | null>(null);
+  const cameraCaptureInputRef = useRef<HTMLInputElement | null>(null);
+  const videoRecordInputRef = useRef<HTMLInputElement | null>(null);
+  const documentPickerInputRef = useRef<HTMLInputElement | null>(null);
+  const messagesEndRef = useRef<HTMLDivElement | null>(null);
+
+  // Voice Note Long-Press Recording & Preview State
+  const [isRecordingVoice, setIsRecordingVoice] = useState(false);
+  const isRecordingVoiceRef = useRef(false);
+  const [recordingSeconds, setRecordingSeconds] = useState(0);
+  const recordingStartMsRef = useRef<number>(0);
+  const recordingTimerRef = useRef<number | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const voiceStreamRef = useRef<MediaStream | null>(null);
+  const voiceChunksRef = useRef<Blob[]>([]);
+  const voiceCancelledRef = useRef(false);
+  const sendHoldTimerRef = useRef<number | null>(null);
+  const sendPressActiveRef = useRef(false);
+  const sendLongPressTriggeredRef = useRef(false);
+  const suppressNextSendClickRef = useRef(false);
+
+  const [voiceDraft, setVoiceDraft] = useState<VoiceNoteDraft | null>(null);
+  const voiceDraftRef = useRef<VoiceNoteDraft | null>(null);
+  voiceDraftRef.current = voiceDraft;
+  const [isPlayingDraft, setIsPlayingDraft] = useState(false);
+  const [draftPlayTime, setDraftPlayTime] = useState(0);
+  const draftAudioRef = useRef<HTMLAudioElement | null>(null);
+
   const [callMenuOpen, setCallMenuOpen] = useState(false);
   const [activeCall, setActiveCall] = useState<{
     mode: 'audio' | 'video';
@@ -214,6 +449,17 @@ export function InboxView({
   useEffect(() => {
     return () => {
       stopCallMedia();
+      if (sendHoldTimerRef.current) window.clearTimeout(sendHoldTimerRef.current);
+      if (recordingTimerRef.current) window.clearInterval(recordingTimerRef.current);
+      if (voiceStreamRef.current) {
+        voiceStreamRef.current.getTracks().forEach((t) => t.stop());
+      }
+      for (const att of pendingAttachmentsRef.current) {
+        if (att.previewUrl.startsWith('blob:')) URL.revokeObjectURL(att.previewUrl);
+      }
+      if (voiceDraftRef.current?.url.startsWith('blob:')) {
+        URL.revokeObjectURL(voiceDraftRef.current.url);
+      }
     };
   }, []);
 
@@ -408,37 +654,403 @@ export function InboxView({
 
   const handleWaveHi = (e: React.MouseEvent, thread: DirectMessageThread) => {
     e.stopPropagation();
-    onSendDirectMessage(
-      thread.id,
-      `👋 Hey ${thread.name.split(' ')[0]}! Excited to connect on VYBE CONNECT.`,
-      'text'
-    );
+    void onSendDirectMessage(thread.id, '👋 Hey!', 'text');
     handleOpenThread(thread.id);
   };
 
-  const handleReplySubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmed = replyText.trim();
-    if (!trimmed || !activeThread) return;
-    onSendDirectMessage(activeThread.id, trimmed, 'text');
-    setReplyText('');
+  useEffect(() => {
+    if (!selectedThreadId) return;
+    const t = window.setTimeout(() => {
+      messagesEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    }, 60);
+    return () => window.clearTimeout(t);
+  }, [selectedThreadId, activeThread?.messages.length]);
+
+  const discardVoiceDraft = () => {
+    if (draftAudioRef.current) {
+      draftAudioRef.current.pause();
+      draftAudioRef.current.currentTime = 0;
+    }
+    setIsPlayingDraft(false);
+    setDraftPlayTime(0);
+    setVoiceDraft((prev) => {
+      if (prev?.url.startsWith('blob:')) URL.revokeObjectURL(prev.url);
+      return null;
+    });
   };
 
-  const handleQuickAttachment = (kind: 'voice' | 'image' | 'file') => {
-    if (!activeThread) return;
-    const labels: Record<'voice' | 'image' | 'file', string> = {
-      voice: 'Voice note (0:14) — Nairobi session audio memo',
-      image: 'Shared studio snapshot.jpg',
-      file: 'Project_Stems_Pack.zip',
+  const clearPendingAttachments = () => {
+    setPendingAttachments((prev) => {
+      for (const item of prev) {
+        if (item.previewUrl.startsWith('blob:')) URL.revokeObjectURL(item.previewUrl);
+      }
+      return [];
+    });
+  };
+
+  const removePendingAttachment = (attId: string) => {
+    setPendingAttachments((prev) => {
+      const target = prev.find((a) => a.id === attId);
+      if (target?.previewUrl.startsWith('blob:')) {
+        URL.revokeObjectURL(target.previewUrl);
+      }
+      return prev.filter((a) => a.id !== attId);
+    });
+  };
+
+  const handleFilesChosen = (files: FileList | null) => {
+    setAttachmentSheetOpen(false);
+    if (!files || files.length === 0) return;
+    setComposerError(null);
+    const nextValid: PendingChatAttachment[] = [];
+    const errors: string[] = [];
+
+    Array.from(files)
+      .slice(0, 10)
+      .forEach((file) => {
+        const validation = classifyChatAttachment(file, file.name);
+        if (!validation.valid) {
+          errors.push(`${file.name}: ${validation.error || 'Unsupported file'}`);
+          return;
+        }
+        nextValid.push({
+          id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          file,
+          kind: validation.kind,
+          previewUrl: URL.createObjectURL(file),
+          fileName: file.name || `vybe_${validation.kind}`,
+          fileSize: file.size,
+          mimeType: file.type || 'application/octet-stream',
+        });
+      });
+
+    if (errors.length > 0) {
+      const errMsg = errors[0];
+      setComposerError(errMsg);
+      onShowToast?.(errMsg, '⚠️');
+    }
+    if (nextValid.length > 0) {
+      setPendingAttachments((prev) => [...prev, ...nextValid].slice(0, 10));
+    }
+  };
+
+  const cleanupRecordingStream = () => {
+    if (recordingTimerRef.current) {
+      window.clearInterval(recordingTimerRef.current);
+      recordingTimerRef.current = null;
+    }
+    if (voiceStreamRef.current) {
+      voiceStreamRef.current.getTracks().forEach((t) => t.stop());
+      voiceStreamRef.current = null;
+    }
+    mediaRecorderRef.current = null;
+    isRecordingVoiceRef.current = false;
+    setIsRecordingVoice(false);
+  };
+
+  const stopVoiceRecording = (cancel = false) => {
+    voiceCancelledRef.current = cancel;
+    const rec = mediaRecorderRef.current;
+    if (rec && rec.state !== 'inactive') {
+      try {
+        rec.stop();
+      } catch {
+        cleanupRecordingStream();
+      }
+    } else {
+      cleanupRecordingStream();
+    }
+  };
+
+  const startVoiceRecording = async () => {
+    if (!activeThread || isRecordingVoiceRef.current || uploadingState.active) return;
+    setComposerError(null);
+    discardVoiceDraft();
+
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.mediaDevices?.getUserMedia ||
+      typeof MediaRecorder === 'undefined'
+    ) {
+      const msg = 'Voice recording is not supported on this browser or device.';
+      setComposerError(msg);
+      onShowToast?.(msg, '🎙️');
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (!sendPressActiveRef.current) {
+        // User released finger while mic permission prompt was pending
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+
+      voiceStreamRef.current = stream;
+      voiceChunksRef.current = [];
+      voiceCancelledRef.current = false;
+
+      const mimeCandidates = [
+        'audio/webm;codecs=opus',
+        'audio/webm',
+        'audio/mp4',
+        'audio/ogg;codecs=opus',
+        'audio/ogg',
+      ];
+      const chosenMime = mimeCandidates.find(
+        (m) => typeof MediaRecorder.isTypeSupported === 'function' && MediaRecorder.isTypeSupported(m)
+      );
+      const recorder = chosenMime
+        ? new MediaRecorder(stream, { mimeType: chosenMime })
+        : new MediaRecorder(stream);
+
+      mediaRecorderRef.current = recorder;
+      recordingStartMsRef.current = Date.now();
+      setRecordingSeconds(0);
+      isRecordingVoiceRef.current = true;
+      setIsRecordingVoice(true);
+
+      recordingTimerRef.current = window.setInterval(() => {
+        const elapsed = Math.floor((Date.now() - recordingStartMsRef.current) / 1000);
+        setRecordingSeconds(elapsed);
+      }, 250);
+
+      recorder.ondataavailable = (ev: BlobEvent) => {
+        if (ev.data && ev.data.size > 0) {
+          voiceChunksRef.current.push(ev.data);
+        }
+      };
+
+      recorder.onerror = () => {
+        cleanupRecordingStream();
+        const errTxt = 'Microphone recording failed. Please try again.';
+        setComposerError(errTxt);
+        onShowToast?.(errTxt, '⚠️');
+      };
+
+      recorder.onstop = () => {
+        const elapsedSec = Math.max(
+          1,
+          Math.round((Date.now() - recordingStartMsRef.current) / 1000)
+        );
+        const chunks = [...voiceChunksRef.current];
+        const mime = recorder.mimeType || chosenMime || 'audio/webm';
+        const cancelled = voiceCancelledRef.current;
+        cleanupRecordingStream();
+
+        if (cancelled) {
+          return;
+        }
+        const blob = new Blob(chunks, { type: mime });
+        if (blob.size <= 0) {
+          const msg = 'Recording was too short. Hold the pink send button while speaking.';
+          setComposerError(msg);
+          onShowToast?.(msg, '🎙️');
+          return;
+        }
+        const previewUrl = URL.createObjectURL(blob);
+        setVoiceDraft({
+          blob,
+          url: previewUrl,
+          mimeType: blob.type || mime,
+          durationSec: elapsedSec,
+        });
+      };
+
+      recorder.start(200);
+    } catch (err) {
+      cleanupRecordingStream();
+      const name = err instanceof DOMException ? err.name : '';
+      const msg =
+        name === 'NotAllowedError' || name === 'PermissionDeniedError'
+          ? 'Microphone permission denied. Allow microphone access to record voice notes.'
+          : name === 'NotFoundError' || name === 'DevicesNotFoundError'
+          ? 'No microphone was found on this device.'
+          : 'Could not access microphone for voice recording.';
+      setComposerError(msg);
+      onShowToast?.(msg, '🎙️');
+    }
+  };
+
+  useEffect(() => {
+    const handleGlobalRelease = () => {
+      if (!sendPressActiveRef.current && !isRecordingVoiceRef.current) return;
+      sendPressActiveRef.current = false;
+      if (sendHoldTimerRef.current) {
+        window.clearTimeout(sendHoldTimerRef.current);
+        sendHoldTimerRef.current = null;
+      }
+      if (isRecordingVoiceRef.current) {
+        suppressNextSendClickRef.current = true;
+        stopVoiceRecording(false);
+      }
     };
-    onSendDirectMessage(activeThread.id, labels[kind], kind);
+    window.addEventListener('pointerup', handleGlobalRelease);
+    window.addEventListener('pointercancel', handleGlobalRelease);
+    return () => {
+      window.removeEventListener('pointerup', handleGlobalRelease);
+      window.removeEventListener('pointercancel', handleGlobalRelease);
+    };
+  }, []);
+
+  const handleSendVoiceDraft = async () => {
+    if (!activeThread || !voiceDraft || isSendingRef.current) return;
+    isSendingRef.current = true;
+    setComposerError(null);
+    setUploadingState({ active: true, progress: 10, label: 'Uploading voice note...' });
+
+    try {
+      const ext = voiceDraft.mimeType.includes('mp4')
+        ? 'm4a'
+        : voiceDraft.mimeType.includes('ogg')
+        ? 'ogg'
+        : 'webm';
+      const uploadName = `voice_note_${Date.now()}.${ext}`;
+      const uploaded = await uploadMediaWithFallback({
+        file: voiceDraft.blob,
+        folder: 'audio',
+        uid,
+        fileName: uploadName,
+        getAuthToken,
+        preferServerUpload: true,
+        throwOnServerError: true,
+        onProgress: (pct) =>
+          setUploadingState({ active: true, progress: pct, label: 'Uploading voice note...' }),
+      });
+
+      await onSendDirectMessage(activeThread.id, 'Voice note', 'voice', {
+        mediaUrl: uploaded.url,
+        mimeType: uploaded.mimeType || voiceDraft.mimeType,
+        fileName: uploaded.fileName || uploadName,
+        fileSize: uploaded.fileSize ?? voiceDraft.blob.size,
+        durationSec: voiceDraft.durationSec,
+      });
+
+      discardVoiceDraft();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Voice note upload failed. Retry?';
+      setComposerError(msg);
+      onShowToast?.(msg, '⚠️');
+    } finally {
+      isSendingRef.current = false;
+      setUploadingState({ active: false, progress: 0, label: '' });
+    }
+  };
+
+  const toggleDraftAudioPlayback = async () => {
+    const el = draftAudioRef.current;
+    if (!el || !voiceDraft) return;
+    try {
+      if (isPlayingDraft) {
+        el.pause();
+        setIsPlayingDraft(false);
+      } else {
+        await el.play();
+        setIsPlayingDraft(true);
+      }
+    } catch {
+      setIsPlayingDraft(false);
+    }
+  };
+
+  const handleReplySubmit = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    if (suppressNextSendClickRef.current) {
+      suppressNextSendClickRef.current = false;
+      return;
+    }
+    if (!activeThread || isSendingRef.current || isRecordingVoiceRef.current) return;
+
+    const trimmed = replyText.trim();
+    const attachmentsToSend = [...pendingAttachments];
+    if (!trimmed && attachmentsToSend.length === 0) return;
+
+    isSendingRef.current = true;
+    setComposerError(null);
+
+    try {
+      if (attachmentsToSend.length > 0) {
+        const failedIds: string[] = [];
+        let captionRemaining = trimmed;
+
+        for (let i = 0; i < attachmentsToSend.length; i += 1) {
+          const item = attachmentsToSend[i];
+          setUploadingState({
+            active: true,
+            progress: 10,
+            label: `Uploading ${i + 1}/${attachmentsToSend.length}: ${item.fileName}`,
+          });
+          try {
+            const folder =
+              item.kind === 'image'
+                ? 'images'
+                : item.kind === 'video'
+                ? 'videos'
+                : item.kind === 'voice'
+                ? 'audio'
+                : 'documents';
+            const uploaded = await uploadMediaWithFallback({
+              file: item.file,
+              folder,
+              uid,
+              fileName: item.fileName,
+              getAuthToken,
+              preferServerUpload: true,
+              throwOnServerError: true,
+              onProgress: (pct) =>
+                setUploadingState({
+                  active: true,
+                  progress: pct,
+                  label: `Uploading ${i + 1}/${attachmentsToSend.length}: ${item.fileName}`,
+                }),
+            });
+
+            const msgText =
+              i === 0 && captionRemaining
+                ? captionRemaining
+                : item.kind === 'file'
+                ? item.fileName
+                : item.kind === 'image'
+                ? '[image]'
+                : item.kind === 'video'
+                ? '[video]'
+                : 'Voice note';
+            if (i === 0) captionRemaining = '';
+
+            await onSendDirectMessage(activeThread.id, msgText, item.kind, {
+              mediaUrl: uploaded.url,
+              mimeType: uploaded.mimeType || item.mimeType,
+              fileName: uploaded.fileName || item.fileName,
+              fileSize: uploaded.fileSize ?? item.fileSize,
+              durationSec: uploaded.durationSec,
+            });
+            removePendingAttachment(item.id);
+          } catch (uploadErr) {
+            failedIds.push(item.id);
+            const reason =
+              uploadErr instanceof Error ? uploadErr.message : `Failed to upload ${item.fileName}`;
+            setComposerError(reason);
+            onShowToast?.(reason, '⚠️');
+          }
+        }
+        if (failedIds.length === 0) {
+          setReplyText('');
+        }
+      } else if (trimmed) {
+        await onSendDirectMessage(activeThread.id, trimmed, 'text');
+        setReplyText('');
+      }
+    } finally {
+      isSendingRef.current = false;
+      setUploadingState({ active: false, progress: 0, label: '' });
+    }
   };
 
   /* 1. ACTIVE CHAT ROOM VIEW */
   if (activeThread) {
     return (
-      <section className="w-full h-full bg-obsidian flex flex-col">
-        <div className="max-w-3xl w-full mx-auto h-full flex flex-col bg-obsidian lg:border-x lg:border-white/10">
+      <section className="w-full h-full min-h-0 bg-obsidian flex flex-col">
+        <div className="max-w-3xl w-full mx-auto h-full min-h-0 flex flex-col bg-obsidian lg:border-x lg:border-white/10">
           {/* Chat Header */}
           <header className="shrink-0 px-4 py-3 bg-surface/90 backdrop-blur-md border-b border-white/10 flex items-center justify-between gap-3">
             <div className="flex items-center gap-3 min-w-0">
@@ -557,7 +1169,7 @@ export function InboxView({
           </header>
 
           {/* Messages Stream */}
-          <div className="flex-1 overflow-y-auto no-scrollbar p-4 space-y-3">
+          <div className="flex-1 min-h-0 overflow-y-auto no-scrollbar p-4 space-y-3">
             {activeThread.messages.length === 0 ? (
               <div className="h-full flex flex-col items-center justify-center text-center py-10">
                 <div className="text-4xl mb-2">👋</div>
@@ -565,105 +1177,630 @@ export function InboxView({
                   Say hi to {activeThread.name}
                 </div>
                 <p className="text-xs text-zinc-400 mt-1 max-w-[240px]">
-                  Start a text, voice note, or media conversation.
+                  Send text, photos, videos, documents, or hold the pink arrow for voice notes.
                 </p>
               </div>
             ) : (
-              activeThread.messages.map((msg) => (
-                <div
-                  key={msg.id}
-                  className={`flex flex-col ${
-                    msg.isMe ? 'items-end' : 'items-start'
-                  }`}
-                >
+              activeThread.messages.map((msg) => {
+                const safeMediaUrl = getSafeMediaHref(msg.mediaUrl);
+                const extBadge = (msg.fileName || msg.text || '')
+                  .split('.')
+                  .pop()
+                  ?.toUpperCase()
+                  .slice(0, 6);
+
+                return (
                   <div
-                    className={`px-3.5 py-2.5 rounded-2xl max-w-[82%] text-xs leading-relaxed ${
-                      msg.isMe
-                        ? 'bg-vybePurple text-white font-semibold shadow-[0_4px_18px_rgba(160,32,240,0.28)]'
-                        : 'bg-card border border-white/10 text-zinc-100'
+                    key={msg.id}
+                    className={`flex flex-col ${
+                      msg.isMe ? 'items-end' : 'items-start'
                     }`}
                   >
-                    {activeThread.isGroup && !msg.isMe && (
-                      <div className="text-[10px] font-bold text-vybeCyan mb-0.5">
-                        {msg.sender}
-                      </div>
-                    )}
-                    <span className="inline-flex items-center gap-1.5">
-                      {msg.messageType === 'voice' && (
-                        <Mic className="w-3.5 h-3.5 shrink-0" />
+                    <div
+                      className={`px-3.5 py-2.5 rounded-2xl max-w-[82%] text-xs leading-relaxed ${
+                        msg.isMe
+                          ? 'bg-vybePurple text-white font-semibold shadow-[0_4px_18px_rgba(160,32,240,0.28)]'
+                          : 'bg-card border border-white/10 text-zinc-100'
+                      }`}
+                    >
+                      {activeThread.isGroup && !msg.isMe && (
+                        <div className="text-[10px] font-bold text-vybeCyan mb-1">
+                          {msg.sender}
+                        </div>
                       )}
-                      {msg.messageType === 'image' && (
-                        <ImageIcon className="w-3.5 h-3.5 shrink-0" />
+
+                      {msg.messageType === 'voice' ? (
+                        <VoiceMessagePlayer
+                          mediaUrl={msg.mediaUrl}
+                          durationSec={msg.durationSec}
+                          fallbackText={msg.text}
+                          isMe={msg.isMe}
+                        />
+                      ) : msg.messageType === 'image' && safeMediaUrl ? (
+                        <div className="space-y-1.5">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setLightboxImage({
+                                url: safeMediaUrl,
+                                caption:
+                                  msg.text && msg.text !== '[image]' ? msg.text : undefined,
+                              })
+                            }
+                            aria-label="View full image"
+                            className="block rounded-xl overflow-hidden bg-black/30 cursor-pointer hover:opacity-95 transition"
+                          >
+                            <img
+                              src={safeMediaUrl}
+                              alt={msg.fileName || 'Shared photo'}
+                              loading="lazy"
+                              className="max-h-64 w-full object-cover rounded-xl"
+                            />
+                          </button>
+                          {msg.text && msg.text !== '[image]' && (
+                            <p className="text-xs leading-snug">{msg.text}</p>
+                          )}
+                        </div>
+                      ) : msg.messageType === 'video' && safeMediaUrl ? (
+                        <div className="space-y-1.5">
+                          <video
+                            src={safeMediaUrl}
+                            controls
+                            playsInline
+                            preload="metadata"
+                            className="rounded-xl max-h-64 w-full bg-black"
+                          />
+                          {msg.text && msg.text !== '[video]' && (
+                            <p className="text-xs leading-snug">{msg.text}</p>
+                          )}
+                        </div>
+                      ) : msg.messageType === 'file' ? (
+                        safeMediaUrl ? (
+                          <div className="space-y-1.5">
+                            <a
+                              href={safeMediaUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              download={msg.fileName || undefined}
+                              className={`flex items-center gap-2.5 p-2 rounded-xl transition ${
+                                msg.isMe
+                                  ? 'bg-black/25 hover:bg-black/35 text-white'
+                                  : 'bg-surface hover:bg-white/10 text-zinc-100'
+                              }`}
+                            >
+                              <div className="w-9 h-9 rounded-lg bg-vybePink/20 text-vybePink flex items-center justify-center shrink-0">
+                                <FileText className="w-4 h-4" />
+                              </div>
+                              <div className="min-w-0 flex-1">
+                                <div className="text-xs font-bold truncate">
+                                  {msg.fileName || msg.text}
+                                </div>
+                                <div className="text-[10px] opacity-80 flex items-center gap-1.5">
+                                  {extBadge && <span>{extBadge}</span>}
+                                  {msg.fileSize ? (
+                                    <span>· {formatFileSize(msg.fileSize)}</span>
+                                  ) : null}
+                                </div>
+                              </div>
+                              <Download className="w-4 h-4 shrink-0 opacity-80" />
+                            </a>
+                            {msg.text &&
+                              msg.fileName &&
+                              msg.text !== msg.fileName && (
+                                <p className="text-xs leading-snug">{msg.text}</p>
+                              )}
+                          </div>
+                        ) : (
+                          <span className="inline-flex items-center gap-1.5">
+                            <FileText className="w-3.5 h-3.5 shrink-0" />
+                            <span>{msg.fileName || msg.text}</span>
+                          </span>
+                        )
+                      ) : (
+                        <span>{msg.text}</span>
                       )}
-                      {msg.messageType === 'file' && (
-                        <FileText className="w-3.5 h-3.5 shrink-0" />
-                      )}
-                      <span>{msg.text}</span>
+                    </div>
+                    <span className="text-[10px] text-zinc-500 mt-1 px-1">
+                      {msg.time}
                     </span>
                   </div>
-                  <span className="text-[10px] text-zinc-500 mt-1 px-1">
-                    {msg.time}
-                  </span>
-                </div>
-              ))
+                );
+              })
             )}
+            <div ref={messagesEndRef} />
           </div>
 
-          {/* Composer Dock */}
+          {/* Composer Dock (Staged Previews / Errors / Recording / Preview / Clean 3-Control Input Row) */}
           <div className="shrink-0 p-3 border-t border-white/10 bg-surface space-y-2 pb-4 lg:pb-3">
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => handleQuickAttachment('voice')}
-                className="px-2.5 py-1 rounded-full bg-card border border-white/10 text-[11px] text-zinc-300 inline-flex items-center gap-1 cursor-pointer"
-              >
-                <Mic className="w-3 h-3 text-vybeCyan" />
-                <span>Voice</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => handleQuickAttachment('image')}
-                className="px-2.5 py-1 rounded-full bg-card border border-white/10 text-[11px] text-zinc-300 inline-flex items-center gap-1 cursor-pointer"
-              >
-                <ImageIcon className="w-3 h-3 text-vybeCyan" />
-                <span>Photo</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => handleQuickAttachment('file')}
-                className="px-2.5 py-1 rounded-full bg-card border border-white/10 text-[11px] text-zinc-300 inline-flex items-center gap-1 cursor-pointer"
-              >
-                <FileText className="w-3 h-3 text-vybeCyan" />
-                <span>File</span>
-              </button>
-            </div>
+            {/* Hidden Native Device / Browser Pickers */}
+            <input
+              ref={mediaLibraryInputRef}
+              type="file"
+              accept="image/*,video/*"
+              multiple
+              className="hidden"
+              onChange={(e) => {
+                handleFilesChosen(e.target.files);
+                e.currentTarget.value = '';
+              }}
+            />
+            <input
+              ref={cameraCaptureInputRef}
+              type="file"
+              accept="image/*"
+              capture="environment"
+              className="hidden"
+              onChange={(e) => {
+                handleFilesChosen(e.target.files);
+                e.currentTarget.value = '';
+              }}
+            />
+            <input
+              ref={videoRecordInputRef}
+              type="file"
+              accept="video/*"
+              capture="environment"
+              className="hidden"
+              onChange={(e) => {
+                handleFilesChosen(e.target.files);
+                e.currentTarget.value = '';
+              }}
+            />
+            <input
+              ref={documentPickerInputRef}
+              type="file"
+              accept=".pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.csv,.zip,application/pdf,text/plain,text/csv,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-powerpoint,application/vnd.openxmlformats-officedocument.presentationml.presentation,application/zip"
+              multiple
+              className="hidden"
+              onChange={(e) => {
+                handleFilesChosen(e.target.files);
+                e.currentTarget.value = '';
+              }}
+            />
 
-            <form onSubmit={handleReplySubmit} className="flex items-center gap-2">
+            {composerError && (
+              <div
+                role="alert"
+                className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-rose-500/15 border border-rose-500/30 text-[11px] text-rose-200"
+              >
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                  <span className="truncate">{composerError}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setComposerError(null)}
+                  aria-label="Dismiss error"
+                  className="text-rose-300 hover:text-white cursor-pointer shrink-0"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+
+            {uploadingState.active && (
+              <div className="px-3 py-2 rounded-xl bg-card border border-white/10 space-y-1.5">
+                <div className="flex items-center justify-between text-[11px] text-zinc-200">
+                  <span className="inline-flex items-center gap-1.5 truncate">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-vybePink shrink-0" />
+                    <span className="truncate">{uploadingState.label}</span>
+                  </span>
+                  <span className="font-mono tabular-nums text-vybeCyan shrink-0">
+                    {uploadingState.progress}%
+                  </span>
+                </div>
+                <div className="h-1.5 w-full rounded-full bg-white/10 overflow-hidden">
+                  <div
+                    className="h-full rounded-full bg-vybePink transition-all"
+                    style={{ width: `${uploadingState.progress}%` }}
+                  />
+                </div>
+              </div>
+            )}
+
+            {/* Selected Media & Document Preview Tray */}
+            {pendingAttachments.length > 0 && (
+              <div className="p-2.5 rounded-2xl bg-card border border-white/10 space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-bold text-zinc-300">
+                    {pendingAttachments.length}{' '}
+                    {pendingAttachments.length === 1 ? 'attachment' : 'attachments'} ready
+                  </span>
+                  <button
+                    type="button"
+                    onClick={clearPendingAttachments}
+                    disabled={uploadingState.active}
+                    className="text-[11px] font-semibold text-zinc-400 hover:text-rose-300 cursor-pointer disabled:opacity-50"
+                  >
+                    Cancel all
+                  </button>
+                </div>
+
+                <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-0.5">
+                  {pendingAttachments.map((att) => (
+                    <div
+                      key={att.id}
+                      className="relative shrink-0 rounded-xl bg-surface border border-white/10 overflow-hidden"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => removePendingAttachment(att.id)}
+                        disabled={uploadingState.active}
+                        aria-label={`Remove ${att.fileName}`}
+                        className="absolute top-1 right-1 z-10 w-5 h-5 rounded-full bg-black/75 text-white flex items-center justify-center hover:bg-rose-500 cursor-pointer transition"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+
+                      {att.kind === 'image' ? (
+                        <img
+                          src={att.previewUrl}
+                          alt={att.fileName}
+                          className="w-16 h-16 object-cover"
+                        />
+                      ) : att.kind === 'video' ? (
+                        <div className="relative w-16 h-16 bg-black">
+                          <video
+                            src={att.previewUrl}
+                            muted
+                            playsInline
+                            className="w-full h-full object-cover opacity-85"
+                          />
+                          <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
+                            <Film className="w-4 h-4 text-white drop-shadow" />
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="w-36 h-16 px-2.5 py-2 flex items-center gap-2 pr-6">
+                          <div className="w-8 h-8 rounded-lg bg-vybePink/15 text-vybePink flex items-center justify-center shrink-0">
+                            <FileText className="w-4 h-4" />
+                          </div>
+                          <div className="min-w-0">
+                            <div className="text-[11px] font-bold text-white truncate">
+                              {att.fileName}
+                            </div>
+                            <div className="text-[10px] text-zinc-400 truncate">
+                              {att.fileName.split('.').pop()?.toUpperCase() || 'FILE'} ·{' '}
+                              {formatFileSize(att.fileSize)}
+                            </div>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Active Voice Recording Live Bar */}
+            {isRecordingVoice && (
+              <div
+                aria-live="polite"
+                className="flex items-center justify-between gap-3 px-3.5 py-2 rounded-2xl bg-vybePink/15 border border-vybePink/40"
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <span className="w-2.5 h-2.5 rounded-full bg-vybePink animate-pulse shrink-0" />
+                  <span className="text-xs font-bold text-white">Recording voice note</span>
+                  <div className="flex items-center gap-0.5 h-4" aria-hidden="true">
+                    {[10, 16, 8, 14, 12, 16, 9].map((h, idx) => (
+                      <span
+                        key={idx}
+                        className="w-0.5 rounded-full bg-vybePink animate-pulse"
+                        style={{
+                          height: `${h}px`,
+                          animationDelay: `${idx * 90}ms`,
+                        }}
+                      />
+                    ))}
+                  </div>
+                  <span className="text-xs font-mono tabular-nums text-vybePink font-bold">
+                    {formatDurationClock(recordingSeconds)}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => stopVoiceRecording(true)}
+                  className="px-2.5 py-1 rounded-full bg-black/40 hover:bg-black/60 text-[11px] font-bold text-zinc-200 cursor-pointer shrink-0"
+                >
+                  Cancel
+                </button>
+              </div>
+            )}
+
+            {/* Voice Note Audio Preview Bar (Requires Explicit Send or Discard) */}
+            {!isRecordingVoice && voiceDraft && (
+              <div className="flex items-center gap-2.5 px-3 py-2 rounded-2xl bg-card border border-vybePink/40">
+                <audio
+                  ref={draftAudioRef}
+                  src={voiceDraft.url}
+                  preload="metadata"
+                  onTimeUpdate={(e) => setDraftPlayTime(e.currentTarget.currentTime || 0)}
+                  onEnded={() => {
+                    setIsPlayingDraft(false);
+                    setDraftPlayTime(0);
+                  }}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  onClick={() => void toggleDraftAudioPlayback()}
+                  aria-label={isPlayingDraft ? 'Pause recording preview' : 'Play recording preview'}
+                  className="w-9 h-9 rounded-full bg-white/10 hover:bg-white/20 text-white flex items-center justify-center cursor-pointer shrink-0"
+                >
+                  {isPlayingDraft ? (
+                    <Pause className="w-4 h-4" />
+                  ) : (
+                    <Play className="w-4 h-4 ml-0.5" />
+                  )}
+                </button>
+
+                <div className="flex-1 min-w-0 space-y-1">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="font-bold text-white truncate">Voice note preview</span>
+                    <span className="font-mono tabular-nums text-zinc-300">
+                      {isPlayingDraft
+                        ? formatDurationClock(draftPlayTime)
+                        : formatDurationClock(voiceDraft.durationSec)}
+                    </span>
+                  </div>
+                  <div className="h-1.5 w-full rounded-full bg-white/10 overflow-hidden">
+                    <div
+                      className="h-full rounded-full bg-vybePink transition-all"
+                      style={{
+                        width: `${
+                          voiceDraft.durationSec > 0
+                            ? Math.min(100, Math.round((draftPlayTime / voiceDraft.durationSec) * 100))
+                            : 0
+                        }%`,
+                      }}
+                    />
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={discardVoiceDraft}
+                  disabled={uploadingState.active}
+                  aria-label="Discard voice note"
+                  title="Discard voice note"
+                  className="w-9 h-9 rounded-full bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 flex items-center justify-center cursor-pointer shrink-0 disabled:opacity-50"
+                >
+                  <Trash2 className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleSendVoiceDraft()}
+                  disabled={uploadingState.active}
+                  aria-label="Send voice note"
+                  title="Send voice note"
+                  className="w-10 h-10 rounded-full bg-vybePink text-white flex items-center justify-center cursor-pointer hover:brightness-110 transition shrink-0 shadow-[0_4px_16px_rgba(255,46,147,0.35)] disabled:opacity-50"
+                >
+                  {uploadingState.active ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Send className="w-4 h-4" />
+                  )}
+                </button>
+              </div>
+            )}
+
+            {/* Final 3-Control Composer: Camera (Left) | Input (Middle) | Pink Send Arrow (Right) */}
+            <form onSubmit={(e) => void handleReplySubmit(e)} className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={onOpenCreate}
-                aria-label="Open camera"
-                className="w-9 h-9 rounded-full bg-card border border-white/10 flex items-center justify-center text-zinc-200 hover:text-vybeCyan cursor-pointer shrink-0"
+                onClick={() => setAttachmentSheetOpen(true)}
+                disabled={uploadingState.active || isRecordingVoice}
+                aria-label="Attach photo, video, camera or document"
+                title="Attach media or document"
+                className="w-10 h-10 rounded-full bg-card border border-white/10 flex items-center justify-center text-zinc-200 hover:text-vybeCyan hover:border-vybeCyan/40 cursor-pointer shrink-0 transition disabled:opacity-50"
               >
-                <Camera className="w-4 h-4" />
+                <Camera className="w-4.5 h-4.5" />
               </button>
+
               <input
                 type="text"
                 value={replyText}
                 onChange={(e) => setReplyText(e.target.value)}
-                placeholder={`Message ${activeThread.name}...`}
-                className="flex-1 bg-card border border-white/10 rounded-full px-4 py-2.5 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-vybeCyan"
+                onFocus={() => {
+                  window.setTimeout(() => {
+                    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+                  }, 220);
+                }}
+                disabled={uploadingState.active}
+                placeholder={
+                  isRecordingVoice
+                    ? 'Release pink arrow to stop...'
+                    : `Message ${activeThread.name}...`
+                }
+                className="flex-1 min-w-0 bg-card border border-white/10 rounded-full px-4 py-2.5 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-vybeCyan"
               />
+
               <button
                 type="submit"
-                aria-label="Send message"
-                className="min-h-[38px] px-4 rounded-full bg-vybePurple text-white font-extrabold text-xs inline-flex items-center gap-1 cursor-pointer hover:brightness-110 transition shrink-0"
+                disabled={uploadingState.active || Boolean(voiceDraft)}
+                aria-label="Send message or hold to record voice note"
+                title="Tap to send · Hold to record voice note"
+                onContextMenu={(e) => e.preventDefault()}
+                onPointerDown={(e) => {
+                  if (e.pointerType === 'mouse' && e.button !== 0) return;
+                  if (uploadingState.active || voiceDraft) return;
+                  sendPressActiveRef.current = true;
+                  sendLongPressTriggeredRef.current = false;
+                  if (sendHoldTimerRef.current) window.clearTimeout(sendHoldTimerRef.current);
+                  sendHoldTimerRef.current = window.setTimeout(() => {
+                    sendLongPressTriggeredRef.current = true;
+                    void startVoiceRecording();
+                  }, 380);
+                }}
+                onPointerUp={() => {
+                  sendPressActiveRef.current = false;
+                  if (sendHoldTimerRef.current) {
+                    window.clearTimeout(sendHoldTimerRef.current);
+                    sendHoldTimerRef.current = null;
+                  }
+                  if (sendLongPressTriggeredRef.current || isRecordingVoiceRef.current) {
+                    suppressNextSendClickRef.current = true;
+                    if (isRecordingVoiceRef.current) {
+                      stopVoiceRecording(false);
+                    }
+                  }
+                }}
+                onPointerCancel={() => {
+                  sendPressActiveRef.current = false;
+                  if (sendHoldTimerRef.current) {
+                    window.clearTimeout(sendHoldTimerRef.current);
+                    sendHoldTimerRef.current = null;
+                  }
+                  if (isRecordingVoiceRef.current) {
+                    suppressNextSendClickRef.current = true;
+                    stopVoiceRecording(false);
+                  }
+                }}
+                className={`w-10 h-10 rounded-full bg-vybePink text-white font-extrabold flex items-center justify-center cursor-pointer hover:brightness-110 active:scale-95 transition shrink-0 select-none touch-none shadow-[0_4px_16px_rgba(255,46,147,0.35)] disabled:opacity-50 ${
+                  isRecordingVoice ? 'ring-4 ring-vybePink/35 scale-105' : ''
+                }`}
               >
-                <Send className="w-3.5 h-3.5" />
+                {uploadingState.active ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Send className="w-4 h-4" />
+                )}
               </button>
             </form>
           </div>
         </div>
+
+        {/* Media & Document Attachment Sheet */}
+        {attachmentSheetOpen && (
+          <div
+            className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-end sm:items-center justify-center p-4"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Choose attachment source"
+            onClick={() => setAttachmentSheetOpen(false)}
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-sm rounded-3xl bg-surface border border-white/15 p-5 shadow-2xl animate-slide-up space-y-4"
+            >
+              <div className="flex items-center justify-between">
+                <div>
+                  <h3 className="font-display font-extrabold text-sm text-white">
+                    Share to {activeThread.name}
+                  </h3>
+                  <p className="text-[11px] text-zinc-400 mt-0.5">
+                    Select photos, videos, camera capture, or documents up to 25 MB
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setAttachmentSheetOpen(false)}
+                  aria-label="Close attachment menu"
+                  className="w-8 h-8 rounded-full bg-white/5 hover:bg-white/15 flex items-center justify-center text-zinc-300 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => mediaLibraryInputRef.current?.click()}
+                  className="p-3.5 rounded-2xl bg-card border border-white/10 hover:border-vybeCyan/50 flex flex-col items-start gap-2 text-left cursor-pointer transition"
+                >
+                  <span className="w-9 h-9 rounded-xl bg-vybeCyan/15 text-vybeCyan flex items-center justify-center">
+                    <ImageIcon className="w-4.5 h-4.5" />
+                  </span>
+                  <div>
+                    <div className="text-xs font-bold text-white">Photos & Videos</div>
+                    <div className="text-[10px] text-zinc-400">Pick from gallery</div>
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => cameraCaptureInputRef.current?.click()}
+                  className="p-3.5 rounded-2xl bg-card border border-white/10 hover:border-vybePink/50 flex flex-col items-start gap-2 text-left cursor-pointer transition"
+                >
+                  <span className="w-9 h-9 rounded-xl bg-vybePink/15 text-vybePink flex items-center justify-center">
+                    <Camera className="w-4.5 h-4.5" />
+                  </span>
+                  <div>
+                    <div className="text-xs font-bold text-white">Take Photo</div>
+                    <div className="text-[10px] text-zinc-400">Capture with camera</div>
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => videoRecordInputRef.current?.click()}
+                  className="p-3.5 rounded-2xl bg-card border border-white/10 hover:border-vybePurple/60 flex flex-col items-start gap-2 text-left cursor-pointer transition"
+                >
+                  <span className="w-9 h-9 rounded-xl bg-vybePurple/20 text-purple-300 flex items-center justify-center">
+                    <Video className="w-4.5 h-4.5" />
+                  </span>
+                  <div>
+                    <div className="text-xs font-bold text-white">Record Video</div>
+                    <div className="text-[10px] text-zinc-400">Capture clip</div>
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => documentPickerInputRef.current?.click()}
+                  className="p-3.5 rounded-2xl bg-card border border-white/10 hover:border-vybeCyan/50 flex flex-col items-start gap-2 text-left cursor-pointer transition"
+                >
+                  <span className="w-9 h-9 rounded-xl bg-white/10 text-zinc-100 flex items-center justify-center">
+                    <FolderOpen className="w-4.5 h-4.5" />
+                  </span>
+                  <div>
+                    <div className="text-xs font-bold text-white">Documents</div>
+                    <div className="text-[10px] text-zinc-400">PDF, Office, TXT, ZIP</div>
+                  </div>
+                </button>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setAttachmentSheetOpen(false)}
+                className="w-full py-2.5 min-h-[40px] rounded-xl bg-white/8 hover:bg-white/15 text-xs font-bold text-zinc-200 cursor-pointer transition"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Image Preview Lightbox */}
+        {lightboxImage && (
+          <div
+            className="fixed inset-0 z-50 bg-black/90 backdrop-blur-md flex flex-col items-center justify-center p-4"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Image preview"
+            onClick={() => setLightboxImage(null)}
+          >
+            <div className="w-full max-w-2xl flex items-center justify-between mb-3">
+              <span className="text-xs text-zinc-300 truncate pr-4">
+                {lightboxImage.caption || 'Photo'}
+              </span>
+              <button
+                type="button"
+                onClick={() => setLightboxImage(null)}
+                aria-label="Close image preview"
+                className="w-9 h-9 rounded-full bg-white/10 hover:bg-white/20 text-white flex items-center justify-center cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <img
+              src={lightboxImage.url}
+              alt={lightboxImage.caption || 'Shared media'}
+              onClick={(e) => e.stopPropagation()}
+              className="max-h-[82vh] max-w-full rounded-2xl object-contain"
+            />
+          </div>
+        )}
 
         {/* Active Audio / Video Call Overlay */}
         {activeCall && (
@@ -1108,17 +2245,6 @@ export function InboxView({
         </>
         )}
 
-        {!isAdFree && (
-          <SponsoredPlacementCard
-            surface="chat"
-            adFree={isAdFree}
-            getAuthToken={getAuthToken}
-            onUpgrade={onOpenPremium}
-            onAction={(a) => onNavigateSection?.(a as AppSection)}
-            className="mx-4 mt-1 mb-2"
-          />
-        )}
-
         {/* Conversations List (Matches Screenshot Rows) */}
         <div className="px-4 mt-1 space-y-1">
           {visibleThreads.length === 0 ? (
@@ -1231,10 +2357,11 @@ export function InboxView({
                       type="button"
                       onClick={(e) => {
                         e.stopPropagation();
-                        onOpenCreate();
+                        handleOpenThread(thread.id);
+                        setAttachmentSheetOpen(true);
                       }}
                       aria-label={`Send photo or video to ${thread.name}`}
-                      title="Open Camera"
+                      title="Attach photo or video"
                       className="w-10 h-10 rounded-full hover:bg-white/10 flex items-center justify-center text-zinc-200 hover:text-vybeCyan transition cursor-pointer"
                     >
                       <Camera className="w-5 h-5" />

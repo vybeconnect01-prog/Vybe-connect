@@ -2,14 +2,15 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Compass,
   Hash,
+  Music2,
   Search,
   ShieldCheck,
   User,
   Users,
   X,
 } from 'lucide-react';
-import { TOP_CREATORS, TRENDING_HASHTAGS } from '../data/seedData';
-import { CommunityItem, MatchCandidate, VybePost } from '../types/vybe';
+import { TOP_CREATORS, TRENDING_HASHTAGS, TRENDING_SOUNDS } from '../data/seedData';
+import { CommunityItem, MatchCandidate, StoredPlatformSound, VybePost } from '../types/vybe';
 
 interface GlobalSearchBarProps {
   open: boolean;
@@ -19,13 +20,17 @@ interface GlobalSearchBarProps {
   posts: VybePost[];
   communities: CommunityItem[];
   candidates: MatchCandidate[];
+  storedSounds?: StoredPlatformSound[];
+  blockedHandles?: string[];
+  onRecordSearchQuery?: (q: string) => void;
   onSelectUser: (handle: string) => void;
   onSelectHashtag: (tag: string) => void;
   onSelectCommunity: (communityId: string) => void;
+  onSelectMusic?: (query: string) => void;
   onOpenDiscover: (query: string) => void;
 }
 
-type SearchFilter = 'all' | 'users' | 'hashtags' | 'communities';
+type SearchFilter = 'all' | 'music' | 'users' | 'hashtags' | 'communities';
 
 interface UnifiedUserItem {
   handle: string;
@@ -49,9 +54,13 @@ export function GlobalSearchBar({
   posts,
   communities,
   candidates,
+  storedSounds = [],
+  blockedHandles = [],
+  onRecordSearchQuery,
   onSelectUser,
   onSelectHashtag,
   onSelectCommunity,
+  onSelectMusic,
   onOpenDiscover,
 }: GlobalSearchBarProps) {
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -73,10 +82,16 @@ export function GlobalSearchBar({
     return () => window.removeEventListener('keydown', onKey);
   }, [open, onClose]);
 
+  const blockedSet = useMemo(
+    () => new Set(blockedHandles.map((h) => h.trim().toLowerCase())),
+    [blockedHandles]
+  );
+
   const allUsers = useMemo<UnifiedUserItem[]>(() => {
     const map = new Map<string, UnifiedUserItem>();
 
     for (const c of TOP_CREATORS) {
+      if (blockedSet.has(c.handle.toLowerCase())) continue;
       map.set(c.handle.toLowerCase(), {
         handle: c.handle,
         name: c.name,
@@ -87,7 +102,7 @@ export function GlobalSearchBar({
     }
 
     for (const m of candidates) {
-      if (m.status === 'blocked') continue;
+      if (m.status === 'blocked' || blockedSet.has(m.handle.toLowerCase())) continue;
       const key = m.handle.toLowerCase();
       if (!map.has(key)) {
         map.set(key, {
@@ -100,7 +115,7 @@ export function GlobalSearchBar({
     }
 
     for (const p of posts) {
-      if (p.status !== 'published') continue;
+      if (p.status !== 'published' || blockedSet.has(p.handle.toLowerCase())) continue;
       const key = p.handle.toLowerCase();
       if (!map.has(key)) {
         map.set(key, {
@@ -114,7 +129,7 @@ export function GlobalSearchBar({
     }
 
     return Array.from(map.values());
-  }, [candidates, posts]);
+  }, [candidates, posts, blockedSet]);
 
   const allHashtags = useMemo<UnifiedHashtagItem[]>(() => {
     const map = new Map<string, UnifiedHashtagItem>();
@@ -171,18 +186,48 @@ export function GlobalSearchBar({
       c.description.toLowerCase().includes(q)
   );
 
+  const matchedMusic = useMemo(() => {
+    const items = [
+      ...storedSounds
+        .filter((s) => s.moderationStatus !== 'removed')
+        .map((s) => ({
+          id: s.id,
+          title: s.title,
+          artist: s.artist || s.uploaderHandle,
+          genre: s.genre || 'Music',
+        })),
+      ...TRENDING_SOUNDS.map((s) => ({
+        id: s.id,
+        title: s.title,
+        artist: s.artist || 'Vybe Creator',
+        genre: s.genre || 'Music',
+      })),
+    ];
+    return items.filter(
+      (m) =>
+        !q ||
+        m.title.toLowerCase().includes(q) ||
+        m.artist.toLowerCase().includes(q) ||
+        m.genre.toLowerCase().includes(q)
+    );
+  }, [storedSounds, q]);
+
+  const showMusic = filter === 'all' || filter === 'music';
   const showUsers = filter === 'all' || filter === 'users';
   const showHashtags = filter === 'all' || filter === 'hashtags';
   const showCommunities = filter === 'all' || filter === 'communities';
 
   const totalVisible =
+    (showMusic ? matchedMusic.length : 0) +
     (showUsers ? matchedUsers.length : 0) +
     (showHashtags ? matchedHashtags.length : 0) +
     (showCommunities ? matchedCommunities.length : 0);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    onOpenDiscover(query.trim());
+    const cleaned = query.trim();
+    if (cleaned) onRecordSearchQuery?.(cleaned);
+    onOpenDiscover(cleaned);
     onClose();
   };
 
@@ -213,7 +258,7 @@ export function GlobalSearchBar({
                 enterKeyHint="search"
                 value={query}
                 onChange={(e) => onQueryChange(e.target.value)}
-                placeholder="Search users, #hashtags, or communities..."
+                placeholder="Search music, users, #hashtags, or communities..."
                 className="w-full bg-[#15151D] border border-white/15 focus:border-vybeCyan rounded-xl py-2.5 pl-10 pr-9 text-xs sm:text-sm text-white placeholder-zinc-500 focus:outline-none transition"
               />
               {query && (
@@ -248,11 +293,12 @@ export function GlobalSearchBar({
             </button>
           </form>
 
-          {/* Category Tabs: All | Users | Hashtags | Communities */}
+          {/* Category Tabs: All | Music | Users | Hashtags | Communities */}
           <div className="flex items-center gap-2 overflow-x-auto no-scrollbar">
             {(
               [
                 { id: 'all', label: 'All' },
+                { id: 'music', label: `Music (${matchedMusic.length})` },
                 { id: 'users', label: `Users (${matchedUsers.length})` },
                 { id: 'hashtags', label: `Hashtags (${matchedHashtags.length})` },
                 {
@@ -280,10 +326,48 @@ export function GlobalSearchBar({
           <div className="max-h-[60vh] overflow-y-auto no-scrollbar divide-y divide-white/8 pt-1">
             {totalVisible === 0 ? (
               <div className="py-8 text-center text-xs text-zinc-400">
-                No users, hashtags, or communities match &ldquo;{query}&rdquo;.
+                No music, users, hashtags, or communities match &ldquo;{query}&rdquo;.
               </div>
             ) : (
               <>
+                {showMusic && matchedMusic.length > 0 && (
+                  <div className="py-2.5 space-y-1.5">
+                    <div className="flex items-center gap-1.5 text-[11px] font-bold text-zinc-400 uppercase tracking-wider px-1">
+                      <Music2 className="w-3.5 h-3.5 text-vybePink" />
+                      <span>Music &amp; Sounds</span>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                      {matchedMusic.slice(0, filter === 'music' ? 12 : 4).map((m) => (
+                        <button
+                          key={m.id}
+                          type="button"
+                          onClick={() => {
+                            if (query.trim()) onRecordSearchQuery?.(query.trim());
+                            if (onSelectMusic) {
+                              onSelectMusic(m.title);
+                            } else {
+                              onOpenDiscover(m.title);
+                            }
+                            onClose();
+                          }}
+                          className="w-full text-left p-2.5 rounded-xl bg-white/[0.03] hover:bg-white/[0.08] border border-white/5 hover:border-vybeCyan/40 flex items-center justify-between gap-2 transition cursor-pointer"
+                        >
+                          <div className="min-w-0">
+                            <div className="text-xs font-bold text-white truncate">
+                              {m.title}
+                            </div>
+                            <div className="text-[11px] text-zinc-400 truncate mt-0.5">
+                              {m.artist}
+                            </div>
+                          </div>
+                          <span className="text-[10px] font-semibold text-vybePink shrink-0">
+                            {m.genre}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
                 {showUsers && matchedUsers.length > 0 && (
                   <div className="py-2.5 space-y-1.5">
                     <div className="flex items-center gap-1.5 text-[11px] font-bold text-zinc-400 uppercase tracking-wider px-1">
@@ -296,6 +380,7 @@ export function GlobalSearchBar({
                           key={u.handle}
                           type="button"
                           onClick={() => {
+                            onRecordSearchQuery?.(u.handle);
                             onSelectUser(u.handle);
                             onClose();
                           }}
@@ -342,6 +427,7 @@ export function GlobalSearchBar({
                             key={h.tag}
                             type="button"
                             onClick={() => {
+                              onRecordSearchQuery?.(h.tag);
                               onSelectHashtag(h.tag);
                               onClose();
                             }}
@@ -378,6 +464,7 @@ export function GlobalSearchBar({
                             key={comm.id}
                             type="button"
                             onClick={() => {
+                              onRecordSearchQuery?.(comm.name);
                               onSelectCommunity(comm.id);
                               onClose();
                             }}
@@ -412,6 +499,7 @@ export function GlobalSearchBar({
             <button
               type="button"
               onClick={() => {
+                if (query.trim()) onRecordSearchQuery?.(query.trim());
                 onOpenDiscover(query.trim());
                 onClose();
               }}

@@ -15,7 +15,11 @@ import {
   where,
 } from 'firebase/firestore';
 import { db } from './firebase';
-import { handleFirestoreError, OperationType } from './firestoreError';
+import {
+  handleFirestoreError,
+  isFirestoreOfflineError,
+  OperationType,
+} from './firestoreError';
 import {
   DEFAULT_ECONOMY_CONFIG,
   roundCurrency4,
@@ -41,6 +45,10 @@ import { getInitials } from '../utils/formatters';
 
 function cleanId(prefix: string): string {
   return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8).replace(/[^a-zA-Z0-9]/g, '')}`;
+}
+
+export function isSeedPostId(videoId: string): boolean {
+  return /^v\d+$/i.test(videoId.trim());
 }
 
 function formatTs(ts: unknown): string {
@@ -185,6 +193,28 @@ export async function ensureUserDocuments(
 
     return { profilePatch, wallet };
   } catch (error) {
+    if (isFirestoreOfflineError(error)) {
+      console.warn(
+        'Firestore offline during user document hydration; using Firebase Auth profile and backend wallet.'
+      );
+      return {
+        profilePatch: {
+          uid,
+          name: displayName,
+          handle: username,
+        },
+        wallet: {
+          purchasedCoins: 0,
+          bonusCoins: 0,
+          giftSpendingVc: 0,
+          bonusSpendingVc: 0,
+          totalEarningsKes: 0,
+          pendingEarningsKes: 0,
+          availableEarningsKes: 0,
+          withdrawnKes: 0,
+        },
+      };
+    }
     handleFirestoreError(error, OperationType.WRITE, `users/${uid}`);
   }
 }
@@ -193,6 +223,7 @@ export async function updatePublicProfileInFirestore(
   uid: string,
   patch: {
     displayName?: string;
+    username?: string;
     bio?: string;
     interests?: string[];
     avatarInitials?: string;
@@ -201,12 +232,65 @@ export async function updatePublicProfileInFirestore(
 ) {
   try {
     const userRef = doc(db, 'users', uid);
+    const cleanedPatch = Object.fromEntries(
+      Object.entries(patch).filter(([, value]) => value !== undefined)
+    );
     await updateDoc(userRef, {
-      ...patch,
+      ...cleanedPatch,
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, `users/${uid}`);
+    if (isFirestoreOfflineError(error)) {
+      console.warn('Firestore offline while updating public profile; kept local/backend profile.');
+      return;
+    }
+    console.warn('Firestore profile update skipped:', error);
+  }
+}
+
+export async function fetchPublicCreatorProfileFromFirestore(uid: string): Promise<{
+  uid: string;
+  handle?: string;
+  name?: string;
+  bio?: string;
+  interests?: string[];
+  avatarInitials?: string;
+  verified?: boolean;
+  followersCount?: number;
+  followingCount?: number;
+  likesCount?: number;
+} | null> {
+  const cleanUid = uid.trim();
+  if (!cleanUid || cleanUid.startsWith('creator-') || cleanUid === 'guest-preview') {
+    return null;
+  }
+  try {
+    const snap = await getDoc(doc(db, 'users', cleanUid));
+    if (!snap.exists()) return null;
+    const data = snap.data();
+    return {
+      uid: cleanUid,
+      handle: typeof data.username === 'string' ? data.username : undefined,
+      name: typeof data.displayName === 'string' ? data.displayName : undefined,
+      bio: typeof data.bio === 'string' ? data.bio : undefined,
+      interests: Array.isArray(data.interests)
+        ? data.interests.map((i) => String(i)).filter(Boolean)
+        : undefined,
+      avatarInitials:
+        typeof data.avatarInitials === 'string' ? data.avatarInitials : undefined,
+      verified: Boolean(data.verified),
+      followersCount:
+        typeof data.followersCount === 'number' ? data.followersCount : undefined,
+      followingCount:
+        typeof data.followingCount === 'number' ? data.followingCount : undefined,
+      likesCount: typeof data.likesCount === 'number' ? data.likesCount : undefined,
+    };
+  } catch (error) {
+    if (isFirestoreOfflineError(error)) {
+      return null;
+    }
+    console.warn('Could not load creator profile from Firestore:', error);
+    return null;
   }
 }
 
@@ -225,6 +309,10 @@ export async function updatePrivatePreferencesInFirestore(
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
+    if (isFirestoreOfflineError(error)) {
+      console.warn('Firestore offline while updating privacy preferences; kept local state.');
+      return;
+    }
     handleFirestoreError(error, OperationType.UPDATE, `users/${uid}/private/info`);
   }
 }
@@ -278,6 +366,7 @@ export async function updateVideoMetricsIfRemote(
   }
 ) {
   const clean = videoId.replace(/[^a-zA-Z0-9_-]/g, '_');
+  if (!clean || isSeedPostId(clean)) return;
   try {
     const ref = doc(db, 'videos', clean);
     const snap = await getDoc(ref);
@@ -287,18 +376,25 @@ export async function updateVideoMetricsIfRemote(
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
+    if (isFirestoreOfflineError(error)) {
+      return;
+    }
     handleFirestoreError(error, OperationType.UPDATE, `videos/${clean}`);
   }
 }
 
 export async function deleteVideoIfRemote(videoId: string) {
   const clean = videoId.replace(/[^a-zA-Z0-9_-]/g, '_');
+  if (!clean || isSeedPostId(clean)) return;
   try {
     const ref = doc(db, 'videos', clean);
     const snap = await getDoc(ref);
     if (!snap.exists()) return;
     await deleteDoc(ref);
   } catch (error) {
+    if (isFirestoreOfflineError(error)) {
+      return;
+    }
     handleFirestoreError(error, OperationType.DELETE, `videos/${clean}`);
   }
 }
@@ -310,6 +406,7 @@ export async function addCommentIfRemoteVideo(
   text: string
 ) {
   const cleanVid = videoId.replace(/[^a-zA-Z0-9_-]/g, '_');
+  if (!cleanVid || isSeedPostId(cleanVid)) return;
   const commentId = cleanId('cmt');
   try {
     const videoRef = doc(db, 'videos', cleanVid);
@@ -323,6 +420,9 @@ export async function addCommentIfRemoteVideo(
       createdAt: serverTimestamp(),
     });
   } catch (error) {
+    if (isFirestoreOfflineError(error)) {
+      return;
+    }
     handleFirestoreError(
       error,
       OperationType.CREATE,
@@ -707,6 +807,10 @@ export async function createCommunityInFirestore(
       createdAt: serverTimestamp(),
     });
   } catch (error) {
+    if (isFirestoreOfflineError(error)) {
+      console.warn('Firestore offline while saving community; kept local state.');
+      return;
+    }
     handleFirestoreError(error, OperationType.CREATE, `communities/${cId}`);
   }
 }
@@ -736,6 +840,10 @@ export async function upsertMatchInFirestore(
       });
     }
   } catch (error) {
+    if (isFirestoreOfflineError(error)) {
+      console.warn('Firestore offline while updating match status.');
+      return;
+    }
     handleFirestoreError(error, OperationType.WRITE, `matches/${mId}`);
   }
 }
@@ -749,17 +857,24 @@ export async function sendMessageToFirestore(params: {
   messageType: NonNullable<DirectMessageItem['messageType']>;
 }) {
   const msgId = cleanId('msg');
+  const firestoreMessageType: 'text' | 'voice' | 'image' | 'file' =
+    params.messageType === 'video' ? 'file' : params.messageType;
+  const safeText = (params.text || `[${params.messageType}]`).trim().slice(0, 1000) || '[message]';
   try {
     await setDoc(doc(db, 'messages', msgId), {
       threadId: params.threadId.slice(0, 128),
       senderUid: params.senderUid,
       senderHandle: params.senderHandle.slice(0, 40),
       recipientHandle: params.recipientHandle.slice(0, 40),
-      text: params.text.slice(0, 1000),
-      messageType: params.messageType,
+      text: safeText,
+      messageType: firestoreMessageType,
       createdAt: serverTimestamp(),
     });
   } catch (error) {
+    if (isFirestoreOfflineError(error)) {
+      console.warn('Firestore offline while mirroring message; server SQLite persistence active.');
+      return;
+    }
     handleFirestoreError(error, OperationType.CREATE, `messages/${msgId}`);
   }
 }
@@ -1033,6 +1148,18 @@ export async function loadUserAccountCollections(
       remoteMatches,
     };
   } catch (error) {
+    if (isFirestoreOfflineError(error)) {
+      console.warn('Firestore offline while loading account collections; continuing with backend data.');
+      return {
+        transactions: [],
+        withdrawals: [],
+        reports: [],
+        tickets: [],
+        remoteVideos: [],
+        remoteCommunities: [],
+        remoteMatches: {},
+      };
+    }
     handleFirestoreError(error, OperationType.LIST, `users/${uid}/collections`);
   }
 }
@@ -1059,6 +1186,10 @@ export function subscribeToUserWallet(
       });
     },
     (error) => {
+      if (isFirestoreOfflineError(error)) {
+        console.warn('Firestore wallet listener offline; backend wallet remains active.');
+        return;
+      }
       handleFirestoreError(error, OperationType.GET, `wallets/${uid}`);
     }
   );
@@ -1121,6 +1252,9 @@ export async function startLiveStreamInFirestore(params: {
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
+    if (isFirestoreOfflineError(error)) {
+      return;
+    }
     handleFirestoreError(error, OperationType.CREATE, `liveStreams/${clean}`);
   }
 }
@@ -1144,6 +1278,9 @@ export async function incrementLiveStreamGiftsIfRemote(
     }
     await updateDoc(ref, patch);
   } catch (error) {
+    if (isFirestoreOfflineError(error)) {
+      return;
+    }
     handleFirestoreError(error, OperationType.UPDATE, `liveStreams/${clean}`);
   }
 }
@@ -1165,6 +1302,9 @@ export async function endLiveStreamInFirestore(
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
+    if (isFirestoreOfflineError(error)) {
+      return;
+    }
     handleFirestoreError(error, OperationType.UPDATE, `liveStreams/${clean}`);
   }
 }

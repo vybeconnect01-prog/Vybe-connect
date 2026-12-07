@@ -8,6 +8,7 @@ export type AppSection =
   | 'communities'
   | 'inbox'
   | 'profile'
+  | 'creator_profile'
   | 'wallet'
   | 'giftstore'
   | 'creator'
@@ -24,7 +25,7 @@ export type AppSection =
   | 'google_search';
 
 export type FeedMode = 'foryou' | 'following' | 'trending' | 'live';
-export type ProfileTab = 'posted' | 'private' | 'reposts' | 'saved' | 'liked';
+export type ProfileTab = 'posted' | 'videos' | 'private' | 'reposts' | 'saved' | 'liked';
 
 export interface VybeComment {
   id: string;
@@ -39,11 +40,17 @@ export interface VybePost {
   authorName: string;
   handle: string;
   avatarInitials: string;
+  authorAvatarUrl?: string;
   verified: boolean;
   followed: boolean;
   isMine: boolean;
   caption: string;
   sound: string;
+  soundId?: string;
+  soundStartSec?: number;
+  soundEndSec?: number;
+  videoVolume?: number;
+  musicVolume?: number;
   category: string;
   hashtags: string[];
   mediaUrl?: string;
@@ -71,16 +78,43 @@ export interface VybePost {
   comments: VybeComment[];
 }
 
+export type SoundModerationStatus = 'active' | 'restricted' | 'removed';
+
 export interface StoredPlatformSound {
   id: string;
   title: string;
   label: string;
+  artist?: string;
+  album?: string;
+  coverUrl?: string;
+  description?: string;
+  genre?: string;
+  tags?: string[];
+  durationSec?: number;
+  allowReuse?: boolean;
+  rightsDeclared?: boolean;
+  playsCount?: number;
+  uniqueListenersCount?: number;
+  savesCount?: number;
+  isSavedByMe?: boolean;
+  moderationStatus?: SoundModerationStatus;
+  copyrightReported?: boolean;
   audioUrl: string;
+  uploaderUid?: string;
   uploaderHandle: string;
   usesCount: number;
   mimeType: string;
   sizeBytes: number;
   createdAt: string;
+}
+
+export interface MusicCreatorDashboardSummary {
+  totalTracks: number;
+  totalPlays: number;
+  totalUniqueListeners: number;
+  totalVideosCreated: number;
+  totalSaves: number;
+  tracks: StoredPlatformSound[];
 }
 
 export interface VibeTheme {
@@ -505,6 +539,28 @@ export interface CreatorSummary {
   engagementRate: string;
 }
 
+export interface CreatorProfileData {
+  uid: string;
+  handle: string;
+  name: string;
+  bio: string;
+  avatarUrl?: string;
+  coverUrl?: string;
+  avatarInitials: string;
+  verified: boolean;
+  city?: string;
+  country?: string;
+  websiteUrl?: string;
+  socialLink?: string;
+  specialty?: string;
+  interests: string[];
+  followersCount: string;
+  followingCount: number;
+  likesCount: string;
+  isFollowed: boolean;
+  posts: VybePost[];
+}
+
 export interface TrendingHashtag {
   tag: string;
   views: string;
@@ -555,7 +611,15 @@ export interface DirectMessageItem {
   text: string;
   time: string;
   isMe: boolean;
-  messageType?: 'text' | 'voice' | 'image' | 'file';
+  messageType?: 'text' | 'voice' | 'image' | 'video' | 'file';
+  mediaUrl?: string;
+  mimeType?: string;
+  fileName?: string;
+  fileSize?: number;
+  durationSec?: number;
+  clientRequestId?: string;
+  uploadStatus?: 'uploading' | 'sent' | 'failed';
+  uploadProgress?: number;
 }
 
 export interface DirectMessageThread {
@@ -1007,7 +1071,7 @@ export interface MonetizationOverview {
 
 export interface ModerationReport {
   id: string;
-  targetType: 'video' | 'user' | 'comment' | 'stream' | 'community';
+  targetType: 'video' | 'user' | 'comment' | 'stream' | 'community' | 'sound';
   targetId: string;
   reason: string;
   status: 'open' | 'reviewed' | 'resolved';
@@ -1030,6 +1094,10 @@ export interface UserProfile {
   handle: string;
   bio: string;
   avatarUrl?: string;
+  coverUrl?: string;
+  location?: string;
+  websiteUrl?: string;
+  socialLink?: string;
   interests: string[];
   language: string;
   country: string;
@@ -1124,3 +1192,214 @@ export interface FriendsOverviewPayload {
   suggestedFriends: FriendUserSummary[];
   peopleYouMayKnow: FriendUserSummary[];
 }
+
+/* ================= PHASE 2: INTELLIGENT DISCOVERY & MATCH ENGINE ================= */
+
+export interface WatchHistoryEntry {
+  id: string;
+  uid: string;
+  postId: string;
+  creatorUid: string;
+  creatorHandle: string;
+  creatorName: string;
+  caption: string;
+  category: string;
+  sound?: string;
+  soundId?: string;
+  mediaUrl?: string;
+  posterUrl?: string;
+  mediaType?: 'image' | 'video';
+  durationSec: number;
+  completed: boolean;
+  watchedAt: string;
+}
+
+export type DiscoveryFeedbackAction =
+  | 'not_interested'
+  | 'hide_creator'
+  | 'skip'
+  | 'block';
+
+export type DiscoveryFeedbackTargetType = 'video' | 'creator' | 'sound' | 'match' | 'topic';
+
+export interface UserContentFeedbackRecord {
+  id: string;
+  uid: string;
+  targetType: DiscoveryFeedbackTargetType;
+  targetId: string;
+  targetHandle: string;
+  action: DiscoveryFeedbackAction;
+  reason?: string;
+  createdAt: string;
+}
+
+export interface DiscoveryPreferencesState {
+  uid: string;
+  preferredTopics: string[];
+  preferredGenres: string[];
+  preferredLanguages: string[];
+  preferredCity: string;
+  discoveryEnabled: boolean;
+  watchHistoryPaused: boolean;
+  showInMatch: boolean;
+  matchGoal: 'all' | 'creators' | 'friends' | 'collab';
+  locationScope: 'global' | 'country' | 'city';
+  resetEpoch: number;
+  searchHistory: string[];
+  updatedAt: string;
+}
+
+export interface DiscoverCreatorCard {
+  uid: string;
+  handle: string;
+  name: string;
+  initials: string;
+  avatarUrl?: string;
+  bio: string;
+  specialty?: string;
+  category?: string;
+  interests: string[];
+  followersCount: number;
+  followersDisplay: string;
+  viewsCount: number;
+  postsCount: number;
+  tracksCount: number;
+  verified: boolean;
+  isFollowed: boolean;
+  isNewCreator: boolean;
+  isMusicCreator: boolean;
+  score: number;
+  reason: string;
+  sections: Array<'trending' | 'new' | 'popular' | 'interests' | 'music' | 'recommended'>;
+}
+
+export interface DiscoverCreatorsResponse {
+  trending: DiscoverCreatorCard[];
+  newCreators: DiscoverCreatorCard[];
+  popular: DiscoverCreatorCard[];
+  byInterests: DiscoverCreatorCard[];
+  musicCreators: DiscoverCreatorCard[];
+  recommended: DiscoverCreatorCard[];
+  totalCount: number;
+}
+
+export interface RankedFeedRecommendation {
+  id: string;
+  score: number;
+  reason: string;
+  interestMatch: boolean;
+  creatorHandle: string;
+}
+
+export interface MatchRecommendationItem {
+  candidate: MatchCandidate;
+  score: number;
+  sharedInterests: string[];
+  sharedCommunitiesCount: number;
+  reason: string;
+  isFollowed: boolean;
+}
+
+export interface MusicRecommendationItem {
+  id: string;
+  score: number;
+  reason: string;
+  genre: string;
+  title: string;
+  artist: string;
+}
+
+export type RecommendationSurface =
+  | 'foryou'
+  | 'discover_creators'
+  | 'match'
+  | 'music'
+  | 'search';
+
+export type RecommendationEventType =
+  | 'impression'
+  | 'click'
+  | 'watch_complete'
+  | 'like'
+  | 'save'
+  | 'follow'
+  | 'connect'
+  | 'not_interested'
+  | 'hide_creator'
+  | 'skip';
+
+export interface AdminDiscoveryAnalytics {
+  generatedAt: string;
+  mostWatchedVideos: Array<{
+    postId: string;
+    caption: string;
+    authorHandle: string;
+    category: string;
+    views: number;
+    likes: number;
+    watchEventsCount: number;
+    totalWatchSec: number;
+    completionsCount: number;
+  }>;
+  trendingTopics: Array<{
+    topic: string;
+    kind: 'category' | 'hashtag';
+    postsCount: number;
+    totalViews: number;
+    totalLikes: number;
+    watchEventsCount: number;
+  }>;
+  trendingCreators: Array<{
+    handle: string;
+    name: string;
+    postsCount: number;
+    followersCount: number;
+    totalViews: number;
+    totalLikes: number;
+    watchSeconds: number;
+  }>;
+  popularMusicTracks: Array<{
+    id: string;
+    title: string;
+    artist: string;
+    genre: string;
+    playsCount: number;
+    uniqueListenersCount: number;
+    savesCount: number;
+    usesCount: number;
+  }>;
+  recommendationEngagement: Array<{
+    surface: string;
+    impressions: number;
+    clicks: number;
+    positiveActions: number;
+    negativeActions: number;
+    ctrPct: number;
+  }>;
+  recommendationPerformance: {
+    totalImpressions: number;
+    totalClicks: number;
+    totalPositiveSignals: number;
+    totalNegativeFeedback: number;
+    overallCtrPct: number;
+    positiveRatePct: number;
+    negativeRatePct: number;
+    activeWatchHistoryUsers: number;
+    totalWatchEntries: number;
+  };
+  contentReportsSummary: {
+    openCount: number;
+    reviewedCount: number;
+    resolvedCount: number;
+    byTargetType: Array<{ targetType: string; count: number }>;
+    recentReports: Array<{
+      id: string;
+      targetType: string;
+      targetId: string;
+      reason: string;
+      status: string;
+      createdAt: string;
+    }>;
+  };
+}
+

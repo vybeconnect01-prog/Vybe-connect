@@ -330,10 +330,40 @@ export function getSqlDb(): DatabaseSync {
       size_bytes INTEGER NOT NULL,
       uploader_uid TEXT NOT NULL,
       uploader_handle TEXT NOT NULL,
-      uses_count INTEGER NOT NULL DEFAULT 1,
+      uses_count INTEGER NOT NULL DEFAULT 0,
+      artist TEXT NOT NULL DEFAULT '',
+      album TEXT NOT NULL DEFAULT '',
+      cover_url TEXT NOT NULL DEFAULT '',
+      description TEXT NOT NULL DEFAULT '',
+      genre TEXT NOT NULL DEFAULT 'Afrobeats',
+      tags_json TEXT NOT NULL DEFAULT '[]',
+      duration_sec REAL NOT NULL DEFAULT 0,
+      allow_reuse INTEGER NOT NULL DEFAULT 1,
+      rights_declared INTEGER NOT NULL DEFAULT 1,
+      plays_count INTEGER NOT NULL DEFAULT 0,
+      unique_listeners_count INTEGER NOT NULL DEFAULT 0,
+      saves_count INTEGER NOT NULL DEFAULT 0,
+      moderation_status TEXT NOT NULL DEFAULT 'active',
+      copyright_reported INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_platform_sounds_created ON platform_sounds(created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS sound_plays (
+      id TEXT PRIMARY KEY,
+      sound_id TEXT NOT NULL,
+      listener_key TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_sound_plays_sound_listener ON sound_plays(sound_id, listener_key);
+
+    CREATE TABLE IF NOT EXISTS sound_saves (
+      sound_id TEXT NOT NULL,
+      uid TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (sound_id, uid)
+    );
+    CREATE INDEX IF NOT EXISTS idx_sound_saves_uid ON sound_saves(uid, created_at DESC);
 
     CREATE TABLE IF NOT EXISTS creator_rewards_claims (
       id TEXT PRIMARY KEY,
@@ -640,6 +670,74 @@ export function getSqlDb(): DatabaseSync {
       created_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_profile_views_target ON profile_views(target_uid, lower(target_handle), created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS watch_history (
+      id TEXT PRIMARY KEY,
+      uid TEXT NOT NULL,
+      post_id TEXT NOT NULL,
+      creator_uid TEXT NOT NULL DEFAULT '',
+      creator_handle TEXT NOT NULL DEFAULT '',
+      creator_name TEXT NOT NULL DEFAULT '',
+      caption TEXT NOT NULL DEFAULT '',
+      category TEXT NOT NULL DEFAULT 'Creators',
+      sound TEXT NOT NULL DEFAULT '',
+      sound_id TEXT,
+      media_url TEXT,
+      poster_url TEXT,
+      media_type TEXT,
+      duration_sec REAL NOT NULL DEFAULT 0,
+      completed INTEGER NOT NULL DEFAULT 0,
+      watched_at TEXT NOT NULL,
+      UNIQUE (uid, post_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_watch_history_uid_watched ON watch_history(uid, watched_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_watch_history_post ON watch_history(post_id, watched_at DESC);
+
+    CREATE TABLE IF NOT EXISTS user_discovery_preferences (
+      uid TEXT PRIMARY KEY,
+      preferred_topics_json TEXT NOT NULL DEFAULT '[]',
+      preferred_genres_json TEXT NOT NULL DEFAULT '[]',
+      preferred_languages_json TEXT NOT NULL DEFAULT '[]',
+      preferred_city TEXT NOT NULL DEFAULT '',
+      discovery_enabled INTEGER NOT NULL DEFAULT 1,
+      watch_history_paused INTEGER NOT NULL DEFAULT 0,
+      show_in_match INTEGER NOT NULL DEFAULT 1,
+      match_goal TEXT NOT NULL DEFAULT 'all',
+      location_scope TEXT NOT NULL DEFAULT 'global',
+      reset_epoch INTEGER NOT NULL DEFAULT 0,
+      search_history_json TEXT NOT NULL DEFAULT '[]',
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS user_content_feedback (
+      id TEXT PRIMARY KEY,
+      uid TEXT NOT NULL,
+      target_type TEXT NOT NULL,
+      target_id TEXT NOT NULL,
+      target_handle TEXT NOT NULL DEFAULT '',
+      action TEXT NOT NULL,
+      reason TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      UNIQUE (uid, target_type, target_id, action)
+    );
+    CREATE INDEX IF NOT EXISTS idx_content_feedback_uid_action ON user_content_feedback(uid, action, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_content_feedback_uid_handle ON user_content_feedback(uid, lower(target_handle));
+
+    CREATE TABLE IF NOT EXISTS recommendation_events (
+      id TEXT PRIMARY KEY,
+      uid TEXT NOT NULL DEFAULT '',
+      surface TEXT NOT NULL,
+      item_type TEXT NOT NULL,
+      item_id TEXT NOT NULL,
+      event_type TEXT NOT NULL,
+      category TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_rec_events_surface_type ON recommendation_events(surface, event_type, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_rec_events_item ON recommendation_events(item_type, item_id);
+
+    CREATE INDEX IF NOT EXISTS idx_social_posts_cat_created ON social_posts(category, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_follows_target_handle ON follows(lower(target_handle));
   `);
 
   // Safe non-destructive column migrations for existing .vybe-data/vybe.sqlite files
@@ -651,6 +749,36 @@ export function getSqlDb(): DatabaseSync {
   ensureColumnExists(db, 'user_accounts', 'kyc_submitted_at', 'TEXT');
   ensureColumnExists(db, 'user_accounts', 'kyc_verified_at', 'TEXT');
   ensureColumnExists(db, 'user_accounts', 'kyc_rejection_reason', 'TEXT');
+  ensureColumnExists(db, 'user_accounts', 'avatar_url', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnExists(db, 'user_accounts', 'cover_url', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnExists(db, 'user_accounts', 'bio', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnExists(db, 'user_accounts', 'location', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnExists(db, 'user_accounts', 'website_url', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnExists(db, 'user_accounts', 'social_link', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnExists(db, 'user_accounts', 'interests_json', "TEXT NOT NULL DEFAULT '[]'");
+  ensureColumnExists(db, 'user_accounts', 'verified', 'INTEGER NOT NULL DEFAULT 0');
+
+  ensureColumnExists(db, 'social_posts', 'author_avatar_url', 'TEXT');
+  ensureColumnExists(db, 'social_posts', 'sound_id', 'TEXT');
+  ensureColumnExists(db, 'social_posts', 'sound_start_sec', 'REAL DEFAULT 0');
+  ensureColumnExists(db, 'social_posts', 'sound_end_sec', 'REAL DEFAULT 0');
+  ensureColumnExists(db, 'social_posts', 'video_volume', 'REAL DEFAULT 1');
+  ensureColumnExists(db, 'social_posts', 'music_volume', 'REAL DEFAULT 0.8');
+
+  ensureColumnExists(db, 'platform_sounds', 'artist', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnExists(db, 'platform_sounds', 'album', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnExists(db, 'platform_sounds', 'cover_url', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnExists(db, 'platform_sounds', 'description', "TEXT NOT NULL DEFAULT ''");
+  ensureColumnExists(db, 'platform_sounds', 'genre', "TEXT NOT NULL DEFAULT 'Afrobeats'");
+  ensureColumnExists(db, 'platform_sounds', 'tags_json', "TEXT NOT NULL DEFAULT '[]'");
+  ensureColumnExists(db, 'platform_sounds', 'duration_sec', 'REAL NOT NULL DEFAULT 0');
+  ensureColumnExists(db, 'platform_sounds', 'allow_reuse', 'INTEGER NOT NULL DEFAULT 1');
+  ensureColumnExists(db, 'platform_sounds', 'rights_declared', 'INTEGER NOT NULL DEFAULT 1');
+  ensureColumnExists(db, 'platform_sounds', 'plays_count', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumnExists(db, 'platform_sounds', 'unique_listeners_count', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumnExists(db, 'platform_sounds', 'saves_count', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumnExists(db, 'platform_sounds', 'moderation_status', "TEXT NOT NULL DEFAULT 'active'");
+  ensureColumnExists(db, 'platform_sounds', 'copyright_reported', 'INTEGER NOT NULL DEFAULT 0');
 
   ensureColumnExists(db, 'payout_receipts', 'fee_kes', 'REAL NOT NULL DEFAULT 0');
   ensureColumnExists(db, 'payout_receipts', 'net_amount_kes', 'REAL NOT NULL DEFAULT 0');
@@ -665,9 +793,21 @@ export function getSqlDb(): DatabaseSync {
   ensureColumnExists(db, 'payout_receipts', 'failure_reason', 'TEXT');
   ensureColumnExists(db, 'payout_receipts', 'updated_at', 'TEXT');
 
+  ensureColumnExists(db, 'direct_messages', 'message_type', "TEXT NOT NULL DEFAULT 'text'");
+  ensureColumnExists(db, 'direct_messages', 'media_url', 'TEXT');
+  ensureColumnExists(db, 'direct_messages', 'mime_type', 'TEXT');
+  ensureColumnExists(db, 'direct_messages', 'file_name', 'TEXT');
+  ensureColumnExists(db, 'direct_messages', 'file_size', 'INTEGER');
+  ensureColumnExists(db, 'direct_messages', 'duration_sec', 'REAL');
+  ensureColumnExists(db, 'direct_messages', 'client_request_id', 'TEXT');
+
   db.exec(`
     CREATE UNIQUE INDEX IF NOT EXISTS idx_payout_uid_req
     ON payout_receipts(uid, client_request_id)
+    WHERE client_request_id IS NOT NULL;
+
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_dm_sender_req
+    ON direct_messages(sender_uid, client_request_id)
     WHERE client_request_id IS NOT NULL;
   `);
 

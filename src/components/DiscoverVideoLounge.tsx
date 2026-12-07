@@ -38,7 +38,6 @@ import {
   MatchCandidate,
   UserSubscriptionState,
 } from '../types/vybe';
-import { SponsoredPlacementCard } from './SponsoredPlacementCard';
 
 export const CALL_RATE_VC_PER_MIN = 5;
 export const DISCOVER_SESSION_COST_VC = CALL_RATE_VC_PER_MIN;
@@ -189,7 +188,6 @@ export function DiscoverVideoLounge({
   const [boostInFlight, setBoostInFlight] = useState<boolean>(false);
   const [boostNotice, setBoostNotice] = useState<string | null>(null);
 
-  const isAdFree = Boolean(premiumState?.entitlements?.adFree);
   const isDiscoverPremium = Boolean(premiumState?.entitlements?.discoverPremium);
   const boostRemaining = premiumState?.boostQuota?.remainingToday ?? (isDiscoverPremium ? 6 : 1);
   const boostLimit = premiumState?.boostQuota?.totalDailyLimit ?? (isDiscoverPremium ? 6 : 1);
@@ -782,18 +780,6 @@ export function DiscoverVideoLounge({
           </button>
         </div>
       </div>
-
-      {!isAdFree && loungeTab === 'video' && (
-        <div className="relative z-20 px-3 pt-2">
-          <SponsoredPlacementCard
-            surface="discover"
-            adFree={isAdFree}
-            getAuthToken={getAuthToken}
-            onUpgrade={onOpenPremium}
-            onAction={(a) => onOpenSection(a as AppSection)}
-          />
-        </div>
-      )}
 
       {/* Middle Area: Left Vertical Tool Dock + Center Stage + Right Matches Counter */}
       {loungeTab === 'video' ? (

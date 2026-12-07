@@ -6,13 +6,31 @@ import {
   signInWithPopup,
   User,
 } from 'firebase/auth';
-import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
+import {
+  doc,
+  type Firestore,
+  getDocFromServer,
+  getFirestore,
+  initializeFirestore,
+} from 'firebase/firestore';
 import { getStorage } from 'firebase/storage';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 const app = initializeApp(firebaseConfig);
 const firestoreDatabaseId = (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId;
-export const db = firestoreDatabaseId ? getFirestore(app, firestoreDatabaseId) : getFirestore(app);
+
+function createResilientFirestore(): Firestore {
+  const settings = { experimentalAutoDetectLongPolling: true };
+  try {
+    return firestoreDatabaseId
+      ? initializeFirestore(app, settings, firestoreDatabaseId)
+      : initializeFirestore(app, settings);
+  } catch {
+    return firestoreDatabaseId ? getFirestore(app, firestoreDatabaseId) : getFirestore(app);
+  }
+}
+
+export const db = createResilientFirestore();
 export const auth = getAuth(app);
 export const storage = getStorage(app);
 
@@ -118,15 +136,31 @@ export async function connectGoogleWorkspace(): Promise<{
   }
 }
 
+let firestoreReachable = true;
+
+export function isFirestoreReachable(): boolean {
+  return firestoreReachable;
+}
+
 export async function testFirestoreConnection(): Promise<boolean> {
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
+    firestoreReachable = true;
     return true;
   } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Firestore client is offline. Please verify Firebase configuration.');
+    const msg = error instanceof Error ? error.message.toLowerCase() : String(error ?? '').toLowerCase();
+    if (
+      msg.includes('client is offline') ||
+      msg.includes('could not reach cloud firestore backend') ||
+      msg.includes('unavailable')
+    ) {
+      firestoreReachable = false;
+      console.warn(
+        'Firestore client is temporarily offline; continuing with local state and backend API sync.'
+      );
       return false;
     }
+    firestoreReachable = true;
     return true;
   }
 }

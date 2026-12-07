@@ -8,6 +8,7 @@ import {
   HeartHandshake,
   Home,
   Inbox,
+  Music2,
   Plus,
   Radio,
   Settings,
@@ -224,6 +225,14 @@ export function DesktopSidebar({
             <Crown className="w-4 h-4 shrink-0 text-[#C084FC]" />
             <span className="flex-1 text-left">VYBE+ Premium</span>
             {premiumActive && <VybePremiumBadge active size="xs" />}
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('sounds')}
+            className={navBtnClass(activeSection === 'sounds')}
+          >
+            <Music2 className="w-4 h-4 shrink-0 text-vybeCyan" />
+            <span>Music</span>
           </button>
           <button
             type="button"

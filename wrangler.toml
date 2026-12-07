@@ -1,0 +1,8 @@
+name = "vybe-connect"
+account_id = "7bc21d43b8c43747715277987d6a909b"
+compatibility_date = "2025-12-01"
+pages_build_output_dir = "dist"
+
+[vars]
+NODE_VERSION = "22"
+BUN_VERSION = "1.4.4"

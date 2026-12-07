@@ -1,19 +1,31 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  BarChart3,
+  Bell,
   Box,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Coins,
+  Compass,
   Crown,
   Download,
+  Eye,
+  FileCheck2,
   FileText,
+  Flag,
   Gift,
   HelpCircle,
+  History,
+  KeyRound,
   Lock,
   LogIn,
   LogOut,
   Mail,
+  Music2,
   Pencil,
+  PlayCircle,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -23,8 +35,13 @@ import {
   ShieldAlert,
   ShieldCheck,
   Sliders,
+  Sparkles,
   Trash2,
+  TrendingUp,
   Upload,
+  UserPlus,
+  Users,
+  Wifi,
 } from 'lucide-react';
 import {
   DEFAULT_ECONOMY_CONFIG,
@@ -45,6 +62,7 @@ import {
 import { COIN_PACKAGES, HELP_FAQS } from '../data/seedData';
 import { uploadMediaWithFallback } from '../lib/mediaUpload';
 import {
+  AdminDiscoveryAnalytics,
   AdminPremiumOverview,
   AdminUserRecord,
   CoinPackage,
@@ -58,6 +76,7 @@ import {
   ModerationReport,
   PremiumPlanConfig,
   ServerPaymentTransactionRecord,
+  StoredPlatformSound,
   SupportTicket,
   UserProfile,
   UserSubscriptionState,
@@ -133,11 +152,21 @@ function withdrawalStatusBadgeClass(status: WithdrawalStatus): string {
 }
 
 /* ================= 1. LEGAL & SAFETY PORTAL VIEW ================= */
-export function LegalPortalView({ embedded = false }: { embedded?: boolean }) {
+export function LegalPortalView({
+  embedded = false,
+  initialDoc = 'terms',
+}: {
+  embedded?: boolean;
+  initialDoc?: 'terms' | 'privacy' | 'guidelines' | 'monetisation';
+}) {
   const [activeDoc, setActiveDoc] = useState<
     'terms' | 'privacy' | 'guidelines' | 'monetisation'
-  >('terms');
+  >(initialDoc);
   const [searchQuery, setSearchQuery] = useState('');
+
+  useEffect(() => {
+    setActiveDoc(initialDoc);
+  }, [initialDoc]);
 
   const q = searchQuery.trim().toLowerCase();
   const filteredTerms = TERMS_AND_CONDITIONS.filter(
@@ -353,6 +382,7 @@ export function LegalPortalView({ embedded = false }: { embedded?: boolean }) {
 /* ================= 2. SETTINGS & UNIFIED HELP & SAFETY VIEWS ================= */
 interface HelpAndSafetyViewProps {
   initialTab?: 'support' | 'legal';
+  initialLegalDoc?: 'terms' | 'privacy' | 'guidelines' | 'monetisation';
   tickets: SupportTicket[];
   onSubmitTicket: (payload: {
     category: string;
@@ -363,6 +393,7 @@ interface HelpAndSafetyViewProps {
 
 export function HelpAndSafetyView({
   initialTab = 'support',
+  initialLegalDoc = 'terms',
   tickets,
   onSubmitTicket,
 }: HelpAndSafetyViewProps) {
@@ -608,12 +639,14 @@ export function HelpAndSafetyView({
           </div>
           </div>
         ) : (
-          <LegalPortalView embedded />
+          <LegalPortalView embedded initialDoc={initialLegalDoc} />
         )}
       </div>
     </section>
   );
 }
+
+export type LegalDocSection = 'terms' | 'privacy' | 'guidelines' | 'monetisation';
 
 interface SettingsAndHelpViewProps {
   mode: 'settings' | 'help';
@@ -628,6 +661,9 @@ interface SettingsAndHelpViewProps {
     paypalConfigured?: boolean;
     googlePlayComingSoon?: boolean;
   } | null;
+  biometricEnabled?: boolean;
+  dataSaverEnabled?: boolean;
+  storageUsageLabel?: string;
   onUpdatePrivacy: (patch: {
     allowMessagesFrom: UserProfile['allowMessagesFrom'];
     profileVisibility: UserProfile['profileVisibility'];
@@ -638,8 +674,21 @@ interface SettingsAndHelpViewProps {
     subject: string;
     message: string;
   }) => void;
-  onOpenLegal: () => void;
+  onOpenLegal: (doc?: LegalDocSection) => void;
   onOpenHelpAndSafety?: () => void;
+  onOpenEditProfile?: () => void;
+  onOpenBiometricSecurity?: () => void;
+  onOpenNotifications?: () => void;
+  onFreeUpSpace?: () => string | void;
+  onToggleDataSaver?: (enabled: boolean) => void;
+  onReportProblem?: () => void;
+  onInviteFriends?: () => void;
+  onOpenWatchHistory?: () => void;
+  onOpenDiscoveryPreferences?: () => void;
+  onClearWatchHistory?: () => void;
+  onResetRecommendations?: () => void;
+  watchHistoryPaused?: boolean;
+  blockedAccountsCount?: number;
   onOpenAuth?: () => void;
   onSignOut?: () => void;
 }
@@ -653,16 +702,41 @@ export function SettingsAndHelpView({
   premiumState = null,
   onOpenPremium,
   gatewayHealth = null,
+  biometricEnabled = false,
+  dataSaverEnabled = false,
+  storageUsageLabel = 'Cached media & preferences',
   onUpdatePrivacy,
   onSubmitTicket,
   onOpenLegal,
   onOpenHelpAndSafety,
+  onOpenEditProfile,
+  onOpenBiometricSecurity,
+  onOpenNotifications,
+  onFreeUpSpace,
+  onToggleDataSaver,
+  onReportProblem,
+  onInviteFriends,
+  onOpenWatchHistory,
+  onOpenDiscoveryPreferences,
+  onClearWatchHistory,
+  onResetRecommendations,
+  watchHistoryPaused = false,
+  blockedAccountsCount = 0,
   onOpenAuth,
   onSignOut,
 }: SettingsAndHelpViewProps) {
   const [allowMessagesFrom, setAllowMessagesFrom] = useState(user.allowMessagesFrom);
   const [profileVisibility, setProfileVisibility] = useState(user.profileVisibility);
   const [language, setLanguage] = useState(user.language);
+  const [privacyOpen, setPrivacyOpen] = useState(false);
+  const [securityOpen, setSecurityOpen] = useState(false);
+  const [freedLabel, setFreedLabel] = useState<string | null>(null);
+
+  useEffect(() => {
+    setAllowMessagesFrom(user.allowMessagesFrom);
+    setProfileVisibility(user.profileVisibility);
+    setLanguage(user.language);
+  }, [user.allowMessagesFrom, user.profileVisibility, user.language]);
 
   if (mode === 'help') {
     return (
@@ -677,258 +751,613 @@ export function SettingsAndHelpView({
   const handleSaveSettings = (e: React.FormEvent) => {
     e.preventDefault();
     onUpdatePrivacy({ allowMessagesFrom, profileVisibility, language });
+    setPrivacyOpen(false);
+  };
+
+  const handleClearCache = () => {
+    const res = onFreeUpSpace?.();
+    if (typeof res === 'string' && res.trim()) {
+      setFreedLabel(res);
+    } else {
+      setFreedLabel('Cache cleared');
+    }
   };
 
   return (
     <section className="w-full h-full overflow-y-auto no-scrollbar bg-obsidian pt-5 pb-24 lg:pb-8 px-4 lg:px-8">
-      <div className="max-w-4xl mx-auto space-y-6">
-        <div className="flex flex-wrap items-center justify-between gap-3">
+      <div className="max-w-2xl mx-auto space-y-5">
+        <div className="flex items-center justify-between gap-3">
           <div>
             <h1 className="font-display font-extrabold text-xl lg:text-2xl text-white flex items-center gap-2">
               <Settings className="w-5 h-5 text-vybeCyan" />
               <span>Settings</span>
             </h1>
             <p className="text-xs text-zinc-400 mt-0.5">
-              Privacy, messaging permissions, profile visibility, and language preferences
+              Account, privacy, policies, data usage, and quick actions
             </p>
           </div>
-          <button
-            type="button"
-            onClick={onOpenHelpAndSafety || onOpenLegal}
-            className="px-3.5 py-2 min-h-[38px] rounded-xl bg-card border border-white/10 hover:border-vybeCyan/50 text-xs font-semibold text-vybeCyan inline-flex items-center gap-1.5 cursor-pointer transition"
-          >
-            <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
-            <span>Help &amp; Safety</span>
-          </button>
-        </div>
-
-        {/* Privacy & Account Settings */}
-        <form
-          onSubmit={handleSaveSettings}
-          className="bg-card border border-white/10 rounded-2xl p-5 space-y-4"
-        >
-          <h2 className="font-display font-bold text-sm text-white">
-            Privacy, Messaging &amp; Language Controls
-          </h2>
-
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-            <div>
-              <label
-                htmlFor="msg-privacy"
-                className="block text-xs font-semibold text-zinc-400 mb-1.5"
-              >
-                Who can message me
-              </label>
-              <select
-                id="msg-privacy"
-                value={allowMessagesFrom}
-                onChange={(e) =>
-                  setAllowMessagesFrom(
-                    e.target.value as UserProfile['allowMessagesFrom']
-                  )
-                }
-                className="w-full bg-surface border border-white/10 rounded-xl px-3 py-2.5 text-xs text-white focus:outline-none focus:border-vybeCyan"
-              >
-                <option value="everyone">Everyone (18+ Verified)</option>
-                <option value="followers">Followers Only</option>
-                <option value="nobody">Nobody</option>
-              </select>
-            </div>
-
-            <div>
-              <label
-                htmlFor="profile-vis"
-                className="block text-xs font-semibold text-zinc-400 mb-1.5"
-              >
-                Profile Visibility
-              </label>
-              <select
-                id="profile-vis"
-                value={profileVisibility}
-                onChange={(e) =>
-                  setProfileVisibility(
-                    e.target.value as UserProfile['profileVisibility']
-                  )
-                }
-                className="w-full bg-surface border border-white/10 rounded-xl px-3 py-2.5 text-xs text-white focus:outline-none focus:border-vybeCyan"
-              >
-                <option value="public">Public Creator Profile</option>
-                <option value="followers">Followers Only</option>
-              </select>
-            </div>
-
-            <div>
-              <label
-                htmlFor="lang-pref"
-                className="block text-xs font-semibold text-zinc-400 mb-1.5"
-              >
-                Preferred Language
-              </label>
-              <input
-                id="lang-pref"
-                type="text"
-                value={language}
-                onChange={(e) => setLanguage(e.target.value)}
-                className="w-full bg-surface border border-white/10 rounded-xl px-3 py-2.5 text-xs text-white focus:outline-none focus:border-vybeCyan"
+          {isAuthenticated && (
+            <div className="hidden sm:flex items-center gap-2 px-3 py-1.5 rounded-full bg-white/5 border border-white/10 text-[11px] text-zinc-300">
+              <span className="font-semibold text-white truncate max-w-[140px]">
+                {user.handle}
+              </span>
+              <VybePremiumBadge
+                active={Boolean(premiumState?.entitlements?.isActive)}
+                showBadge={Boolean(premiumState?.entitlements?.isActive)}
+                size="xs"
               />
             </div>
-          </div>
+          )}
+        </div>
 
-          <button
-            type="submit"
-            className="px-5 py-2.5 min-h-[42px] rounded-xl bg-vybePurple text-white font-extrabold text-xs cursor-pointer hover:brightness-110 transition"
-          >
-            Save Privacy Settings
-          </button>
-        </form>
-
-        {/* VYBE+ Membership & Payment Gateways Status */}
-        <div className="bg-[#121218] border border-[#A020F0]/35 rounded-2xl p-5 space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <div className="flex items-center gap-2 flex-wrap">
-                <Crown className="w-4 h-4 text-[#C084FC]" />
-                <h2 className="font-display font-bold text-sm text-white">
-                  VYBE+ Membership &amp; Payment Settings
-                </h2>
-                <VybePremiumBadge
-                  active={Boolean(premiumState?.entitlements?.isActive)}
-                  showBadge={Boolean(premiumState?.entitlements?.isActive)}
-                  size="xs"
-                />
+        {/* SECTION 1: ACCOUNT */}
+        <div className="space-y-2">
+          <h2 className="px-1 text-[11px] font-extrabold tracking-widest uppercase text-zinc-400">
+            Account
+          </h2>
+          <div className="bg-card border border-white/10 rounded-2xl overflow-hidden divide-y divide-white/8">
+            <button
+              type="button"
+              onClick={() => onOpenEditProfile?.()}
+              className="w-full px-4 py-3.5 min-h-[54px] flex items-center justify-between gap-3 hover:bg-white/[0.03] transition cursor-pointer text-left"
+            >
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-9 h-9 rounded-xl bg-vybePurple/15 border border-vybePurple/30 flex items-center justify-center shrink-0">
+                  <Pencil className="w-4 h-4 text-vybePurple" />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-xs font-bold text-white">Edit Profile</div>
+                  <div className="text-[11px] text-zinc-400 truncate">
+                    {user.name} · {user.handle}
+                  </div>
+                </div>
               </div>
-              <p className="text-xs text-zinc-400 mt-1">
-                {premiumState?.entitlements?.isActive
-                  ? `${premiumState.planId === 'vybe_plus_annual' ? 'VYBE+ Annual (KES 3,000/yr)' : 'VYBE+ Monthly (KES 300/mo)'} · Status: ${premiumState.status}`
-                  : 'Free Member · PayPal is active as our preferred gateway. Google Play Billing is Coming Soon.'}
-              </p>
+              <ChevronRight className="w-4 h-4 text-zinc-500 shrink-0" />
+            </button>
+
+            <div>
+              <button
+                type="button"
+                onClick={() => setSecurityOpen((o) => !o)}
+                aria-expanded={securityOpen}
+                className="w-full px-4 py-3.5 min-h-[54px] flex items-center justify-between gap-3 hover:bg-white/[0.03] transition cursor-pointer text-left"
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-9 h-9 rounded-xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center shrink-0">
+                    <KeyRound className="w-4 h-4 text-emerald-400" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold text-white">Security</div>
+                    <div className="text-[11px] text-zinc-400 truncate">
+                      {biometricEnabled
+                        ? 'Biometric passkey lock enabled'
+                        : isAuthenticated
+                        ? userEmail || 'Signed in with encrypted session'
+                        : 'Sign in or configure passkey lock'}
+                    </div>
+                  </div>
+                </div>
+                <ChevronDown
+                  className={`w-4 h-4 text-zinc-500 shrink-0 transition-transform ${
+                    securityOpen ? 'rotate-180 text-vybeCyan' : ''
+                  }`}
+                />
+              </button>
+
+              {securityOpen && (
+                <div className="px-4 pb-4 pt-2 bg-surface/60 border-t border-white/8 space-y-2.5">
+                  <div className="text-[11px] text-zinc-300 flex items-center justify-between gap-2">
+                    <span>Biometric &amp; Passkey Lock</span>
+                    <span
+                      className={`font-bold ${
+                        biometricEnabled ? 'text-emerald-400' : 'text-zinc-400'
+                      }`}
+                    >
+                      {biometricEnabled ? 'Enabled' : 'Not configured'}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {onOpenBiometricSecurity && (
+                      <button
+                        type="button"
+                        onClick={onOpenBiometricSecurity}
+                        className="px-3.5 py-2 min-h-[38px] rounded-xl bg-emerald-500/15 border border-emerald-500/35 text-xs font-bold text-emerald-300 hover:bg-emerald-500/25 transition cursor-pointer"
+                      >
+                        Manage Biometric Security
+                      </button>
+                    )}
+                    {onOpenAuth && (
+                      <button
+                        type="button"
+                        onClick={onOpenAuth}
+                        className="px-3.5 py-2 min-h-[38px] rounded-xl bg-white/5 border border-white/10 text-xs font-bold text-white hover:bg-white/10 transition cursor-pointer inline-flex items-center gap-1.5"
+                      >
+                        <LogIn className="w-3.5 h-3.5 text-vybeCyan" />
+                        <span>{isAuthenticated ? 'Switch Account' : 'Log In / Sign Up'}</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
             </div>
+
+            <button
+              type="button"
+              onClick={() => onOpenNotifications?.()}
+              className="w-full px-4 py-3.5 min-h-[54px] flex items-center justify-between gap-3 hover:bg-white/[0.03] transition cursor-pointer text-left"
+            >
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-9 h-9 rounded-xl bg-vybeCyan/15 border border-vybeCyan/30 flex items-center justify-center shrink-0">
+                  <Bell className="w-4 h-4 text-vybeCyan" />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-xs font-bold text-white">Notifications</div>
+                  <div className="text-[11px] text-zinc-400 truncate">
+                    Activity alerts, DMs &amp; system notification sync
+                  </div>
+                </div>
+              </div>
+              <ChevronRight className="w-4 h-4 text-zinc-500 shrink-0" />
+            </button>
+
+            <div>
+              <button
+                type="button"
+                onClick={() => setPrivacyOpen((o) => !o)}
+                aria-expanded={privacyOpen}
+                className="w-full px-4 py-3.5 min-h-[54px] flex items-center justify-between gap-3 hover:bg-white/[0.03] transition cursor-pointer text-left"
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-9 h-9 rounded-xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center shrink-0">
+                    <Eye className="w-4 h-4 text-amber-300" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold text-white">Privacy</div>
+                    <div className="text-[11px] text-zinc-400 truncate">
+                      {profileVisibility === 'public' ? 'Public profile' : 'Followers only'} · Messages:{' '}
+                      {allowMessagesFrom} · {language}
+                    </div>
+                  </div>
+                </div>
+                <ChevronDown
+                  className={`w-4 h-4 text-zinc-500 shrink-0 transition-transform ${
+                    privacyOpen ? 'rotate-180 text-vybeCyan' : ''
+                  }`}
+                />
+              </button>
+
+              {privacyOpen && (
+                <form
+                  onSubmit={handleSaveSettings}
+                  className="px-4 pb-4 pt-3 bg-surface/60 border-t border-white/8 space-y-3"
+                >
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div>
+                      <label
+                        htmlFor="msg-privacy"
+                        className="block text-[11px] font-semibold text-zinc-400 mb-1"
+                      >
+                        Who can message me
+                      </label>
+                      <select
+                        id="msg-privacy"
+                        value={allowMessagesFrom}
+                        onChange={(e) =>
+                          setAllowMessagesFrom(
+                            e.target.value as UserProfile['allowMessagesFrom']
+                          )
+                        }
+                        className="w-full bg-surface border border-white/10 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-vybeCyan"
+                      >
+                        <option value="everyone">Everyone (18+ Verified)</option>
+                        <option value="followers">Followers Only</option>
+                        <option value="nobody">Nobody</option>
+                      </select>
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="profile-vis"
+                        className="block text-[11px] font-semibold text-zinc-400 mb-1"
+                      >
+                        Profile Visibility
+                      </label>
+                      <select
+                        id="profile-vis"
+                        value={profileVisibility}
+                        onChange={(e) =>
+                          setProfileVisibility(
+                            e.target.value as UserProfile['profileVisibility']
+                          )
+                        }
+                        className="w-full bg-surface border border-white/10 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-vybeCyan"
+                      >
+                        <option value="public">Public Creator Profile</option>
+                        <option value="followers">Followers Only</option>
+                      </select>
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="lang-pref"
+                        className="block text-[11px] font-semibold text-zinc-400 mb-1"
+                      >
+                        Preferred Language
+                      </label>
+                      <input
+                        id="lang-pref"
+                        type="text"
+                        value={language}
+                        onChange={(e) => setLanguage(e.target.value)}
+                        className="w-full bg-surface border border-white/10 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-vybeCyan"
+                      />
+                    </div>
+                  </div>
+                  <button
+                    type="submit"
+                    className="px-4 py-2 min-h-[38px] rounded-xl bg-vybePurple text-white font-extrabold text-xs cursor-pointer hover:brightness-110 transition"
+                  >
+                    Save Privacy Settings
+                  </button>
+                </form>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* SECTION 1B: DISCOVERY & WATCH HISTORY */}
+        {(onOpenWatchHistory || onOpenDiscoveryPreferences || onClearWatchHistory || onResetRecommendations) && (
+          <div className="space-y-2">
+            <h2 className="px-1 text-[11px] font-extrabold tracking-widest uppercase text-zinc-400">
+              Discovery &amp; Watch History
+            </h2>
+            <div className="bg-card border border-white/10 rounded-2xl overflow-hidden divide-y divide-white/8">
+              {onOpenDiscoveryPreferences && (
+                <button
+                  type="button"
+                  onClick={onOpenDiscoveryPreferences}
+                  className="w-full px-4 py-3.5 min-h-[54px] flex items-center justify-between gap-3 hover:bg-white/[0.03] transition cursor-pointer text-left"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="w-9 h-9 rounded-xl bg-vybeCyan/15 border border-vybeCyan/30 flex items-center justify-center shrink-0">
+                      <Sliders className="w-4 h-4 text-vybeCyan" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-xs font-bold text-white">Manage Discovery Preferences</div>
+                      <div className="text-[11px] text-zinc-400 truncate">
+                        Personalization, Match visibility, music genres &amp; blocked/hidden ({blockedAccountsCount})
+                      </div>
+                    </div>
+                  </div>
+                  <ChevronRight className="w-4 h-4 text-zinc-500 shrink-0" />
+                </button>
+              )}
+
+              {onOpenWatchHistory && (
+                <button
+                  type="button"
+                  onClick={onOpenWatchHistory}
+                  className="w-full px-4 py-3.5 min-h-[54px] flex items-center justify-between gap-3 hover:bg-white/[0.03] transition cursor-pointer text-left"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="w-9 h-9 rounded-xl bg-vybePurple/15 border border-vybePurple/30 flex items-center justify-center shrink-0">
+                      <History className="w-4 h-4 text-vybePurple" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-xs font-bold text-white">Watch History (Private)</div>
+                      <div className="text-[11px] text-zinc-400 truncate">
+                        {watchHistoryPaused
+                          ? 'History tracking is currently paused'
+                          : 'View watched videos, resume clips, or delete entries'}
+                      </div>
+                    </div>
+                  </div>
+                  <ChevronRight className="w-4 h-4 text-zinc-500 shrink-0" />
+                </button>
+              )}
+
+              {onClearWatchHistory && (
+                <button
+                  type="button"
+                  onClick={onClearWatchHistory}
+                  className="w-full px-4 py-3.5 min-h-[54px] flex items-center justify-between gap-3 hover:bg-white/[0.03] transition cursor-pointer text-left"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="w-9 h-9 rounded-xl bg-rose-500/15 border border-rose-500/30 flex items-center justify-center shrink-0">
+                      <Trash2 className="w-4 h-4 text-rose-300" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-xs font-bold text-white">Clear Watch History</div>
+                      <div className="text-[11px] text-zinc-400 truncate">
+                        Remove all stored video watch history entries for your account
+                      </div>
+                    </div>
+                  </div>
+                  <ChevronRight className="w-4 h-4 text-zinc-500 shrink-0" />
+                </button>
+              )}
+
+              {onResetRecommendations && (
+                <button
+                  type="button"
+                  onClick={onResetRecommendations}
+                  className="w-full px-4 py-3.5 min-h-[54px] flex items-center justify-between gap-3 hover:bg-white/[0.03] transition cursor-pointer text-left"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="w-9 h-9 rounded-xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center shrink-0">
+                      <RotateCcw className="w-4 h-4 text-amber-300" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-xs font-bold text-white">Reset Recommendations</div>
+                      <div className="text-[11px] text-zinc-400 truncate">
+                        Clear recent recommendation tuning &amp; feedback signals
+                      </div>
+                    </div>
+                  </div>
+                  <ChevronRight className="w-4 h-4 text-zinc-500 shrink-0" />
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* SECTION 2: SUPPORT AND ABOUT */}
+        <div className="space-y-2">
+          <h2 className="px-1 text-[11px] font-extrabold tracking-widest uppercase text-zinc-400">
+            Support and About
+          </h2>
+          <div className="bg-card border border-white/10 rounded-2xl overflow-hidden divide-y divide-white/8">
             {onOpenPremium && (
               <button
                 type="button"
                 onClick={onOpenPremium}
-                className="min-h-[40px] px-4 py-2 rounded-xl bg-[#A020F0] hover:bg-[#8E1BD8] text-xs font-extrabold text-white cursor-pointer transition"
+                className="w-full px-4 py-3.5 min-h-[54px] flex items-center justify-between gap-3 hover:bg-white/[0.03] transition cursor-pointer text-left"
               >
-                {premiumState?.entitlements?.isActive ? 'Manage VYBE+' : 'Explore VYBE+'}
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-9 h-9 rounded-xl bg-[#A020F0]/20 border border-[#A020F0]/40 flex items-center justify-center shrink-0">
+                    <Crown className="w-4 h-4 text-[#C084FC]" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs font-bold text-white">Vybe Premium</span>
+                      <VybePremiumBadge
+                        active={Boolean(premiumState?.entitlements?.isActive)}
+                        showBadge={Boolean(premiumState?.entitlements?.isActive)}
+                        size="xs"
+                      />
+                    </div>
+                    <div className="text-[11px] text-zinc-400 truncate">
+                      {premiumState?.entitlements?.isActive
+                        ? `${premiumState.planId === 'vybe_plus_annual' ? 'VYBE+ Annual' : 'VYBE+ Monthly'} · ${gatewayHealth?.paypalConfigured === false ? 'Paystack' : 'PayPal & Paystack'}`
+                        : 'Unlock VYBE+ benefits · PayPal & Paystack ready'}
+                    </div>
+                  </div>
+                </div>
+                <ChevronRight className="w-4 h-4 text-zinc-500 shrink-0" />
               </button>
             )}
-          </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
-            <div className="rounded-xl bg-black/60 border border-[#A020F0]/45 p-3">
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-bold text-white">PayPal</span>
-                <span className="px-2 py-0.5 rounded bg-[#A020F0] text-white text-[10px] font-extrabold">
-                  Preferred
-                </span>
+            <button
+              type="button"
+              onClick={onOpenHelpAndSafety || (() => onOpenLegal('terms'))}
+              className="w-full px-4 py-3.5 min-h-[54px] flex items-center justify-between gap-3 hover:bg-white/[0.03] transition cursor-pointer text-left"
+            >
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-9 h-9 rounded-xl bg-vybeCyan/15 border border-vybeCyan/30 flex items-center justify-center shrink-0">
+                  <HelpCircle className="w-4 h-4 text-vybeCyan" />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-xs font-bold text-white">Help and Support</div>
+                  <div className="text-[11px] text-zinc-400 truncate">
+                    FAQs, billing help &amp; support tickets ({SUPPORT_EMAILS.general})
+                  </div>
+                </div>
               </div>
-              <p className="text-[11px] text-zinc-400 mt-1">
-                {gatewayHealth?.paypalConfigured === false
-                  ? 'Configured on server when PayPal credentials are present'
-                  : 'Active primary gateway for coins & VYBE+'}
-              </p>
-            </div>
+              <ChevronRight className="w-4 h-4 text-zinc-500 shrink-0" />
+            </button>
 
-            <div className="rounded-xl bg-black/60 border border-white/10 p-3">
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-bold text-white">Paystack (KES)</span>
-                <span className="px-2 py-0.5 rounded bg-white/10 text-zinc-200 text-[10px] font-bold">
-                  {gatewayHealth?.paystackConfigured ? 'Active' : 'Optional'}
-                </span>
+            <button
+              type="button"
+              onClick={() => onOpenLegal('terms')}
+              className="w-full px-4 py-3.5 min-h-[54px] flex items-center justify-between gap-3 hover:bg-white/[0.03] transition cursor-pointer text-left"
+            >
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-9 h-9 rounded-xl bg-white/5 border border-white/10 flex items-center justify-center shrink-0">
+                  <FileText className="w-4 h-4 text-zinc-300" />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-xs font-bold text-white">Terms and Conditions</div>
+                  <div className="text-[11px] text-zinc-400 truncate">
+                    Platform usage, virtual gifts &amp; monetisation terms
+                  </div>
+                </div>
               </div>
-              <p className="text-[11px] text-zinc-400 mt-1">
-                M-Pesa &amp; KES card checkout support
-              </p>
-            </div>
+              <ChevronRight className="w-4 h-4 text-zinc-500 shrink-0" />
+            </button>
 
-            <div className="rounded-xl bg-black/40 border border-white/10 p-3 opacity-85">
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-bold text-zinc-300">Google Play Billing</span>
-                <span className="px-2 py-0.5 rounded bg-zinc-800 border border-white/15 text-zinc-300 text-[10px] font-bold">
-                  Coming Soon
-                </span>
+            <button
+              type="button"
+              onClick={() => onOpenLegal('privacy')}
+              className="w-full px-4 py-3.5 min-h-[54px] flex items-center justify-between gap-3 hover:bg-white/[0.03] transition cursor-pointer text-left"
+            >
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-9 h-9 rounded-xl bg-white/5 border border-white/10 flex items-center justify-center shrink-0">
+                  <Shield className="w-4 h-4 text-emerald-400" />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-xs font-bold text-white">Privacy Policy</div>
+                  <div className="text-[11px] text-zinc-400 truncate">
+                    Data protection &amp; Kenya DPA 2019 compliance
+                  </div>
+                </div>
               </div>
-              <p className="text-[11px] text-zinc-500 mt-1">
-                Android in-app billing will be enabled once Play Console setup is completed.
-              </p>
-            </div>
+              <ChevronRight className="w-4 h-4 text-zinc-500 shrink-0" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onOpenLegal('guidelines')}
+              className="w-full px-4 py-3.5 min-h-[54px] flex items-center justify-between gap-3 hover:bg-white/[0.03] transition cursor-pointer text-left"
+            >
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-9 h-9 rounded-xl bg-white/5 border border-white/10 flex items-center justify-center shrink-0">
+                  <FileCheck2 className="w-4 h-4 text-amber-300" />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-xs font-bold text-white">Community Guidelines</div>
+                  <div className="text-[11px] text-zinc-400 truncate">
+                    Safety standards, moderation &amp; 18+ creator rules
+                  </div>
+                </div>
+              </div>
+              <ChevronRight className="w-4 h-4 text-zinc-500 shrink-0" />
+            </button>
           </div>
         </div>
 
-        {/* Quick Support & Policy Entry */}
-        <div className="bg-card border border-white/10 rounded-2xl p-5 flex flex-wrap items-center justify-between gap-4">
-          <div className="space-y-1">
-            <h2 className="font-display font-bold text-sm text-white">
-              Contact Us, Safety &amp; Legal Terms
-            </h2>
-            <p className="text-xs text-zinc-400">
-              General support:{' '}
-              <a href={`mailto:${SUPPORT_EMAILS.general}`} className="text-vybeCyan underline hover:text-white">
-                {SUPPORT_EMAILS.general}
-              </a>{' '}
-              · Payment support:{' '}
-              <a href={`mailto:${SUPPORT_EMAILS.payments}`} className="text-vybeCyan underline hover:text-white">
-                {SUPPORT_EMAILS.payments}
-              </a>
-            </p>
-          </div>
-          <div className="flex items-center gap-2.5">
+        {/* SECTION 3: DATA AND STORAGE */}
+        <div className="space-y-2">
+          <h2 className="px-1 text-[11px] font-extrabold tracking-widest uppercase text-zinc-400">
+            Data and Storage
+          </h2>
+          <div className="bg-card border border-white/10 rounded-2xl overflow-hidden divide-y divide-white/8">
             <button
               type="button"
-              onClick={onOpenHelpAndSafety || onOpenLegal}
-              className="px-4 py-2 min-h-[40px] rounded-xl bg-surface border border-white/10 hover:border-vybeCyan/50 text-xs font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer transition"
+              onClick={handleClearCache}
+              className="w-full px-4 py-3.5 min-h-[54px] flex items-center justify-between gap-3 hover:bg-white/[0.03] transition cursor-pointer text-left"
             >
-              <HelpCircle className="w-3.5 h-3.5 text-vybeCyan" />
-              <span>Support &amp; FAQs</span>
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-9 h-9 rounded-xl bg-white/5 border border-white/10 flex items-center justify-center shrink-0">
+                  <Trash2 className="w-4 h-4 text-zinc-300" />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-xs font-bold text-white">Free Up Space</div>
+                  <div className="text-[11px] text-zinc-400 truncate">
+                    {freedLabel ? freedLabel : storageUsageLabel}
+                  </div>
+                </div>
+              </div>
+              <span className="px-2.5 py-1 rounded-lg bg-white/8 text-[11px] font-bold text-vybeCyan shrink-0">
+                Clear
+              </span>
             </button>
-            <button
-              type="button"
-              onClick={onOpenLegal}
-              className="px-4 py-2 min-h-[40px] rounded-xl bg-surface border border-white/10 hover:border-vybeCyan/50 text-xs font-semibold text-zinc-200 inline-flex items-center gap-1.5 cursor-pointer transition"
-            >
-              <FileText className="w-3.5 h-3.5 text-amber-300" />
-              <span>Legal &amp; Policies</span>
-            </button>
-          </div>
-        </div>
 
-        {/* Account Login / Logout Session Control */}
-        <div className="bg-card border border-white/10 rounded-2xl p-5 flex flex-wrap items-center justify-between gap-4">
-          <div className="space-y-1">
-            <h2 className="font-display font-bold text-sm text-white">
-              Account &amp; Session
-            </h2>
-            {isAuthenticated ? (
-              <p className="text-xs text-zinc-400">
-                Signed in as <span className="text-white font-semibold">{user.name}</span> ({user.handle})
-                {userEmail ? ` · ${userEmail}` : ''}
-              </p>
-            ) : (
-              <p className="text-xs text-zinc-400">
-                Sign in or create a VYBE CONNECT account to sync your profile, messages, and wallet.
-              </p>
-            )}
-          </div>
-          <div className="flex flex-wrap items-center gap-2.5">
-            {onOpenAuth && (
+            <div className="px-4 py-3.5 min-h-[54px] flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-9 h-9 rounded-xl bg-vybeCyan/15 border border-vybeCyan/30 flex items-center justify-center shrink-0">
+                  <Wifi className="w-4 h-4 text-vybeCyan" />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-xs font-bold text-white">Data Saver</div>
+                  <div className="text-[11px] text-zinc-400 truncate">
+                    Reduce feed video preloading on cellular data
+                  </div>
+                </div>
+              </div>
               <button
                 type="button"
-                onClick={onOpenAuth}
-                className="px-4 py-2 min-h-[40px] rounded-xl bg-vybePurple hover:brightness-110 text-xs font-extrabold text-white inline-flex items-center gap-1.5 cursor-pointer transition"
+                role="switch"
+                aria-checked={dataSaverEnabled}
+                aria-label="Toggle Data Saver"
+                onClick={() => onToggleDataSaver?.(!dataSaverEnabled)}
+                className={`relative w-11 h-6 rounded-full transition-colors cursor-pointer shrink-0 ${
+                  dataSaverEnabled ? 'bg-vybeCyan' : 'bg-white/15'
+                }`}
               >
-                <LogIn className="w-3.5 h-3.5" />
-                <span>{isAuthenticated ? 'Switch Account / Log In' : 'Log In / Create Account'}</span>
+                <span
+                  className={`block w-4.5 h-4.5 rounded-full bg-white shadow transition-transform ${
+                    dataSaverEnabled ? 'translate-x-5.5' : 'translate-x-1'
+                  }`}
+                />
               </button>
-            )}
-            {isAuthenticated && onSignOut && (
+            </div>
+          </div>
+        </div>
+
+        {/* SECTION 4: ACTIONS */}
+        <div className="space-y-2">
+          <h2 className="px-1 text-[11px] font-extrabold tracking-widest uppercase text-zinc-400">
+            Actions
+          </h2>
+          <div className="bg-card border border-white/10 rounded-2xl overflow-hidden divide-y divide-white/8">
+            <button
+              type="button"
+              onClick={onReportProblem || onOpenHelpAndSafety}
+              className="w-full px-4 py-3.5 min-h-[54px] flex items-center justify-between gap-3 hover:bg-white/[0.03] transition cursor-pointer text-left"
+            >
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-9 h-9 rounded-xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center shrink-0">
+                  <Flag className="w-4 h-4 text-amber-300" />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-xs font-bold text-white">Report a Problem</div>
+                  <div className="text-[11px] text-zinc-400 truncate">
+                    Submit a bug report, safety concern, or feedback
+                  </div>
+                </div>
+              </div>
+              <ChevronRight className="w-4 h-4 text-zinc-500 shrink-0" />
+            </button>
+
+            <button
+              type="button"
+              onClick={onInviteFriends}
+              className="w-full px-4 py-3.5 min-h-[54px] flex items-center justify-between gap-3 hover:bg-white/[0.03] transition cursor-pointer text-left"
+            >
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-9 h-9 rounded-xl bg-vybePurple/15 border border-vybePurple/30 flex items-center justify-center shrink-0">
+                  <UserPlus className="w-4 h-4 text-vybePurple" />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-xs font-bold text-white">Invite Friends</div>
+                  <div className="text-[11px] text-zinc-400 truncate">
+                    Share your Vybe Connect invite link
+                  </div>
+                </div>
+              </div>
+              <ChevronRight className="w-4 h-4 text-zinc-500 shrink-0" />
+            </button>
+
+            {isAuthenticated && onSignOut ? (
               <button
                 type="button"
                 onClick={onSignOut}
-                className="px-4 py-2 min-h-[40px] rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-xs font-bold text-rose-200 inline-flex items-center gap-1.5 cursor-pointer transition"
+                className="w-full px-4 py-3.5 min-h-[54px] flex items-center justify-between gap-3 hover:bg-rose-500/10 transition cursor-pointer text-left"
               >
-                <LogOut className="w-3.5 h-3.5" />
-                <span>Log Out</span>
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-9 h-9 rounded-xl bg-rose-500/15 border border-rose-500/35 flex items-center justify-center shrink-0">
+                    <LogOut className="w-4 h-4 text-rose-300" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold text-rose-200">Log Out</div>
+                    <div className="text-[11px] text-zinc-400 truncate">
+                      Signed in as {user.name} ({user.handle})
+                    </div>
+                  </div>
+                </div>
+                <ChevronRight className="w-4 h-4 text-rose-400/70 shrink-0" />
               </button>
+            ) : (
+              onOpenAuth && (
+                <button
+                  type="button"
+                  onClick={onOpenAuth}
+                  className="w-full px-4 py-3.5 min-h-[54px] flex items-center justify-between gap-3 hover:bg-vybePurple/10 transition cursor-pointer text-left"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="w-9 h-9 rounded-xl bg-vybePurple/20 border border-vybePurple/40 flex items-center justify-center shrink-0">
+                      <LogIn className="w-4 h-4 text-white" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-xs font-bold text-white">Log In / Create Account</div>
+                      <div className="text-[11px] text-zinc-400 truncate">
+                        Sync your profile, messages, and wallet
+                      </div>
+                    </div>
+                  </div>
+                  <ChevronRight className="w-4 h-4 text-zinc-500 shrink-0" />
+                </button>
+              )
             )}
           </div>
         </div>
@@ -992,8 +1421,10 @@ export function AdminDashboardView({
   onReconcileTransaction,
 }: AdminDashboardViewProps) {
   const [tab, setTab] = useState<
-    'moderation' | 'catalog' | 'economy' | 'financial' | 'users' | 'vybe_plus' | 'logs'
+    'moderation' | 'catalog' | 'economy' | 'financial' | 'users' | 'vybe_plus' | 'discovery' | 'logs'
   >('catalog');
+  const [discoveryAnalytics, setDiscoveryAnalytics] = useState<AdminDiscoveryAnalytics | null>(null);
+  const [discoveryAnalyticsLoading, setDiscoveryAnalyticsLoading] = useState(false);
   const [premiumOverview, setPremiumOverview] = useState<AdminPremiumOverview | null>(null);
   const [premiumPlanDraft, setPremiumPlanDraft] = useState<PremiumPlanConfig | null>(null);
   const [premiumLoading, setPremiumLoading] = useState(false);
@@ -1014,6 +1445,8 @@ export function AdminDashboardView({
   const [suspiciousAlerts, setSuspiciousAlerts] = useState<
     { id: string; uid: string; handle: string; reason: string; severity: string; createdAt: string }[]
   >([]);
+  const [adminSounds, setAdminSounds] = useState<StoredPlatformSound[]>([]);
+  const [adminSoundBusyId, setAdminSoundBusyId] = useState<string | null>(null);
   const [healthStatus, setHealthStatus] = useState<{
     paystackConfigured: boolean;
     paypalConfigured: boolean;
@@ -1161,6 +1594,13 @@ export function AdminDashboardView({
             setSuspiciousAlerts(finData.summary.suspiciousActivities);
           }
         }
+        if (tab === 'moderation') {
+          const sndRes = await fetch('/api/admin/sounds', { headers });
+          if (sndRes.ok && !cancelled) {
+            const sData = (await sndRes.json()) as { sounds?: StoredPlatformSound[] };
+            if (Array.isArray(sData.sounds)) setAdminSounds(sData.sounds);
+          }
+        }
         if (tab === 'vybe_plus') {
           setPremiumLoading(true);
           const premRes = await fetch('/api/admin/premium/overview', { headers });
@@ -1175,8 +1615,21 @@ export function AdminDashboardView({
           }
           if (!cancelled) setPremiumLoading(false);
         }
+        if (tab === 'discovery') {
+          setDiscoveryAnalyticsLoading(true);
+          const discRes = await fetch('/api/admin/analytics/discovery', { headers });
+          if (discRes.ok && !cancelled) {
+            const dData = (await discRes.json()) as {
+              analytics?: AdminDiscoveryAnalytics;
+            };
+            if (dData.analytics) {
+              setDiscoveryAnalytics(dData.analytics);
+            }
+          }
+          if (!cancelled) setDiscoveryAnalyticsLoading(false);
+        }
       } catch {
-        // ignore fetch failure
+        if (!cancelled) setDiscoveryAnalyticsLoading(false);
       }
     })();
     return () => {
@@ -1501,6 +1954,7 @@ export function AdminDashboardView({
             { id: 'financial' as const, label: 'Transactions & Payouts' },
             { id: 'users' as const, label: 'Users & Promos' },
             { id: 'vybe_plus' as const, label: 'VYBE+ Premium' },
+            { id: 'discovery' as const, label: 'Discovery & Recs' },
             { id: 'moderation' as const, label: 'Content & Reports' },
             { id: 'logs' as const, label: 'Audit Logs' },
           ].map((t) => (
@@ -3270,6 +3724,159 @@ export function AdminDashboardView({
             </div>
 
             <div className="bg-card border border-white/10 rounded-2xl p-5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="font-display font-bold text-sm text-white flex items-center gap-2">
+                    <Music2 className="w-4 h-4 text-vybePink" />
+                    <span>Music Copyright &amp; Track Moderation ({adminSounds.length})</span>
+                  </h2>
+                  <p className="text-[11px] text-zinc-400">
+                    Review uploaded music, copyright claims, video reuse permissions, and restrictions
+                  </p>
+                </div>
+              </div>
+              {adminSounds.length === 0 ? (
+                <p className="text-xs text-zinc-500 py-3">
+                  No uploaded platform music tracks pending moderation.
+                </p>
+              ) : (
+                <div className="divide-y divide-white/8 max-h-[340px] overflow-y-auto no-scrollbar">
+                  {[...adminSounds]
+                    .sort((a, b) => Number(Boolean(b.copyrightReported)) - Number(Boolean(a.copyrightReported)))
+                    .map((snd) => {
+                      const runSoundModeration = async (patch: {
+                        moderationStatus?: 'active' | 'restricted' | 'removed';
+                        allowReuse?: boolean;
+                        copyrightReported?: boolean;
+                      }) => {
+                        if (!getAuthToken) return;
+                        setAdminSoundBusyId(snd.id);
+                        try {
+                          const token = await getAuthToken();
+                          if (!token) return;
+                          const res = await fetch(
+                            `/api/admin/sounds/${encodeURIComponent(snd.id)}/moderate`,
+                            {
+                              method: 'POST',
+                              headers: {
+                                'Content-Type': 'application/json',
+                                Authorization: `Bearer ${token}`,
+                              },
+                              body: JSON.stringify(patch),
+                            }
+                          );
+                          if (res.ok) {
+                            const d = (await res.json()) as { sound?: StoredPlatformSound };
+                            if (d.sound) {
+                              setAdminSounds((prev) =>
+                                prev.map((x) => (x.id === snd.id ? d.sound! : x))
+                              );
+                            }
+                          }
+                        } finally {
+                          setAdminSoundBusyId(null);
+                        }
+                      };
+                      const status = snd.moderationStatus || 'active';
+                      return (
+                        <div
+                          key={snd.id}
+                          className="py-3 flex flex-wrap items-center justify-between gap-3"
+                        >
+                          <div className="min-w-0">
+                            <div className="text-xs font-bold text-white flex flex-wrap items-center gap-2">
+                              <span className="truncate">{snd.title}</span>
+                              {snd.copyrightReported && (
+                                <span className="px-2 py-0.5 rounded bg-rose-500/20 text-rose-300 text-[10px] font-extrabold">
+                                  Copyright Reported
+                                </span>
+                              )}
+                              <span
+                                className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
+                                  status === 'active'
+                                    ? 'bg-emerald-500/20 text-emerald-300'
+                                    : status === 'restricted'
+                                    ? 'bg-amber-500/20 text-amber-300'
+                                    : 'bg-red-500/20 text-red-300'
+                                }`}
+                              >
+                                {status}
+                              </span>
+                            </div>
+                            <div className="text-[11px] text-zinc-400">
+                              {snd.artist || snd.uploaderHandle} · {snd.genre || 'Music'} · Plays:{' '}
+                              {snd.playsCount ?? 0} · Videos: {snd.usesCount ?? 0} · Reuse:{' '}
+                              {snd.allowReuse !== false ? 'Allowed' : 'Disabled'}
+                            </div>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              disabled={adminSoundBusyId === snd.id}
+                              onClick={() =>
+                                void runSoundModeration({
+                                  allowReuse: snd.allowReuse === false,
+                                })
+                              }
+                              className="px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-zinc-200 text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                            >
+                              {snd.allowReuse === false ? 'Enable Reuse' : 'Disable Reuse'}
+                            </button>
+                            {status !== 'restricted' && (
+                              <button
+                                type="button"
+                                disabled={adminSoundBusyId === snd.id}
+                                onClick={() =>
+                                  void runSoundModeration({
+                                    moderationStatus: 'restricted',
+                                    allowReuse: false,
+                                  })
+                                }
+                                className="px-2.5 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                              >
+                                Restrict
+                              </button>
+                            )}
+                            {status !== 'removed' && (
+                              <button
+                                type="button"
+                                disabled={adminSoundBusyId === snd.id}
+                                onClick={() =>
+                                  void runSoundModeration({
+                                    moderationStatus: 'removed',
+                                    allowReuse: false,
+                                  })
+                                }
+                                className="px-2.5 py-1.5 rounded-lg bg-red-500/20 hover:bg-red-500/30 text-red-300 text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                              >
+                                Remove Track
+                              </button>
+                            )}
+                            {status !== 'active' && (
+                              <button
+                                type="button"
+                                disabled={adminSoundBusyId === snd.id}
+                                onClick={() =>
+                                  void runSoundModeration({
+                                    moderationStatus: 'active',
+                                    allowReuse: true,
+                                    copyrightReported: false,
+                                  })
+                                }
+                                className="px-2.5 py-1.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                              >
+                                Restore Active
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                </div>
+              )}
+            </div>
+
+            <div className="bg-card border border-white/10 rounded-2xl p-5 space-y-3">
               <h2 className="font-display font-bold text-sm text-white">
                 Reported Content &amp; Safety Queue
               </h2>
@@ -3719,6 +4326,256 @@ export function AdminDashboardView({
                             {new Date(al.createdAt).toLocaleString()}
                           </span>
                         </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
+          </div>
+        )}
+
+        {/* TAB: DISCOVERY & RECOMMENDATION ANALYTICS (REAL SQLITE DATA ONLY) */}
+        {tab === 'discovery' && (
+          <div className="space-y-5">
+            <div className="bg-card border border-white/10 rounded-2xl p-5 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="font-display font-bold text-sm text-white flex items-center gap-2">
+                  <BarChart3 className="w-4 h-4 text-vybeCyan" />
+                  <span>Discovery &amp; Recommendation Analytics</span>
+                </h2>
+                <p className="text-xs text-zinc-400 mt-0.5">
+                  Verified SQLite engagement, watch history aggregates, music plays, and moderation telemetry.
+                </p>
+              </div>
+              {discoveryAnalytics && (
+                <span className="text-[11px] font-mono text-zinc-400">
+                  Generated {new Date(discoveryAnalytics.generatedAt).toLocaleString()}
+                </span>
+              )}
+            </div>
+
+            {discoveryAnalyticsLoading ? (
+              <div className="bg-card border border-white/10 rounded-2xl p-8 text-center text-xs text-zinc-400">
+                Loading real-time discovery analytics...
+              </div>
+            ) : !discoveryAnalytics ? (
+              <div className="bg-card border border-white/10 rounded-2xl p-8 text-center text-xs text-zinc-400">
+                No activity recorded yet.
+              </div>
+            ) : (
+              <>
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+                  {[
+                    {
+                      label: 'Impressions',
+                      val: discoveryAnalytics.recommendationPerformance.totalImpressions,
+                    },
+                    {
+                      label: 'Clicks',
+                      val: discoveryAnalytics.recommendationPerformance.totalClicks,
+                    },
+                    {
+                      label: 'CTR (%)',
+                      val: `${discoveryAnalytics.recommendationPerformance.overallCtrPct}%`,
+                    },
+                    {
+                      label: 'Positive Rate',
+                      val: `${discoveryAnalytics.recommendationPerformance.positiveRatePct}%`,
+                    },
+                    {
+                      label: 'Watch Entries',
+                      val: discoveryAnalytics.recommendationPerformance.totalWatchEntries,
+                    },
+                    {
+                      label: 'Active Watchers',
+                      val: discoveryAnalytics.recommendationPerformance.activeWatchHistoryUsers,
+                    },
+                  ].map((kpi) => (
+                    <div
+                      key={kpi.label}
+                      className="bg-card border border-white/10 rounded-2xl p-3.5"
+                    >
+                      <div className="text-[11px] text-zinc-400">{kpi.label}</div>
+                      <div className="font-display font-extrabold text-lg text-white font-mono tabular-nums mt-1">
+                        {kpi.val}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                {/* Surface Performance */}
+                <div className="bg-card border border-white/10 rounded-2xl p-5 space-y-3">
+                  <h3 className="font-display font-bold text-sm text-white flex items-center gap-2">
+                    <Sparkles className="w-4 h-4 text-vybeCyan" />
+                    <span>Recommendation Performance by Surface</span>
+                  </h3>
+                  {discoveryAnalytics.recommendationEngagement.length === 0 ? (
+                    <p className="text-xs text-zinc-500">No activity recorded yet.</p>
+                  ) : (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left text-xs">
+                        <thead className="border-b border-white/10 text-[11px] text-zinc-400">
+                          <tr>
+                            <th className="py-2 pr-3">Surface</th>
+                            <th className="py-2 px-3">Impressions</th>
+                            <th className="py-2 px-3">Clicks</th>
+                            <th className="py-2 px-3">Positive Signals</th>
+                            <th className="py-2 px-3">Negative Signals</th>
+                            <th className="py-2 pl-3">CTR (%)</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-white/8 font-mono tabular-nums">
+                          {discoveryAnalytics.recommendationEngagement.map((s) => (
+                            <tr key={s.surface}>
+                              <td className="py-2 pr-3 font-sans font-bold text-white capitalize">
+                                {s.surface.replace('_', ' ')}
+                              </td>
+                              <td className="py-2 px-3 text-zinc-200">{s.impressions}</td>
+                              <td className="py-2 px-3 text-vybeCyan">{s.clicks}</td>
+                              <td className="py-2 px-3 text-emerald-400">{s.positiveActions}</td>
+                              <td className="py-2 px-3 text-rose-300">{s.negativeActions}</td>
+                              <td className="py-2 pl-3 text-zinc-200">{s.ctrPct}%</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+
+                {/* Most Watched Videos & Popular Music */}
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                  <div className="bg-card border border-white/10 rounded-2xl p-5 space-y-3">
+                    <h3 className="font-display font-bold text-sm text-white flex items-center gap-2">
+                      <PlayCircle className="w-4 h-4 text-vybeCyan" />
+                      <span>Most Watched Videos</span>
+                    </h3>
+                    {discoveryAnalytics.mostWatchedVideos.length === 0 ? (
+                      <p className="text-xs text-zinc-500">No activity recorded yet.</p>
+                    ) : (
+                      <div className="divide-y divide-white/8">
+                        {discoveryAnalytics.mostWatchedVideos.map((v) => (
+                          <div key={v.postId} className="py-2.5 flex items-center justify-between gap-2 text-xs">
+                            <div className="min-w-0">
+                              <div className="font-bold text-white truncate">{v.caption || v.postId}</div>
+                              <div className="text-[11px] text-zinc-400 truncate">
+                                {v.authorHandle} · {v.category}
+                              </div>
+                            </div>
+                            <div className="text-right font-mono tabular-nums shrink-0">
+                              <div className="text-vybeCyan font-bold">{v.watchEventsCount} watches</div>
+                              <div className="text-[10px] text-zinc-400">
+                                {v.totalWatchSec}s · {v.completionsCount} full
+                              </div>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="bg-card border border-white/10 rounded-2xl p-5 space-y-3">
+                    <h3 className="font-display font-bold text-sm text-white flex items-center gap-2">
+                      <Music2 className="w-4 h-4 text-vybeCyan" />
+                      <span>Popular Music Tracks</span>
+                    </h3>
+                    {discoveryAnalytics.popularMusicTracks.length === 0 ? (
+                      <p className="text-xs text-zinc-500">No activity recorded yet.</p>
+                    ) : (
+                      <div className="divide-y divide-white/8">
+                        {discoveryAnalytics.popularMusicTracks.map((t) => (
+                          <div key={t.id} className="py-2.5 flex items-center justify-between gap-2 text-xs">
+                            <div className="min-w-0">
+                              <div className="font-bold text-white truncate">{t.title}</div>
+                              <div className="text-[11px] text-zinc-400 truncate">
+                                {t.artist} · {t.genre}
+                              </div>
+                            </div>
+                            <div className="text-right font-mono tabular-nums shrink-0">
+                              <div className="text-vybeCyan font-bold">{t.playsCount} plays</div>
+                              <div className="text-[10px] text-zinc-400">
+                                {t.usesCount} videos · {t.savesCount} saves
+                              </div>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* Trending Topics & Trending Creators */}
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                  <div className="bg-card border border-white/10 rounded-2xl p-5 space-y-3">
+                    <h3 className="font-display font-bold text-sm text-white flex items-center gap-2">
+                      <TrendingUp className="w-4 h-4 text-vybeCyan" />
+                      <span>Trending Topics</span>
+                    </h3>
+                    {discoveryAnalytics.trendingTopics.length === 0 ? (
+                      <p className="text-xs text-zinc-500">No activity recorded yet.</p>
+                    ) : (
+                      <div className="divide-y divide-white/8">
+                        {discoveryAnalytics.trendingTopics.map((tp) => (
+                          <div key={tp.topic} className="py-2 flex items-center justify-between gap-2 text-xs">
+                            <span className="font-semibold text-white">{tp.topic}</span>
+                            <span className="font-mono tabular-nums text-zinc-300">
+                              {tp.postsCount} posts · {tp.totalViews} views · {tp.totalLikes} likes
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="bg-card border border-white/10 rounded-2xl p-5 space-y-3">
+                    <h3 className="font-display font-bold text-sm text-white flex items-center gap-2">
+                      <Users className="w-4 h-4 text-vybeCyan" />
+                      <span>Trending Creators</span>
+                    </h3>
+                    {discoveryAnalytics.trendingCreators.length === 0 ? (
+                      <p className="text-xs text-zinc-500">No activity recorded yet.</p>
+                    ) : (
+                      <div className="divide-y divide-white/8">
+                        {discoveryAnalytics.trendingCreators.map((cr) => (
+                          <div key={cr.handle} className="py-2 flex items-center justify-between gap-2 text-xs">
+                            <div className="min-w-0">
+                              <span className="font-bold text-white">{cr.name}</span>{' '}
+                              <span className="text-vybeCyan">{cr.handle}</span>
+                            </div>
+                            <span className="font-mono tabular-nums text-zinc-300 shrink-0">
+                              {cr.followersCount} followers · {cr.totalViews} views
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* Content Reports Summary */}
+                <div className="bg-card border border-white/10 rounded-2xl p-5 space-y-2.5">
+                  <h3 className="font-display font-bold text-sm text-white flex items-center gap-2">
+                    <Compass className="w-4 h-4 text-rose-400" />
+                    <span>Content Reports &amp; Feedback Signals</span>
+                  </h3>
+                  <div className="flex flex-wrap gap-4 text-xs text-zinc-300 font-mono tabular-nums">
+                    <span>Open reports: <strong className="text-rose-300">{discoveryAnalytics.contentReportsSummary.openCount}</strong></span>
+                    <span>Resolved reports: <strong className="text-emerald-400">{discoveryAnalytics.contentReportsSummary.resolvedCount}</strong></span>
+                    <span>Negative feedback events: <strong className="text-amber-300">{discoveryAnalytics.recommendationPerformance.totalNegativeFeedback}</strong></span>
+                    <span>Negative feedback rate: <strong className="text-vybeCyan">{discoveryAnalytics.recommendationPerformance.negativeRatePct}%</strong></span>
+                  </div>
+                  {discoveryAnalytics.contentReportsSummary.byTargetType.length === 0 ? (
+                    <p className="text-xs text-zinc-500">No content reports recorded yet.</p>
+                  ) : (
+                    <div className="flex flex-wrap gap-2 pt-1">
+                      {discoveryAnalytics.contentReportsSummary.byTargetType.map((rt) => (
+                        <span
+                          key={rt.targetType}
+                          className="px-2.5 py-1 rounded-lg bg-white/5 border border-white/10 text-[11px] font-mono text-zinc-300"
+                        >
+                          {rt.targetType}: {rt.count}
+                        </span>
                       ))}
                     </div>
                   )}

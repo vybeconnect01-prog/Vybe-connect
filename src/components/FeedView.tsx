@@ -5,18 +5,26 @@ import {
   ChevronDown,
   ChevronUp,
   Eye,
+  EyeOff,
   Flag,
   Heart,
+  History,
   MessageCircle,
+  MoreHorizontal,
   Music2,
   Play,
   Plus,
+  RefreshCw,
   Repeat2,
   Search,
   Share2,
+  ShieldBan,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   UserPlus,
+  UserX,
+  X,
 } from 'lucide-react';
 import { VIBE_THEMES } from '../data/seedData';
 import {
@@ -29,7 +37,6 @@ import {
 } from '../types/vybe';
 import { LiveStreamView } from './LiveStreamView';
 import { MotionCanvas } from './MotionCanvas';
-import { SponsoredPlacementCard } from './SponsoredPlacementCard';
 import { VybePremiumBadge } from './VybePremiumBadge';
 
 interface HeartBurst {
@@ -61,7 +68,18 @@ interface FeedViewProps {
   liveMessages: LiveChatMessage[];
   ws?: WebSocket | null;
   userHandle?: string;
+  currentUserAvatarUrl?: string;
+  dataSaverEnabled?: boolean;
   onTrackWatchSeconds?: (postId: string, seconds: number) => void;
+  onCompleteWatch?: (postId: string) => void;
+  onNotInterestedPost?: (post: VybePost) => void;
+  onHideCreator?: (post: VybePost) => void;
+  onBlockAccount?: (post: VybePost) => void;
+  onOpenDiscoveryPreferences?: () => void;
+  onOpenWatchHistory?: () => void;
+  hasMoreForYou?: boolean;
+  loadingMoreForYou?: boolean;
+  onLoadMoreForYou?: () => void;
   onSwitchFeedMode: (mode: FeedMode) => void;
   onActivePostChange: (postId: string) => void;
   onToggleSound: () => void;
@@ -69,6 +87,7 @@ interface FeedViewProps {
   onDoubleTapLike: (postId: string) => void;
   onToggleSave: (postId: string) => void;
   onToggleFollow: (postId: string) => void;
+  onOpenCreatorProfile?: (post: VybePost) => void;
   onOpenComments: (postId: string) => void;
   onOpenGiftTray: (recipientHandle: string, isLive: boolean) => void;
   onSendQuickGift: (recipientHandle: string, giftId: string, isLive: boolean) => void;
@@ -100,7 +119,10 @@ interface ManagedFeedVideoProps {
   isActive: boolean;
   isPaused: boolean;
   soundEnabled: boolean;
+  videoVolume?: number;
+  dataSaverEnabled?: boolean;
   onTrackWatchSeconds?: (postId: string, seconds: number) => void;
+  onCompleteWatch?: (postId: string) => void;
   onMediaError: (postId: string) => void;
 }
 
@@ -111,14 +133,26 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
   isActive,
   isPaused,
   soundEnabled,
+  videoVolume = 1,
+  dataSaverEnabled = false,
   onTrackWatchSeconds,
+  onCompleteWatch,
   onMediaError,
 }: ManagedFeedVideoProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
-  const watchRef = useRef<{ lastTime: number; pendingSec: number }>({
+  const watchRef = useRef<{ lastTime: number; pendingSec: number; totalSec: number; completed: boolean }>({
     lastTime: 0,
     pendingSec: 0,
+    totalSec: 0,
+    completed: false,
   });
+
+  useEffect(() => {
+    const el = videoRef.current;
+    if (!el) return;
+    const clampedVol = Math.max(0, Math.min(1, Number.isFinite(videoVolume) ? videoVolume : 1));
+    el.volume = soundEnabled && isActive ? clampedVol : 0;
+  }, [soundEnabled, isActive, videoVolume]);
 
   useEffect(() => {
     const el = videoRef.current;
@@ -157,29 +191,37 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
       ref={videoRef}
       src={src}
       poster={posterUrl}
-      preload={isActive ? 'auto' : 'metadata'}
+      preload={dataSaverEnabled ? (isActive ? 'metadata' : 'none') : isActive ? 'auto' : 'metadata'}
       loop
       playsInline
-      muted={!soundEnabled || !isActive}
+      muted={!soundEnabled || !isActive || (videoVolume ?? 1) === 0}
       onTimeUpdate={(e) => {
-        if (!onTrackWatchSeconds || isPaused || !isActive) return;
+        if (isPaused || !isActive) return;
         const cur = e.currentTarget.currentTime;
+        const dur = e.currentTarget.duration;
         const rec = watchRef.current;
         const delta = cur - rec.lastTime;
         if (delta > 0 && delta < 3) {
           rec.pendingSec += delta;
+          rec.totalSec += delta;
         }
         rec.lastTime = cur;
-        if (rec.pendingSec >= 5) {
+        if (onTrackWatchSeconds && rec.pendingSec >= 5) {
           const flush = Math.floor(rec.pendingSec);
           rec.pendingSec -= flush;
           onTrackWatchSeconds(postId, flush);
         }
+        if (
+          !rec.completed &&
+          onCompleteWatch &&
+          ((Number.isFinite(dur) && dur > 0 && cur / dur >= 0.8) || rec.totalSec >= 12)
+        ) {
+          rec.completed = true;
+          onCompleteWatch(postId);
+        }
       }}
       onError={() => onMediaError(postId)}
-      className={`absolute inset-0 w-full h-full object-cover transition-transform duration-500 ${
-        isPaused ? 'scale-100 brightness-75' : 'scale-[1.01]'
-      }`}
+      className="absolute inset-0 w-full h-full object-cover"
     />
   );
 });
@@ -192,11 +234,17 @@ interface FeedPostSlideProps {
   soundEnabled: boolean;
   bursts: HeartBurst[];
   imageFailed: boolean;
+  avatarFailed: boolean;
+  currentUserAvatarUrl?: string;
+  dataSaverEnabled?: boolean;
   onSingleClick: (e: React.MouseEvent<HTMLElement>, postId: string) => void;
   onDoubleClick: (e: React.MouseEvent<HTMLElement>, postId: string) => void;
   onMediaError: (postId: string) => void;
+  onAvatarError: (postId: string) => void;
   onTrackWatchSeconds?: (postId: string, seconds: number) => void;
+  onCompleteWatch?: (postId: string) => void;
   onToggleFollow: (postId: string) => void;
+  onOpenCreatorProfile?: (post: VybePost) => void;
   onToggleLike: (postId: string) => void;
   onOpenComments: (postId: string) => void;
   onSharePost: (postId: string) => void;
@@ -204,9 +252,13 @@ interface FeedPostSlideProps {
   onToggleSave: (postId: string) => void;
   onOpenMusic: (soundName?: string) => void;
   onReportVideo: (postId: string) => void;
+  onNotInterestedPost?: (post: VybePost) => void;
+  onHideCreator?: (post: VybePost) => void;
+  onBlockAccount?: (post: VybePost) => void;
+  onOpenDiscoveryPreferences?: () => void;
+  onOpenWatchHistory?: () => void;
   onHashtagClick: (tag: string) => void;
   onPromoteVideo?: (postId: string) => void;
-  adFree?: boolean;
   showOwnPremiumBadge?: boolean;
 }
 
@@ -218,11 +270,17 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
   soundEnabled,
   bursts,
   imageFailed,
+  avatarFailed,
+  currentUserAvatarUrl,
+  dataSaverEnabled = false,
   onSingleClick,
   onDoubleClick,
   onMediaError,
+  onAvatarError,
   onTrackWatchSeconds,
+  onCompleteWatch,
   onToggleFollow,
+  onOpenCreatorProfile,
   onToggleLike,
   onOpenComments,
   onSharePost,
@@ -230,14 +288,22 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
   onToggleSave,
   onOpenMusic,
   onReportVideo,
+  onNotInterestedPost,
+  onHideCreator,
+  onBlockAccount,
+  onOpenDiscoveryPreferences,
+  onOpenWatchHistory,
   onHashtagClick,
   onPromoteVideo,
-  adFree = false,
   showOwnPremiumBadge = false,
 }: FeedPostSlideProps) {
+  const [controlsOpen, setControlsOpen] = useState(false);
   const isActive = distanceFromActive === 0;
   const inMediaWindow = distanceFromActive <= 1;
   const showPhoto = Boolean(post.mediaUrl) && !imageFailed;
+  const resolvedCreatorAvatarUrl =
+    post.authorAvatarUrl || (post.isMine ? currentUserAvatarUrl : undefined);
+  const showCreatorAvatar = Boolean(resolvedCreatorAvatarUrl) && !avatarFailed;
   const theme = VIBE_THEMES[post.themeIndex % VIBE_THEMES.length];
 
   return (
@@ -258,7 +324,10 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
               isActive={isActive}
               isPaused={isPaused}
               soundEnabled={soundEnabled}
+              videoVolume={post.videoVolume}
+              dataSaverEnabled={dataSaverEnabled}
               onTrackWatchSeconds={onTrackWatchSeconds}
+              onCompleteWatch={onCompleteWatch}
               onMediaError={onMediaError}
             />
           ) : post.posterUrl ? (
@@ -287,9 +356,7 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
             decoding="async"
             fetchPriority={isActive ? 'high' : 'low'}
             onError={() => onMediaError(post.id)}
-            className={`absolute inset-0 w-full h-full object-cover transition-transform duration-500 ${
-              isPaused ? 'scale-100 brightness-75' : 'scale-[1.01]'
-            }`}
+            className="absolute inset-0 w-full h-full object-cover"
           />
         )
       ) : inMediaWindow ? (
@@ -317,17 +384,11 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
         className="absolute inset-0 pointer-events-none bg-gradient-to-t from-black/80 via-transparent to-black/20"
       />
 
-      {/* Subtle Sponsored / Promoted Disclosure Label (Ad-free hides sponsored tags) */}
-      {((post.isSponsored && !adFree) || post.isPromoted) && (
-        <div className="absolute top-2.5 left-3 z-20 px-2 py-0.5 rounded bg-black/60 text-[10px] font-semibold text-amber-300 inline-flex items-center gap-1">
-          {post.isPromoted && !post.isSponsored ? (
-            <>
-              <Sparkles className="w-2.5 h-2.5 text-vybeCyan" />
-              <span className="text-vybeCyan">Promoted</span>
-            </>
-          ) : (
-            <span>Sponsored · {post.sponsorBrand || 'Partner'}</span>
-          )}
+      {/* Promoted Creator Boost Badge */}
+      {post.isPromoted && (
+        <div className="absolute top-2.5 left-3 z-20 px-2 py-0.5 rounded bg-black/60 text-[10px] font-semibold text-vybeCyan inline-flex items-center gap-1">
+          <Sparkles className="w-2.5 h-2.5 text-vybeCyan" />
+          <span>Promoted</span>
         </div>
       )}
 
@@ -342,12 +403,14 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
         </div>
       ))}
 
-      {/* Paused Overlay */}
+      {/* Subtle Paused Play Indicator (no dark overlay or dimming) */}
       {isPaused && (
-        <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 pointer-events-none">
-          <div className="w-16 h-16 rounded-full bg-black/65 border border-white/20 flex items-center justify-center text-white shadow-2xl">
-            <Play className="w-7 h-7 fill-white ml-0.5" />
-          </div>
+        <div
+          aria-hidden="true"
+          data-testid="feed-paused-indicator"
+          className="absolute inset-0 z-10 flex items-center justify-center pointer-events-none select-none"
+        >
+          <Play className="w-10 h-10 text-white/85 fill-white/75 ml-0.5 transition-opacity duration-150" />
         </div>
       )}
 
@@ -355,15 +418,42 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
       <div className="absolute right-2 bottom-3 z-20 flex flex-col items-center gap-1.5">
         {/* Creator Avatar + Follow Badge */}
         <div className="relative mb-1">
-          <div className="w-10 h-10 rounded-full vybe-gradient-bg p-0.5 shadow-lg">
-            <div className="w-full h-full rounded-full bg-zinc-900 flex items-center justify-center font-display font-extrabold text-[11px] text-white">
-              {post.avatarInitials}
+          <button
+            type="button"
+            data-creator-trigger="true"
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenCreatorProfile?.(post);
+            }}
+            onDoubleClick={(e) => e.stopPropagation()}
+            aria-label={`Open ${post.handle} profile`}
+            title={`View ${post.handle} profile`}
+            className="w-10 h-10 rounded-full vybe-gradient-bg p-0.5 shadow-lg block cursor-pointer transition hover:scale-105 active:scale-95"
+          >
+            <div className="w-full h-full rounded-full bg-zinc-900 overflow-hidden flex items-center justify-center font-display font-extrabold text-[11px] text-white">
+              {showCreatorAvatar ? (
+                <img
+                  src={resolvedCreatorAvatarUrl}
+                  alt={post.authorName || post.handle}
+                  referrerPolicy="no-referrer"
+                  loading="lazy"
+                  decoding="async"
+                  onError={() => onAvatarError(post.id)}
+                  className="w-full h-full object-cover"
+                />
+              ) : (
+                post.avatarInitials
+              )}
             </div>
-          </div>
+          </button>
           {!post.isMine && (
             <button
               type="button"
-              onClick={() => onToggleFollow(post.id)}
+              onClick={(e) => {
+                e.stopPropagation();
+                onToggleFollow(post.id);
+              }}
+              onDoubleClick={(e) => e.stopPropagation()}
               aria-label={
                 post.followed ? `Unfollow ${post.handle}` : `Follow ${post.handle}`
               }
@@ -488,14 +578,148 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
           </div>
           <span className="text-[10px] font-bold text-white drop-shadow">Music</span>
         </button>
+
+        {/* Feed Content & Discovery Controls */}
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            setControlsOpen((v) => !v);
+          }}
+          onDoubleClick={(e) => e.stopPropagation()}
+          aria-label={`More options for ${post.handle}`}
+          title="Not interested, hide creator, block, or preferences"
+          className="flex flex-col items-center gap-0.5 cursor-pointer group"
+        >
+          <div className="w-9 h-9 rounded-full bg-black/45 flex items-center justify-center text-white hover:text-vybeCyan active:scale-90 transition">
+            <MoreHorizontal className="w-4.5 h-4.5 drop-shadow" />
+          </div>
+        </button>
       </div>
+
+      {/* Contextual Feed Controls Sheet */}
+      {controlsOpen && (
+        <div
+          onClick={(e) => {
+            e.stopPropagation();
+            setControlsOpen(false);
+          }}
+          onDoubleClick={(e) => e.stopPropagation()}
+          className="absolute inset-0 z-30 bg-black/55 flex items-end sm:items-center justify-center p-3"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-xs rounded-2xl bg-[#141422] border border-white/15 shadow-2xl overflow-hidden divide-y divide-white/8"
+          >
+            <div className="px-3.5 py-2.5 flex items-center justify-between">
+              <span className="text-xs font-extrabold text-white truncate">
+                Controls · {post.handle}
+              </span>
+              <button
+                type="button"
+                onClick={() => setControlsOpen(false)}
+                aria-label="Close options"
+                className="w-7 h-7 rounded-full hover:bg-white/10 flex items-center justify-center text-zinc-400 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+            {!post.isMine && onNotInterestedPost && (
+              <button
+                type="button"
+                onClick={() => {
+                  setControlsOpen(false);
+                  onNotInterestedPost(post);
+                }}
+                className="w-full px-3.5 py-2.5 min-h-[42px] flex items-center gap-2.5 text-xs font-semibold text-white hover:bg-white/6 text-left cursor-pointer"
+              >
+                <EyeOff className="w-4 h-4 text-amber-300 shrink-0" />
+                <span>Not Interested</span>
+              </button>
+            )}
+            {!post.isMine && onHideCreator && (
+              <button
+                type="button"
+                onClick={() => {
+                  setControlsOpen(false);
+                  onHideCreator(post);
+                }}
+                className="w-full px-3.5 py-2.5 min-h-[42px] flex items-center gap-2.5 text-xs font-semibold text-white hover:bg-white/6 text-left cursor-pointer"
+              >
+                <UserX className="w-4 h-4 text-zinc-300 shrink-0" />
+                <span>Hide Creator ({post.handle})</span>
+              </button>
+            )}
+            {!post.isMine && onBlockAccount && (
+              <button
+                type="button"
+                onClick={() => {
+                  setControlsOpen(false);
+                  onBlockAccount(post);
+                }}
+                className="w-full px-3.5 py-2.5 min-h-[42px] flex items-center gap-2.5 text-xs font-semibold text-rose-300 hover:bg-rose-500/10 text-left cursor-pointer"
+              >
+                <ShieldBan className="w-4 h-4 text-rose-400 shrink-0" />
+                <span>Block Account</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setControlsOpen(false);
+                onReportVideo(post.id);
+              }}
+              className="w-full px-3.5 py-2.5 min-h-[42px] flex items-center gap-2.5 text-xs font-semibold text-zinc-200 hover:bg-white/6 text-left cursor-pointer"
+            >
+              <Flag className="w-4 h-4 text-vybePink shrink-0" />
+              <span>Report Content</span>
+            </button>
+            {onOpenWatchHistory && (
+              <button
+                type="button"
+                onClick={() => {
+                  setControlsOpen(false);
+                  onOpenWatchHistory();
+                }}
+                className="w-full px-3.5 py-2.5 min-h-[42px] flex items-center gap-2.5 text-xs font-semibold text-zinc-200 hover:bg-white/6 text-left cursor-pointer"
+              >
+                <History className="w-4 h-4 text-vybeCyan shrink-0" />
+                <span>Watch History</span>
+              </button>
+            )}
+            {onOpenDiscoveryPreferences && (
+              <button
+                type="button"
+                onClick={() => {
+                  setControlsOpen(false);
+                  onOpenDiscoveryPreferences();
+                }}
+                className="w-full px-3.5 py-2.5 min-h-[42px] flex items-center gap-2.5 text-xs font-semibold text-vybeCyan hover:bg-white/6 text-left cursor-pointer"
+              >
+                <SlidersHorizontal className="w-4 h-4 text-vybeCyan shrink-0" />
+                <span>Manage Discovery Preferences</span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Unobtrusive Bottom-Left Creator Metadata, Caption & Sound */}
       <div className="relative z-10 pl-3 pr-14 pb-3 pt-6">
         <div className="flex items-center gap-1.5 mb-0.5">
-          <span className="font-display font-extrabold text-sm text-white drop-shadow">
+          <button
+            type="button"
+            data-creator-trigger="true"
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenCreatorProfile?.(post);
+            }}
+            onDoubleClick={(e) => e.stopPropagation()}
+            aria-label={`Open ${post.handle} profile`}
+            className="font-display font-extrabold text-sm text-white hover:text-vybeCyan transition drop-shadow cursor-pointer text-left"
+          >
             {post.handle}
-          </span>
+          </button>
           {post.verified && (
             <ShieldCheck
               className="w-3.5 h-3.5 text-vybeCyan shrink-0"
@@ -585,7 +809,18 @@ export function FeedView({
   liveMessages,
   ws,
   userHandle,
+  currentUserAvatarUrl,
+  dataSaverEnabled = false,
   onTrackWatchSeconds,
+  onCompleteWatch,
+  onNotInterestedPost,
+  onHideCreator,
+  onBlockAccount,
+  onOpenDiscoveryPreferences,
+  onOpenWatchHistory,
+  hasMoreForYou = false,
+  loadingMoreForYou = false,
+  onLoadMoreForYou,
   onSwitchFeedMode,
   onActivePostChange,
   onToggleSound,
@@ -593,6 +828,7 @@ export function FeedView({
   onDoubleTapLike,
   onToggleSave,
   onToggleFollow,
+  onOpenCreatorProfile,
   onOpenComments,
   onOpenGiftTray,
   onSendQuickGift,
@@ -615,7 +851,6 @@ export function FeedView({
   onOpenPremium,
   onNavigateSection,
 }: FeedViewProps) {
-  const isAdFree = Boolean(premiumState?.entitlements?.adFree);
   const showOwnPremiumBadge = Boolean(
     premiumState?.entitlements?.isActive && premiumState?.preferences?.showBadge !== false
   );
@@ -628,6 +863,7 @@ export function FeedView({
   const [bursts, setBursts] = useState<Record<string, HeartBurst[]>>({});
   const [pausedPosts, setPausedPosts] = useState<Record<string, boolean>>({});
   const [failedImages, setFailedImages] = useState<Record<string, boolean>>({});
+  const [failedAvatars, setFailedAvatars] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
     if (feedMode === 'live' || !activePostId || !onRegisterView) return;
@@ -666,6 +902,20 @@ export function FeedView({
     const idx = visiblePosts.findIndex((p) => p.id === activePostId);
     return idx === -1 ? 0 : idx;
   }, [visiblePosts, activePostId]);
+
+  // Auto-load next For You recommendation page as viewer nears bottom
+  useEffect(() => {
+    if (
+      feedMode === 'foryou' &&
+      hasMoreForYou &&
+      !loadingMoreForYou &&
+      onLoadMoreForYou &&
+      visiblePosts.length > 0 &&
+      activeIndex >= visiblePosts.length - 2
+    ) {
+      onLoadMoreForYou();
+    }
+  }, [feedMode, hasMoreForYou, loadingMoreForYou, onLoadMoreForYou, visiblePosts.length, activeIndex]);
 
   // Programmatically scroll ONLY when activePostId changed outside touch/scroll IntersectionObserver
   // (e.g., jumping to a post from Discover/Profile or changing feedMode), preventing scroll-fight lag.
@@ -751,7 +1001,7 @@ export function FeedView({
 
   const handleStageDoubleClick = useCallback(
     (e: React.MouseEvent<HTMLElement>, postId: string) => {
-      if ((e.target as HTMLElement).closest('button')) return;
+      if ((e.target as HTMLElement).closest('button, a, [data-creator-trigger="true"]')) return;
       if (tapTimerRef.current) {
         window.clearTimeout(tapTimerRef.current);
         tapTimerRef.current = null;
@@ -779,7 +1029,7 @@ export function FeedView({
 
   const handleStageSingleClick = useCallback(
     (e: React.MouseEvent<HTMLElement>, postId: string) => {
-      if ((e.target as HTMLElement).closest('button')) return;
+      if ((e.target as HTMLElement).closest('button, a, [data-creator-trigger="true"]')) return;
       if (tapTimerRef.current) {
         window.clearTimeout(tapTimerRef.current);
         tapTimerRef.current = null;
@@ -795,6 +1045,10 @@ export function FeedView({
 
   const handleMediaError = useCallback((postId: string) => {
     setFailedImages((prev) => (prev[postId] ? prev : { ...prev, [postId]: true }));
+  }, []);
+
+  const handleAvatarError = useCallback((postId: string) => {
+    setFailedAvatars((prev) => (prev[postId] ? prev : { ...prev, [postId]: true }));
   }, []);
 
   const handleOpenMusic = useCallback(
@@ -905,22 +1159,6 @@ export function FeedView({
         </div>
       </header>
 
-      {/* Ad-Free Enforced Sponsored Banner (Hidden completely for VYBE+ members) */}
-      {!isAdFree && feedMode !== 'live' && (
-        <SponsoredPlacementCard
-          surface="home"
-          adFree={isAdFree}
-          getAuthToken={getAuthToken}
-          onUpgrade={onOpenPremium}
-          onAction={(act) => {
-            if (act === 'premium') onOpenPremium?.();
-            else if (act === 'discover') onOpenDiscover();
-            else if (onNavigateSection) onNavigateSection(act as AppSection);
-          }}
-          className="mx-3 my-1.5 shrink-0"
-        />
-      )}
-
       {/* Main Stage Area */}
       <div className="relative flex-1 w-full overflow-hidden">
         {/* Desktop Up/Down Quick Stepper */}
@@ -1002,11 +1240,17 @@ export function FeedView({
                   soundEnabled={soundEnabled}
                   bursts={bursts[post.id] ?? EMPTY_BURSTS}
                   imageFailed={Boolean(failedImages[post.id])}
+                  avatarFailed={Boolean(failedAvatars[post.id])}
+                  currentUserAvatarUrl={currentUserAvatarUrl}
+                  dataSaverEnabled={dataSaverEnabled}
                   onSingleClick={handleStageSingleClick}
                   onDoubleClick={handleStageDoubleClick}
                   onMediaError={handleMediaError}
+                  onAvatarError={handleAvatarError}
                   onTrackWatchSeconds={onTrackWatchSeconds}
+                  onCompleteWatch={onCompleteWatch}
                   onToggleFollow={onToggleFollow}
+                  onOpenCreatorProfile={onOpenCreatorProfile}
                   onToggleLike={onToggleLike}
                   onOpenComments={onOpenComments}
                   onSharePost={onSharePost}
@@ -1014,12 +1258,36 @@ export function FeedView({
                   onToggleSave={onToggleSave}
                   onOpenMusic={handleOpenMusic}
                   onReportVideo={handleReportVideo}
+                  onNotInterestedPost={onNotInterestedPost}
+                  onHideCreator={onHideCreator}
+                  onBlockAccount={onBlockAccount}
+                  onOpenDiscoveryPreferences={onOpenDiscoveryPreferences}
+                  onOpenWatchHistory={onOpenWatchHistory}
                   onHashtagClick={onHashtagClick}
                   onPromoteVideo={onPromoteVideo}
-                  adFree={isAdFree}
                   showOwnPremiumBadge={showOwnPremiumBadge}
                 />
               ))
+            )}
+            {feedMode === 'foryou' && visiblePosts.length > 0 && hasMoreForYou && onLoadMoreForYou && (
+              <div className="feed-snap-item flex flex-col items-center justify-center p-6 text-center bg-obsidian">
+                <Sparkles className="w-8 h-8 text-vybeCyan mb-2" />
+                <h3 className="font-display font-bold text-base text-white">
+                  Load More Personalized Vybes
+                </h3>
+                <p className="text-xs text-zinc-400 mt-1 max-w-xs">
+                  Fetch the next ranked page of videos based on your watch signals and interests.
+                </p>
+                <button
+                  type="button"
+                  disabled={loadingMoreForYou}
+                  onClick={onLoadMoreForYou}
+                  className="mt-4 px-5 py-2.5 min-h-[44px] rounded-full bg-vybePurple text-white font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer hover:brightness-110 transition disabled:opacity-60"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${loadingMoreForYou ? 'animate-spin' : ''}`} />
+                  <span>{loadingMoreForYou ? 'Loading...' : 'Load More For You'}</span>
+                </button>
+              </div>
             )}
           </div>
         )}

@@ -38,6 +38,7 @@ import {
   GiftPeriodStats,
   GiftTier,
   MonetizationOverview,
+  MusicCreatorDashboardSummary,
   PremiumBenefitsConfig,
   PremiumEntitlements,
   PremiumPlanConfig,
@@ -48,6 +49,7 @@ import {
   ReceivedGiftRecord,
   ServerPaymentTransactionRecord,
   ServerWalletTransactionRecord,
+  SoundModerationStatus,
   StoredPlatformSound,
   SubscriptionNotification,
   SubscriptionPlanId,
@@ -77,7 +79,7 @@ export interface ServerModerationReport {
   id: string;
   reporterUid: string;
   reporterHandle: string;
-  targetType: 'video' | 'user' | 'comment' | 'stream' | 'community';
+  targetType: 'video' | 'user' | 'comment' | 'stream' | 'community' | 'sound';
   targetId: string;
   reason: string;
   status: 'open' | 'reviewed' | 'resolved';
@@ -137,6 +139,14 @@ export interface ServerUserAccount {
   ageVerified: boolean;
   followersCount: number;
   followingCount: number;
+  avatarUrl?: string;
+  coverUrl?: string;
+  bio?: string;
+  location?: string;
+  websiteUrl?: string;
+  socialLink?: string;
+  interests?: string[];
+  verified?: boolean;
   kycStatus?: 'unverified' | 'pending' | 'verified' | 'rejected';
   kycLegalName?: string;
   kycIdLast4?: string;
@@ -230,8 +240,14 @@ export interface ServerSocialPostRecord {
   authorUid: string;
   authorHandle: string;
   authorName: string;
+  authorAvatarUrl?: string;
   caption: string;
   sound?: string;
+  soundId?: string;
+  soundStartSec?: number;
+  soundEndSec?: number;
+  videoVolume?: number;
+  musicVolume?: number;
   visualTag?: string;
   themeIndex?: number;
   mediaUrl?: string;
@@ -247,6 +263,8 @@ export interface ServerSocialPostRecord {
   createdAt: string;
 }
 
+export type DirectMessageType = 'text' | 'voice' | 'image' | 'video' | 'file';
+
 export interface ServerDirectMessageRecord {
   id: string;
   threadId: string;
@@ -254,6 +272,13 @@ export interface ServerDirectMessageRecord {
   senderHandle: string;
   recipientHandle: string;
   text: string;
+  messageType: DirectMessageType;
+  mediaUrl?: string;
+  mimeType?: string;
+  fileName?: string;
+  fileSize?: number;
+  durationSec?: number;
+  clientRequestId?: string;
   createdAt: string;
 }
 
@@ -405,6 +430,15 @@ function rowToUserAccount(row: SqlRow): ServerUserAccount {
   const kycRaw = asStr(row.kyc_status, 'unverified');
   const kycStatus: CreatorKycProfile['kycStatus'] =
     kycRaw === 'pending' || kycRaw === 'verified' || kycRaw === 'rejected' ? kycRaw : 'unverified';
+  let interests: string[] = [];
+  try {
+    const parsed = JSON.parse(asStr(row.interests_json, '[]'));
+    if (Array.isArray(parsed)) {
+      interests = parsed.map((i) => String(i).trim()).filter(Boolean).slice(0, 10);
+    }
+  } catch {
+    interests = [];
+  }
   return {
     uid: asStr(row.uid),
     handle: asStr(row.handle),
@@ -415,6 +449,14 @@ function rowToUserAccount(row: SqlRow): ServerUserAccount {
     ageVerified: asBool(row.age_verified),
     followersCount: asNum(row.followers_count),
     followingCount: asNum(row.following_count),
+    avatarUrl: asOptStr(row.avatar_url),
+    coverUrl: asOptStr(row.cover_url),
+    bio: asOptStr(row.bio),
+    location: asOptStr(row.location),
+    websiteUrl: asOptStr(row.website_url),
+    socialLink: asOptStr(row.social_link),
+    interests,
+    verified: asBool(row.verified),
     kycStatus,
     kycLegalName: asStr(row.kyc_legal_name, ''),
     kycIdLast4: asStr(row.kyc_id_last4, ''),
@@ -640,7 +682,25 @@ function rowToSuspiciousActivity(row: SqlRow): ServerSuspiciousActivity {
   };
 }
 
+function sanitizeChatMediaUrl(url?: string): string | undefined {
+  if (!url) return undefined;
+  const trimmed = url.trim().slice(0, 1000);
+  if (trimmed.startsWith('/uploads/') || trimmed.startsWith('https://')) {
+    return trimmed;
+  }
+  return undefined;
+}
+
+function normalizeDirectMessageType(raw: unknown): DirectMessageType {
+  if (raw === 'voice' || raw === 'image' || raw === 'video' || raw === 'file') {
+    return raw;
+  }
+  return 'text';
+}
+
 function rowToDirectMessage(row: SqlRow): ServerDirectMessageRecord {
+  const rawFileSize = row.file_size;
+  const rawDuration = row.duration_sec;
   return {
     id: asStr(row.id),
     threadId: asStr(row.thread_id),
@@ -648,6 +708,19 @@ function rowToDirectMessage(row: SqlRow): ServerDirectMessageRecord {
     senderHandle: asStr(row.sender_handle),
     recipientHandle: asStr(row.recipient_handle),
     text: asStr(row.text),
+    messageType: normalizeDirectMessageType(row.message_type),
+    mediaUrl: asOptStr(row.media_url),
+    mimeType: asOptStr(row.mime_type),
+    fileName: asOptStr(row.file_name),
+    fileSize:
+      typeof rawFileSize === 'number' && Number.isFinite(rawFileSize)
+        ? Math.max(0, Math.round(rawFileSize))
+        : undefined,
+    durationSec:
+      typeof rawDuration === 'number' && Number.isFinite(rawDuration)
+        ? Math.max(0, Math.round(rawDuration * 100) / 100)
+        : undefined,
+    clientRequestId: asOptStr(row.client_request_id),
     createdAt: asStr(row.created_at),
   };
 }
@@ -682,13 +755,21 @@ function rowToSocialPost(
   const mediaType =
     mediaTypeRaw === 'image' || mediaTypeRaw === 'video' ? mediaTypeRaw : undefined;
 
+  const directAvatar = asOptStr(row.author_avatar_url);
+  const joinedAvatar = asOptStr(row.account_avatar_url);
   return {
     id: asStr(row.id),
     authorUid: asStr(row.author_uid),
     authorHandle: asStr(row.author_handle),
     authorName: asStr(row.author_name),
+    authorAvatarUrl: directAvatar || joinedAvatar,
     caption: asStr(row.caption),
     sound: asOptStr(row.sound),
+    soundId: asOptStr(row.sound_id),
+    soundStartSec: row.sound_start_sec !== null && row.sound_start_sec !== undefined ? asNum(row.sound_start_sec, 0) : undefined,
+    soundEndSec: row.sound_end_sec !== null && row.sound_end_sec !== undefined ? asNum(row.sound_end_sec, 0) : undefined,
+    videoVolume: row.video_volume !== null && row.video_volume !== undefined ? asNum(row.video_volume, 1) : undefined,
+    musicVolume: row.music_volume !== null && row.music_volume !== undefined ? asNum(row.music_volume, 0.8) : undefined,
     visualTag: asOptStr(row.visual_tag),
     themeIndex: asNum(row.theme_index, 0),
     mediaUrl: asOptStr(row.media_url),
@@ -1873,6 +1954,81 @@ export function listSuspiciousActivities(): ServerSuspiciousActivity[] {
   return rows.map(rowToSuspiciousActivity);
 }
 
+const RESERVED_CREATOR_HANDLES = new Set([
+  '@zuri_decks',
+  '@dj_kairo_nbo',
+  '@tobiwaves',
+  '@milasolaire',
+]);
+
+export function normalizeAndValidateHandle(rawHandle: string): {
+  ok: boolean;
+  handle: string;
+  error?: string;
+} {
+  const cleaned = String(rawHandle || '').trim().replace(/^@+/, '');
+  if (cleaned.length < 3 || cleaned.length > 24) {
+    return {
+      ok: false,
+      handle: `@${cleaned}`,
+      error: 'Username must be between 3 and 24 characters.',
+    };
+  }
+  if (!/^[a-zA-Z0-9_.]+$/.test(cleaned)) {
+    return {
+      ok: false,
+      handle: `@${cleaned}`,
+      error: 'Username may only contain letters, numbers, underscores, and dots.',
+    };
+  }
+  if (cleaned.startsWith('.') || cleaned.endsWith('.') || cleaned.includes('..')) {
+    return {
+      ok: false,
+      handle: `@${cleaned}`,
+      error: 'Username cannot start or end with a dot or contain consecutive dots.',
+    };
+  }
+  return { ok: true, handle: `@${cleaned}` };
+}
+
+export function checkServerHandleAvailability(
+  uid: string,
+  rawHandle: string
+): { available: boolean; normalizedHandle: string; error?: string } {
+  const validated = normalizeAndValidateHandle(rawHandle);
+  if (!validated.ok) {
+    return {
+      available: false,
+      normalizedHandle: validated.handle,
+      error: validated.error,
+    };
+  }
+  const lower = validated.handle.toLowerCase();
+  if (RESERVED_CREATOR_HANDLES.has(lower)) {
+    const ownerRow = getSqlDb()
+      .prepare('SELECT uid FROM user_accounts WHERE lower(handle) = ? LIMIT 1')
+      .get(lower) as SqlRow | undefined;
+    if (!ownerRow || asStr(ownerRow.uid) !== uid) {
+      return {
+        available: false,
+        normalizedHandle: validated.handle,
+        error: 'That username is reserved or already taken.',
+      };
+    }
+  }
+  const existing = getSqlDb()
+    .prepare('SELECT uid FROM user_accounts WHERE lower(handle) = ? AND uid != ? LIMIT 1')
+    .get(lower, uid) as SqlRow | undefined;
+  if (existing) {
+    return {
+      available: false,
+      normalizedHandle: validated.handle,
+      error: 'That username is already taken. Try another handle.',
+    };
+  }
+  return { available: true, normalizedHandle: validated.handle };
+}
+
 export function upsertServerUserAccount(input: {
   uid: string;
   handle: string;
@@ -1880,6 +2036,14 @@ export function upsertServerUserAccount(input: {
   email?: string;
   role?: 'user' | 'creator' | 'admin';
   ageVerified?: boolean;
+  avatarUrl?: string | null;
+  coverUrl?: string | null;
+  bio?: string;
+  location?: string;
+  websiteUrl?: string;
+  socialLink?: string;
+  interests?: string[];
+  verified?: boolean;
 }): ServerUserAccount {
   return runInSqlTransaction(() => {
     const db = getSqlDb();
@@ -1888,30 +2052,85 @@ export function upsertServerUserAccount(input: {
       .prepare('SELECT * FROM user_accounts WHERE uid = ?')
       .get(input.uid) as SqlRow | undefined;
     const normalizedHandle = input.handle.startsWith('@') ? input.handle : `@${input.handle}`;
+    const cleanAvatarUrl =
+      input.avatarUrl === null
+        ? ''
+        : typeof input.avatarUrl === 'string'
+        ? input.avatarUrl.trim().slice(0, 350_000)
+        : undefined;
+    const cleanCoverUrl =
+      input.coverUrl === null
+        ? ''
+        : typeof input.coverUrl === 'string'
+        ? input.coverUrl.trim().slice(0, 350_000)
+        : undefined;
+    const cleanBio =
+      typeof input.bio === 'string' ? input.bio.trim().slice(0, 240) : undefined;
+    const cleanLocation =
+      typeof input.location === 'string' ? input.location.trim().slice(0, 80) : undefined;
+    const cleanWebsiteUrl =
+      typeof input.websiteUrl === 'string' ? input.websiteUrl.trim().slice(0, 240) : undefined;
+    const cleanSocialLink =
+      typeof input.socialLink === 'string' ? input.socialLink.trim().slice(0, 240) : undefined;
+    const cleanInterests = Array.isArray(input.interests)
+      ? input.interests.map((i) => String(i).trim()).filter(Boolean).slice(0, 10)
+      : undefined;
 
     let acct: ServerUserAccount;
     if (existingRow) {
       const existing = rowToUserAccount(existingRow);
+      const nextHandle = normalizedHandle || existing.handle;
       acct = {
         ...existing,
-        handle: normalizedHandle || existing.handle,
+        handle: nextHandle,
         displayName: input.displayName || existing.displayName,
         email: input.email || existing.email,
         ageVerified: input.ageVerified ?? existing.ageVerified,
+        avatarUrl:
+          cleanAvatarUrl !== undefined ? (cleanAvatarUrl || undefined) : existing.avatarUrl,
+        coverUrl:
+          cleanCoverUrl !== undefined ? (cleanCoverUrl || undefined) : existing.coverUrl,
+        bio: cleanBio !== undefined ? cleanBio : existing.bio,
+        location: cleanLocation !== undefined ? cleanLocation : existing.location,
+        websiteUrl: cleanWebsiteUrl !== undefined ? cleanWebsiteUrl : existing.websiteUrl,
+        socialLink: cleanSocialLink !== undefined ? cleanSocialLink : existing.socialLink,
+        interests: cleanInterests ?? existing.interests ?? [],
+        verified: input.verified ?? existing.verified ?? false,
         updatedAt: now,
       };
       db.prepare(
         `UPDATE user_accounts
-         SET handle = ?, display_name = ?, email = ?, age_verified = ?, updated_at = ?
+         SET handle = ?, display_name = ?, email = ?, age_verified = ?, avatar_url = ?, cover_url = ?, bio = ?, location = ?, website_url = ?, social_link = ?, interests_json = ?, verified = ?, updated_at = ?
          WHERE uid = ?`
       ).run(
         acct.handle,
         acct.displayName,
         acct.email,
         acct.ageVerified ? 1 : 0,
+        acct.avatarUrl || '',
+        acct.coverUrl || '',
+        acct.bio || '',
+        acct.location || '',
+        acct.websiteUrl || '',
+        acct.socialLink || '',
+        JSON.stringify(acct.interests ?? []),
+        acct.verified ? 1 : 0,
         acct.updatedAt,
         acct.uid
       );
+      if (existing.handle !== acct.handle) {
+        db.prepare('UPDATE wallets SET handle = ? WHERE uid = ?').run(acct.handle, acct.uid);
+        db.prepare('UPDATE social_posts SET author_handle = ?, author_name = ? WHERE author_uid = ?').run(
+          acct.handle,
+          acct.displayName,
+          acct.uid
+        );
+      } else if (existing.displayName !== acct.displayName) {
+        db.prepare('UPDATE social_posts SET author_name = ? WHERE author_uid = ?').run(
+          acct.displayName,
+          acct.uid
+        );
+      }
     } else {
       acct = {
         uid: input.uid,
@@ -1923,13 +2142,22 @@ export function upsertServerUserAccount(input: {
         ageVerified: input.ageVerified ?? true,
         followersCount: 0,
         followingCount: 0,
+        avatarUrl: cleanAvatarUrl || undefined,
+        coverUrl: cleanCoverUrl || undefined,
+        bio: cleanBio || '',
+        location: cleanLocation || '',
+        websiteUrl: cleanWebsiteUrl || '',
+        socialLink: cleanSocialLink || '',
+        interests: cleanInterests ?? [],
+        verified: input.verified ?? false,
         createdAt: now,
         updatedAt: now,
       };
       db.prepare(
         `INSERT INTO user_accounts (
-          uid, handle, display_name, email, role, account_status, age_verified, followers_count, following_count, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          uid, handle, display_name, email, role, account_status, age_verified, followers_count, following_count,
+          avatar_url, cover_url, bio, location, website_url, social_link, interests_json, verified, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       ).run(
         acct.uid,
         acct.handle,
@@ -1940,6 +2168,14 @@ export function upsertServerUserAccount(input: {
         acct.ageVerified ? 1 : 0,
         acct.followersCount,
         acct.followingCount,
+        acct.avatarUrl || '',
+        acct.coverUrl || '',
+        acct.bio || '',
+        acct.location || '',
+        acct.websiteUrl || '',
+        acct.socialLink || '',
+        JSON.stringify(acct.interests ?? []),
+        acct.verified ? 1 : 0,
         acct.createdAt,
         acct.updatedAt
       );
@@ -4227,8 +4463,14 @@ export function createServerSocialPost(input: {
   authorUid: string;
   authorHandle: string;
   authorName: string;
+  authorAvatarUrl?: string;
   caption: string;
   sound?: string;
+  soundId?: string;
+  soundStartSec?: number;
+  soundEndSec?: number;
+  videoVolume?: number;
+  musicVolume?: number;
   visualTag?: string;
   themeIndex?: number;
   mediaUrl?: string;
@@ -4238,13 +4480,35 @@ export function createServerSocialPost(input: {
   category: string;
   hashtags?: string[];
 }): ServerSocialPostRecord {
+  const safeVideoVolume =
+    typeof input.videoVolume === 'number' && Number.isFinite(input.videoVolume)
+      ? Math.max(0, Math.min(1, input.videoVolume))
+      : 1;
+  const safeMusicVolume =
+    typeof input.musicVolume === 'number' && Number.isFinite(input.musicVolume)
+      ? Math.max(0, Math.min(1, input.musicVolume))
+      : 0.8;
+  const safeStartSec =
+    typeof input.soundStartSec === 'number' && Number.isFinite(input.soundStartSec)
+      ? Math.max(0, input.soundStartSec)
+      : 0;
+  const safeEndSec =
+    typeof input.soundEndSec === 'number' && Number.isFinite(input.soundEndSec)
+      ? Math.max(0, input.soundEndSec)
+      : 0;
   const post: ServerSocialPostRecord = {
     id: input.id || `post_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
     authorUid: input.authorUid,
     authorHandle: input.authorHandle,
     authorName: input.authorName,
+    authorAvatarUrl: input.authorAvatarUrl?.slice(0, 250_000),
     caption: input.caption.slice(0, 300),
     sound: input.sound?.slice(0, 120),
+    soundId: input.soundId?.slice(0, 64),
+    soundStartSec: safeStartSec,
+    soundEndSec: safeEndSec,
+    videoVolume: safeVideoVolume,
+    musicVolume: safeMusicVolume,
     visualTag: input.visualTag?.slice(0, 80),
     themeIndex: typeof input.themeIndex === 'number' ? input.themeIndex : 0,
     mediaUrl: input.mediaUrl?.slice(0, 500),
@@ -4263,15 +4527,22 @@ export function createServerSocialPost(input: {
   getSqlDb()
     .prepare(
       `INSERT INTO social_posts (
-        id, author_uid, author_handle, author_name, caption, sound, visual_tag, theme_index,
-        media_url, poster_url, media_type, is_private, category, hashtags_json, likes, views, reposts, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        id, author_uid, author_handle, author_name, author_avatar_url, caption, sound,
+        sound_id, sound_start_sec, sound_end_sec, video_volume, music_volume,
+        visual_tag, theme_index, media_url, poster_url, media_type, is_private, category, hashtags_json, likes, views, reposts, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         author_uid = excluded.author_uid,
         author_handle = excluded.author_handle,
         author_name = excluded.author_name,
+        author_avatar_url = COALESCE(excluded.author_avatar_url, social_posts.author_avatar_url),
         caption = excluded.caption,
         sound = excluded.sound,
+        sound_id = COALESCE(excluded.sound_id, social_posts.sound_id),
+        sound_start_sec = excluded.sound_start_sec,
+        sound_end_sec = excluded.sound_end_sec,
+        video_volume = excluded.video_volume,
+        music_volume = excluded.music_volume,
         visual_tag = excluded.visual_tag,
         theme_index = excluded.theme_index,
         media_url = excluded.media_url,
@@ -4286,8 +4557,14 @@ export function createServerSocialPost(input: {
       post.authorUid,
       post.authorHandle,
       post.authorName,
+      post.authorAvatarUrl ?? null,
       post.caption,
       post.sound ?? null,
+      post.soundId ?? null,
+      post.soundStartSec ?? 0,
+      post.soundEndSec ?? 0,
+      post.videoVolume ?? 1,
+      post.musicVolume ?? 0.8,
       post.visualTag ?? null,
       post.themeIndex ?? 0,
       post.mediaUrl ?? null,
@@ -4338,7 +4615,12 @@ export function interactServerSocialPost(
     }
 
     const updatedRow = db
-      .prepare('SELECT * FROM social_posts WHERE id = ?')
+      .prepare(
+        `SELECT p.*, NULLIF(u.avatar_url, '') AS account_avatar_url
+         FROM social_posts p
+         LEFT JOIN user_accounts u ON u.uid = p.author_uid
+         WHERE p.id = ?`
+      )
       .get(postId) as SqlRow | undefined;
     if (!updatedRow) return null;
 
@@ -4359,7 +4641,13 @@ export function interactServerSocialPost(
 export function listServerSocialPosts(): ServerSocialPostRecord[] {
   const db = getSqlDb();
   const postRows = db
-    .prepare('SELECT * FROM social_posts ORDER BY created_at DESC LIMIT 1000')
+    .prepare(
+      `SELECT p.*, NULLIF(u.avatar_url, '') AS account_avatar_url
+       FROM social_posts p
+       LEFT JOIN user_accounts u ON u.uid = p.author_uid
+       ORDER BY p.created_at DESC
+       LIMIT 1000`
+    )
     .all() as SqlRow[];
   if (postRows.length === 0) return [];
 
@@ -4388,6 +4676,174 @@ export function listServerSocialPosts(): ServerSocialPostRecord[] {
   }
 
   return postRows.map((row) => rowToSocialPost(row, commentsByPost.get(asStr(row.id)) ?? []));
+}
+
+export interface ServerCreatorProfileResult {
+  uid: string;
+  handle: string;
+  displayName: string;
+  bio: string;
+  avatarUrl?: string;
+  coverUrl?: string;
+  location?: string;
+  websiteUrl?: string;
+  socialLink?: string;
+  verified: boolean;
+  interests: string[];
+  followersCount: number;
+  followingCount: number;
+  likesCount: number;
+  isFollowed: boolean;
+  posts: ServerSocialPostRecord[];
+}
+
+export function getServerCreatorProfile(input: {
+  uid?: string;
+  handle?: string;
+  viewerUid?: string;
+}): ServerCreatorProfileResult | null {
+  const db = getSqlDb();
+  const rawUid = String(input.uid || '').trim();
+  const rawHandle = String(input.handle || '').trim();
+  const normalizedHandle = rawHandle
+    ? rawHandle.startsWith('@')
+      ? rawHandle
+      : `@${rawHandle}`
+    : '';
+
+  let acctRow: SqlRow | undefined;
+  if (rawUid) {
+    acctRow = db
+      .prepare('SELECT * FROM user_accounts WHERE uid = ? LIMIT 1')
+      .get(rawUid) as SqlRow | undefined;
+  }
+  if (!acctRow && normalizedHandle) {
+    acctRow = db
+      .prepare('SELECT * FROM user_accounts WHERE lower(handle) = ? LIMIT 1')
+      .get(normalizedHandle.toLowerCase()) as SqlRow | undefined;
+  }
+
+  const acct = acctRow ? rowToUserAccount(acctRow) : undefined;
+  const resolvedUid = acct?.uid || rawUid;
+  const resolvedHandle = acct?.handle || normalizedHandle;
+
+  const postRows = (
+    resolvedUid && resolvedHandle
+      ? db
+          .prepare(
+            `SELECT p.*, NULLIF(u.avatar_url, '') AS account_avatar_url
+             FROM social_posts p
+             LEFT JOIN user_accounts u ON u.uid = p.author_uid
+             WHERE p.is_private = 0
+               AND (p.author_uid = ? OR lower(p.author_handle) = ?)
+             ORDER BY p.created_at DESC
+             LIMIT 200`
+          )
+          .all(resolvedUid, resolvedHandle.toLowerCase())
+      : resolvedUid
+      ? db
+          .prepare(
+            `SELECT p.*, NULLIF(u.avatar_url, '') AS account_avatar_url
+             FROM social_posts p
+             LEFT JOIN user_accounts u ON u.uid = p.author_uid
+             WHERE p.is_private = 0 AND p.author_uid = ?
+             ORDER BY p.created_at DESC
+             LIMIT 200`
+          )
+          .all(resolvedUid)
+      : resolvedHandle
+      ? db
+          .prepare(
+            `SELECT p.*, NULLIF(u.avatar_url, '') AS account_avatar_url
+             FROM social_posts p
+             LEFT JOIN user_accounts u ON u.uid = p.author_uid
+             WHERE p.is_private = 0 AND lower(p.author_handle) = ?
+             ORDER BY p.created_at DESC
+             LIMIT 200`
+          )
+          .all(resolvedHandle.toLowerCase())
+      : []
+  ) as SqlRow[];
+
+  if (!acct && postRows.length === 0) {
+    return null;
+  }
+
+  const postIds = postRows.map((p) => asStr(p.id));
+  const commentsByPost = new Map<
+    string,
+    Array<{ id: string; userHandle: string; text: string; createdAt: string }>
+  >();
+  if (postIds.length > 0) {
+    const placeholders = postIds.map(() => '?').join(',');
+    const cmtRows = db
+      .prepare(
+        `SELECT * FROM post_comments WHERE post_id IN (${placeholders}) ORDER BY created_at ASC`
+      )
+      .all(...(postIds as SQLInputValue[])) as SqlRow[];
+    for (const c of cmtRows) {
+      const pid = asStr(c.post_id);
+      const list = commentsByPost.get(pid) ?? [];
+      list.push({
+        id: asStr(c.id),
+        userHandle: asStr(c.user_handle),
+        text: asStr(c.text),
+        createdAt: asStr(c.created_at),
+      });
+      commentsByPost.set(pid, list);
+    }
+  }
+
+  const posts = postRows.map((row) =>
+    rowToSocialPost(row, commentsByPost.get(asStr(row.id)) ?? [])
+  );
+  const firstPost = posts[0];
+  const finalHandle = acct?.handle || firstPost?.authorHandle || resolvedHandle;
+  const finalUid = acct?.uid || firstPost?.authorUid || resolvedUid || finalHandle;
+  const finalName =
+    acct?.displayName || firstPost?.authorName || finalHandle.replace(/^@/, '') || 'Vybe Creator';
+
+  const followRow = finalHandle
+    ? (db
+        .prepare('SELECT COUNT(*) AS cnt FROM follows WHERE lower(target_handle) = ?')
+        .get(finalHandle.toLowerCase()) as SqlRow | undefined)
+    : undefined;
+  const followingRow = finalUid
+    ? (db
+        .prepare('SELECT COUNT(*) AS cnt FROM follows WHERE follower_uid = ?')
+        .get(finalUid) as SqlRow | undefined)
+    : undefined;
+  const viewerFollowRow =
+    input.viewerUid && finalHandle
+      ? (db
+          .prepare(
+            'SELECT 1 AS ok FROM follows WHERE follower_uid = ? AND lower(target_handle) = ? LIMIT 1'
+          )
+          .get(input.viewerUid, finalHandle.toLowerCase()) as SqlRow | undefined)
+      : undefined;
+
+  const likesCount = posts.reduce((sum, p) => sum + Math.max(0, p.likes || 0), 0);
+  const followersCount = Math.max(asNum(followRow?.cnt, 0), acct?.followersCount ?? 0);
+  const followingCount = Math.max(asNum(followingRow?.cnt, 0), acct?.followingCount ?? 0);
+
+  return {
+    uid: finalUid,
+    handle: finalHandle,
+    displayName: finalName,
+    bio: acct?.bio || '',
+    avatarUrl: acct?.avatarUrl || firstPost?.authorAvatarUrl || undefined,
+    coverUrl: acct?.coverUrl || undefined,
+    location: acct?.location || undefined,
+    websiteUrl: acct?.websiteUrl || undefined,
+    socialLink: acct?.socialLink || undefined,
+    verified: Boolean(acct?.verified),
+    interests: acct?.interests ?? [],
+    followersCount,
+    followingCount,
+    likesCount,
+    isFollowed: Boolean(viewerFollowRow),
+    posts,
+  };
 }
 
 export function createServerFollow(followerUid: string, targetHandle: string): { created: boolean } {
@@ -4529,30 +4985,88 @@ export function createServerDirectMessage(input: {
   senderHandle: string;
   recipientHandle: string;
   text: string;
+  messageType?: DirectMessageType;
+  mediaUrl?: string;
+  mimeType?: string;
+  fileName?: string;
+  fileSize?: number;
+  durationSec?: number;
+  clientRequestId?: string;
 }): ServerDirectMessageRecord {
+  const db = getSqlDb();
+  const cleanClientReqId = input.clientRequestId
+    ? String(input.clientRequestId).trim().slice(0, 80)
+    : undefined;
+  if (cleanClientReqId) {
+    const existing = db
+      .prepare(
+        'SELECT * FROM direct_messages WHERE sender_uid = ? AND client_request_id = ? LIMIT 1'
+      )
+      .get(input.senderUid, cleanClientReqId) as SqlRow | undefined;
+    if (existing) {
+      return rowToDirectMessage(existing);
+    }
+  }
+
+  const safeMediaUrl = sanitizeChatMediaUrl(input.mediaUrl);
+  const safeFileName = input.fileName
+    ? path
+        .basename(String(input.fileName).replace(/\\/g, '/'))
+        .replace(/[\u0000-\u001f\u007f]/g, '_')
+        .slice(0, 160)
+    : undefined;
+  const safeMimeType = input.mimeType
+    ? String(input.mimeType).split(';')[0].trim().toLowerCase().slice(0, 120)
+    : undefined;
+  const safeFileSize =
+    typeof input.fileSize === 'number' && Number.isFinite(input.fileSize) && input.fileSize >= 0
+      ? Math.min(25 * 1024 * 1024, Math.round(input.fileSize))
+      : undefined;
+  const safeDuration =
+    typeof input.durationSec === 'number' &&
+    Number.isFinite(input.durationSec) &&
+    input.durationSec >= 0
+      ? Math.min(3600, Math.round(input.durationSec * 100) / 100)
+      : undefined;
+
   const msg: ServerDirectMessageRecord = {
     id: `dm_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-    threadId: input.threadId,
+    threadId: input.threadId.slice(0, 80),
     senderUid: input.senderUid,
-    senderHandle: input.senderHandle,
-    recipientHandle: input.recipientHandle,
+    senderHandle: input.senderHandle.slice(0, 60),
+    recipientHandle: input.recipientHandle.slice(0, 60),
     text: input.text.slice(0, 1000),
+    messageType: normalizeDirectMessageType(input.messageType),
+    mediaUrl: safeMediaUrl,
+    mimeType: safeMimeType,
+    fileName: safeFileName,
+    fileSize: safeFileSize,
+    durationSec: safeDuration,
+    clientRequestId: cleanClientReqId,
     createdAt: new Date().toISOString(),
   };
-  getSqlDb()
-    .prepare(
-      `INSERT INTO direct_messages (id, thread_id, sender_uid, sender_handle, recipient_handle, text, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`
-    )
-    .run(
-      msg.id,
-      msg.threadId,
-      msg.senderUid,
-      msg.senderHandle,
-      msg.recipientHandle,
-      msg.text,
-      msg.createdAt
-    );
+
+  db.prepare(
+    `INSERT INTO direct_messages (
+      id, thread_id, sender_uid, sender_handle, recipient_handle, text,
+      message_type, media_url, mime_type, file_name, file_size, duration_sec, client_request_id, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    msg.id,
+    msg.threadId,
+    msg.senderUid,
+    msg.senderHandle,
+    msg.recipientHandle,
+    msg.text,
+    msg.messageType,
+    msg.mediaUrl ?? null,
+    msg.mimeType ?? null,
+    msg.fileName ?? null,
+    msg.fileSize ?? null,
+    msg.durationSec ?? null,
+    msg.clientRequestId ?? null,
+    msg.createdAt
+  );
   return msg;
 }
 
@@ -4572,15 +5086,27 @@ export function listAllServerDirectMessagesForUser(
     ? (getSqlDb()
         .prepare(
           `SELECT * FROM direct_messages
-           WHERE sender_uid = ? OR lower(sender_handle) = ? OR lower(recipient_handle) = ?
+           WHERE sender_uid = ?
+              OR lower(sender_handle) = ?
+              OR lower(recipient_handle) = ?
+              OR thread_id = 'grp-builders'
+              OR (thread_id LIKE 'grp-%' AND thread_id IN (
+                SELECT DISTINCT thread_id FROM direct_messages WHERE sender_uid = ? OR lower(sender_handle) = ?
+              ))
            ORDER BY created_at DESC LIMIT 2000`
         )
-        .all(uid, normHandle, normHandle) as SqlRow[])
+        .all(uid, normHandle, normHandle, uid, normHandle) as SqlRow[])
     : (getSqlDb()
         .prepare(
-          'SELECT * FROM direct_messages WHERE sender_uid = ? ORDER BY created_at DESC LIMIT 2000'
+          `SELECT * FROM direct_messages
+           WHERE sender_uid = ?
+              OR thread_id = 'grp-builders'
+              OR (thread_id LIKE 'grp-%' AND thread_id IN (
+                SELECT DISTINCT thread_id FROM direct_messages WHERE sender_uid = ?
+              ))
+           ORDER BY created_at DESC LIMIT 2000`
         )
-        .all(uid) as SqlRow[]);
+        .all(uid, uid) as SqlRow[]);
   return rows.map(rowToDirectMessage);
 }
 
@@ -4720,14 +5246,81 @@ export function getSoundsDirectory(): string {
   return SOUNDS_DIR;
 }
 
+function parseTagsJson(raw: SQLOutputValue | undefined): string[] {
+  try {
+    const parsed = JSON.parse(asStr(raw, '[]'));
+    if (Array.isArray(parsed)) {
+      return parsed.map((t) => String(t).trim()).filter(Boolean).slice(0, 10);
+    }
+  } catch {
+    // ignore invalid json
+  }
+  return [];
+}
+
+function rowToStoredPlatformSound(
+  r: SqlRow,
+  opts?: { savedSet?: Set<string>; videoUsesCount?: number }
+): StoredPlatformSound {
+  const id = asStr(r.id);
+  const modRaw = asStr(r.moderation_status, 'active');
+  const moderationStatus: SoundModerationStatus =
+    modRaw === 'restricted' || modRaw === 'removed' ? modRaw : 'active';
+  const storedUses = asNum(r.uses_count, 0);
+  const usesCount =
+    typeof opts?.videoUsesCount === 'number'
+      ? Math.max(storedUses, opts.videoUsesCount)
+      : storedUses;
+  const artist = asStr(r.artist, '').trim();
+  return {
+    id,
+    title: asStr(r.title),
+    label: asStr(r.label),
+    artist: artist || asStr(r.uploader_handle, '@creator').replace(/^@/, ''),
+    album: asOptStr(r.album),
+    coverUrl: asOptStr(r.cover_url),
+    description: asOptStr(r.description),
+    genre: asStr(r.genre, 'Afrobeats') || 'Afrobeats',
+    tags: parseTagsJson(r.tags_json),
+    durationSec: asNum(r.duration_sec, 0),
+    allowReuse: asBool(r.allow_reuse ?? 1) && moderationStatus === 'active',
+    rightsDeclared: asBool(r.rights_declared ?? 1),
+    playsCount: asNum(r.plays_count, 0),
+    uniqueListenersCount: asNum(r.unique_listeners_count, 0),
+    savesCount: asNum(r.saves_count, 0),
+    isSavedByMe: opts?.savedSet ? opts.savedSet.has(id) : false,
+    moderationStatus,
+    copyrightReported: asBool(r.copyright_reported ?? 0),
+    audioUrl: `/api/sounds/file/${id}`,
+    uploaderUid: asStr(r.uploader_uid, ''),
+    uploaderHandle: asStr(r.uploader_handle, '@creator'),
+    usesCount,
+    mimeType: asStr(r.mime_type, 'audio/mpeg'),
+    sizeBytes: asNum(r.size_bytes, 0),
+    createdAt: asStr(r.created_at),
+  };
+}
+
 export function saveUploadedPhoneSound(params: {
   fileName: string;
   mimeType: string;
   buffer: Buffer;
   title?: string;
+  artist?: string;
+  album?: string;
+  coverUrl?: string;
+  description?: string;
+  genre?: string;
+  tags?: string[];
+  durationSec?: number;
+  allowReuse?: boolean;
+  rightsDeclared?: boolean;
   uploaderUid?: string;
   uploaderHandle?: string;
 }): StoredPlatformSound | { error: string } {
+  if (params.rightsDeclared === false) {
+    return { error: 'Ownership or permission declaration is required to publish music.' };
+  }
   if (!Buffer.isBuffer(params.buffer) || params.buffer.length === 0) {
     return { error: 'Audio file cannot be empty.' };
   }
@@ -4765,17 +5358,37 @@ export function saveUploadedPhoneSound(params: {
       .replace(/[^\w\s&'.-]/g, '')
       .trim()
       .slice(0, 72) || 'Uploaded Track';
-  const label = `${cleanBase} — Phone Upload`;
-  const createdAt = new Date().toISOString();
   const uploaderUid = String(params.uploaderUid || 'guest').slice(0, 128);
   const uploaderHandle = String(params.uploaderHandle || '@creator').slice(0, 40);
+  const cleanArtist =
+    (params.artist || uploaderHandle.replace(/^@/, '') || 'Creator')
+      .replace(/[^\w\s&'.-]/g, '')
+      .trim()
+      .slice(0, 64) || 'Creator';
+  const label = `${cleanBase} — ${cleanArtist}`;
+  const cleanAlbum = String(params.album || '').trim().slice(0, 72);
+  const cleanCoverUrl = String(params.coverUrl || '').trim().slice(0, 250_000);
+  const cleanDesc = String(params.description || '').trim().slice(0, 400);
+  const cleanGenre = String(params.genre || 'Afrobeats').trim().slice(0, 40) || 'Afrobeats';
+  const cleanTags = Array.isArray(params.tags)
+    ? params.tags.map((t) => String(t).trim().slice(0, 28)).filter(Boolean).slice(0, 10)
+    : [];
+  const durationSec =
+    typeof params.durationSec === 'number' && Number.isFinite(params.durationSec)
+      ? Math.max(0, Math.min(3600, Math.round(params.durationSec * 10) / 10))
+      : 0;
+  const allowReuse = params.allowReuse !== false;
+  const createdAt = new Date().toISOString();
 
   getSqlDb()
     .prepare(
       `INSERT INTO platform_sounds (
         id, title, label, original_filename, mime_type, file_path, size_bytes,
-        uploader_uid, uploader_handle, uses_count, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        uploader_uid, uploader_handle, uses_count, artist, album, cover_url,
+        description, genre, tags_json, duration_sec, allow_reuse, rights_declared,
+        plays_count, unique_listeners_count, saves_count, moderation_status,
+        copyright_reported, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       id,
@@ -4787,7 +5400,21 @@ export function saveUploadedPhoneSound(params: {
       params.buffer.length,
       uploaderUid,
       uploaderHandle,
+      0,
+      cleanArtist,
+      cleanAlbum,
+      cleanCoverUrl,
+      cleanDesc,
+      cleanGenre,
+      JSON.stringify(cleanTags),
+      durationSec,
+      allowReuse ? 1 : 0,
       1,
+      0,
+      0,
+      0,
+      'active',
+      0,
       createdAt
     );
 
@@ -4795,30 +5422,352 @@ export function saveUploadedPhoneSound(params: {
     id,
     title: cleanBase,
     label,
+    artist: cleanArtist,
+    album: cleanAlbum || undefined,
+    coverUrl: cleanCoverUrl || undefined,
+    description: cleanDesc || undefined,
+    genre: cleanGenre,
+    tags: cleanTags,
+    durationSec,
+    allowReuse,
+    rightsDeclared: true,
+    playsCount: 0,
+    uniqueListenersCount: 0,
+    savesCount: 0,
+    isSavedByMe: false,
+    moderationStatus: 'active',
+    copyrightReported: false,
     audioUrl: `/api/sounds/file/${id}`,
+    uploaderUid,
     uploaderHandle,
-    usesCount: 1,
+    usesCount: 0,
     mimeType: resolvedMime,
     sizeBytes: params.buffer.length,
     createdAt,
   };
 }
 
-export function listStoredPlatformSounds(): StoredPlatformSound[] {
-  const rows = getSqlDb()
-    .prepare('SELECT * FROM platform_sounds ORDER BY created_at DESC LIMIT 200')
-    .all() as SqlRow[];
-  return rows.map((r) => ({
-    id: asStr(r.id),
-    title: asStr(r.title),
-    label: asStr(r.label),
-    audioUrl: `/api/sounds/file/${asStr(r.id)}`,
-    uploaderHandle: asStr(r.uploader_handle, '@creator'),
-    usesCount: asNum(r.uses_count, 1),
-    mimeType: asStr(r.mime_type, 'audio/mpeg'),
-    sizeBytes: asNum(r.size_bytes, 0),
-    createdAt: asStr(r.created_at),
-  }));
+export function listStoredPlatformSounds(opts?: {
+  query?: string;
+  genre?: string;
+  uploaderUid?: string;
+  viewerUid?: string;
+  includeRemoved?: boolean;
+}): StoredPlatformSound[] {
+  const db = getSqlDb();
+  const clauses: string[] = [];
+  const params: SQLInputValue[] = [];
+  if (!opts?.includeRemoved) {
+    clauses.push("COALESCE(moderation_status, 'active') != 'removed'");
+  }
+  if (opts?.uploaderUid) {
+    clauses.push('uploader_uid = ?');
+    params.push(opts.uploaderUid);
+  }
+  if (opts?.genre && opts.genre.toLowerCase() !== 'all' && opts.genre.toLowerCase() !== 'music') {
+    clauses.push('lower(genre) = lower(?)');
+    params.push(opts.genre);
+  }
+  const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+  const rows = db
+    .prepare(`SELECT * FROM platform_sounds ${whereSql} ORDER BY created_at DESC LIMIT 250`)
+    .all(...params) as SqlRow[];
+
+  const savedSet = new Set<string>();
+  if (opts?.viewerUid) {
+    const savedRows = db
+      .prepare('SELECT sound_id FROM sound_saves WHERE uid = ?')
+      .all(opts.viewerUid) as SqlRow[];
+    for (const sr of savedRows) {
+      savedSet.add(asStr(sr.sound_id));
+    }
+  }
+
+  const mapped = rows.map((r) => rowToStoredPlatformSound(r, { savedSet }));
+  const q = opts?.query?.trim().toLowerCase();
+  if (!q) return mapped;
+  return mapped.filter(
+    (s) =>
+      s.title.toLowerCase().includes(q) ||
+      (s.artist || '').toLowerCase().includes(q) ||
+      (s.album || '').toLowerCase().includes(q) ||
+      (s.genre || '').toLowerCase().includes(q) ||
+      s.uploaderHandle.toLowerCase().includes(q) ||
+      (s.tags || []).some((t) => t.toLowerCase().includes(q))
+  );
+}
+
+export function getStoredSoundDetail(
+  soundId: string,
+  viewerUid?: string
+): { sound: StoredPlatformSound; videos: ServerSocialPostRecord[] } | null {
+  const db = getSqlDb();
+  const row = db
+    .prepare('SELECT * FROM platform_sounds WHERE id = ? LIMIT 1')
+    .get(soundId) as SqlRow | undefined;
+  if (!row) return null;
+  if (asStr(row.moderation_status, 'active') === 'removed') return null;
+
+  const savedSet = new Set<string>();
+  if (viewerUid) {
+    const savedRow = db
+      .prepare('SELECT sound_id FROM sound_saves WHERE sound_id = ? AND uid = ? LIMIT 1')
+      .get(soundId, viewerUid) as SqlRow | undefined;
+    if (savedRow) savedSet.add(soundId);
+  }
+
+  const label = asStr(row.label);
+  const title = asStr(row.title);
+  const postRows = db
+    .prepare(
+      `SELECT p.*, NULLIF(u.avatar_url, '') AS account_avatar_url
+       FROM social_posts p
+       LEFT JOIN user_accounts u ON u.uid = p.author_uid
+       WHERE p.is_private = 0
+         AND (p.sound_id = ? OR lower(COALESCE(p.sound, '')) = lower(?) OR lower(COALESCE(p.sound, '')) = lower(?))
+       ORDER BY p.created_at DESC
+       LIMIT 60`
+    )
+    .all(soundId, label, title) as SqlRow[];
+  const videos = postRows.map((pr) => rowToSocialPost(pr, []));
+  const sound = rowToStoredPlatformSound(row, {
+    savedSet,
+    videoUsesCount: videos.length,
+  });
+  return { sound, videos };
+}
+
+export function updateStoredSoundMetadata(
+  soundId: string,
+  actorUid: string,
+  isAdmin: boolean,
+  patch: {
+    title?: string;
+    artist?: string;
+    album?: string;
+    coverUrl?: string;
+    description?: string;
+    genre?: string;
+    tags?: string[];
+    allowReuse?: boolean;
+  }
+): StoredPlatformSound | { error: string; status: number } {
+  const db = getSqlDb();
+  const row = db
+    .prepare('SELECT * FROM platform_sounds WHERE id = ? LIMIT 1')
+    .get(soundId) as SqlRow | undefined;
+  if (!row) return { error: 'Music track not found.', status: 404 };
+  const ownerUid = asStr(row.uploader_uid);
+  if (ownerUid !== actorUid && !isAdmin) {
+    return { error: 'Only the uploader or an admin can edit this track.', status: 403 };
+  }
+
+  const nextTitle =
+    typeof patch.title === 'string' && patch.title.trim()
+      ? patch.title.trim().slice(0, 72)
+      : asStr(row.title);
+  const nextArtist =
+    typeof patch.artist === 'string' ? patch.artist.trim().slice(0, 64) : asStr(row.artist);
+  const nextLabel = nextArtist ? `${nextTitle} — ${nextArtist}` : asStr(row.label);
+  const nextAlbum =
+    typeof patch.album === 'string' ? patch.album.trim().slice(0, 72) : asStr(row.album);
+  const nextCoverUrl =
+    typeof patch.coverUrl === 'string' ? patch.coverUrl.trim().slice(0, 250_000) : asStr(row.cover_url);
+  const nextDesc =
+    typeof patch.description === 'string'
+      ? patch.description.trim().slice(0, 400)
+      : asStr(row.description);
+  const nextGenre =
+    typeof patch.genre === 'string' && patch.genre.trim()
+      ? patch.genre.trim().slice(0, 40)
+      : asStr(row.genre, 'Afrobeats');
+  const nextTagsJson = Array.isArray(patch.tags)
+    ? JSON.stringify(patch.tags.map((t) => String(t).trim().slice(0, 28)).filter(Boolean).slice(0, 10))
+    : asStr(row.tags_json, '[]');
+  const nextAllowReuse =
+    typeof patch.allowReuse === 'boolean' ? (patch.allowReuse ? 1 : 0) : asNum(row.allow_reuse, 1);
+
+  db.prepare(
+    `UPDATE platform_sounds
+     SET title = ?, label = ?, artist = ?, album = ?, cover_url = ?, description = ?,
+         genre = ?, tags_json = ?, allow_reuse = ?
+     WHERE id = ?`
+  ).run(
+    nextTitle,
+    nextLabel,
+    nextArtist,
+    nextAlbum,
+    nextCoverUrl,
+    nextDesc,
+    nextGenre,
+    nextTagsJson,
+    nextAllowReuse,
+    soundId
+  );
+
+  const updated = db
+    .prepare('SELECT * FROM platform_sounds WHERE id = ? LIMIT 1')
+    .get(soundId) as SqlRow;
+  return rowToStoredPlatformSound(updated);
+}
+
+export function recordStoredSoundPlay(
+  soundId: string,
+  listenerKey: string
+): { ok: boolean; playsCount: number; uniqueListenersCount: number } | null {
+  return runInSqlTransaction(() => {
+    const db = getSqlDb();
+    const existing = db
+      .prepare('SELECT id, moderation_status FROM platform_sounds WHERE id = ? LIMIT 1')
+      .get(soundId) as SqlRow | undefined;
+    if (!existing || asStr(existing.moderation_status, 'active') === 'removed') {
+      return null;
+    }
+    const safeKey = String(listenerKey || 'anon').slice(0, 128);
+    db.prepare(
+      'INSERT INTO sound_plays (id, sound_id, listener_key, created_at) VALUES (?, ?, ?, ?)'
+    ).run(
+      `splay_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+      soundId,
+      safeKey,
+      new Date().toISOString()
+    );
+    const uniqRow = db
+      .prepare('SELECT COUNT(DISTINCT listener_key) AS cnt FROM sound_plays WHERE sound_id = ?')
+      .get(soundId) as SqlRow | undefined;
+    const uniqCount = Math.max(1, asNum(uniqRow?.cnt, 1));
+    db.prepare(
+      'UPDATE platform_sounds SET plays_count = COALESCE(plays_count, 0) + 1, unique_listeners_count = ? WHERE id = ?'
+    ).run(uniqCount, soundId);
+    const updated = db
+      .prepare('SELECT plays_count, unique_listeners_count FROM platform_sounds WHERE id = ?')
+      .get(soundId) as SqlRow | undefined;
+    return {
+      ok: true,
+      playsCount: asNum(updated?.plays_count, 1),
+      uniqueListenersCount: asNum(updated?.unique_listeners_count, uniqCount),
+    };
+  });
+}
+
+export function toggleStoredSoundSave(
+  soundId: string,
+  uid: string
+): { ok: boolean; saved: boolean; savesCount: number } | null {
+  return runInSqlTransaction(() => {
+    const db = getSqlDb();
+    const existing = db
+      .prepare('SELECT id, moderation_status FROM platform_sounds WHERE id = ? LIMIT 1')
+      .get(soundId) as SqlRow | undefined;
+    if (!existing || asStr(existing.moderation_status, 'active') === 'removed') {
+      return null;
+    }
+    const savedRow = db
+      .prepare('SELECT sound_id FROM sound_saves WHERE sound_id = ? AND uid = ? LIMIT 1')
+      .get(soundId, uid) as SqlRow | undefined;
+    let saved = false;
+    if (savedRow) {
+      db.prepare('DELETE FROM sound_saves WHERE sound_id = ? AND uid = ?').run(soundId, uid);
+      saved = false;
+    } else {
+      db.prepare('INSERT INTO sound_saves (sound_id, uid, created_at) VALUES (?, ?, ?)').run(
+        soundId,
+        uid,
+        new Date().toISOString()
+      );
+      saved = true;
+    }
+    const cntRow = db
+      .prepare('SELECT COUNT(*) AS cnt FROM sound_saves WHERE sound_id = ?')
+      .get(soundId) as SqlRow | undefined;
+    const savesCount = asNum(cntRow?.cnt, 0);
+    db.prepare('UPDATE platform_sounds SET saves_count = ? WHERE id = ?').run(savesCount, soundId);
+    return { ok: true, saved, savesCount };
+  });
+}
+
+export function reportStoredSoundCopyright(params: {
+  soundId: string;
+  reporterUid: string;
+  reporterHandle: string;
+  reason: string;
+}): ServerModerationReport | null {
+  const db = getSqlDb();
+  const existing = db
+    .prepare('SELECT id FROM platform_sounds WHERE id = ? LIMIT 1')
+    .get(params.soundId) as SqlRow | undefined;
+  if (!existing) return null;
+  db.prepare('UPDATE platform_sounds SET copyright_reported = 1 WHERE id = ?').run(params.soundId);
+  return addModerationReport({
+    id: `rep_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+    reporterUid: params.reporterUid,
+    reporterHandle: params.reporterHandle,
+    targetType: 'sound',
+    targetId: params.soundId,
+    reason: params.reason.trim().slice(0, 300),
+    status: 'open',
+    source: 'user',
+    createdAt: new Date().toISOString(),
+  });
+}
+
+export function getMusicCreatorDashboard(uid: string): MusicCreatorDashboardSummary {
+  const tracks = listStoredPlatformSounds({
+    uploaderUid: uid,
+    viewerUid: uid,
+    includeRemoved: false,
+  });
+  return {
+    totalTracks: tracks.length,
+    totalPlays: tracks.reduce((sum, t) => sum + (t.playsCount ?? 0), 0),
+    totalUniqueListeners: tracks.reduce((sum, t) => sum + (t.uniqueListenersCount ?? 0), 0),
+    totalVideosCreated: tracks.reduce((sum, t) => sum + (t.usesCount ?? 0), 0),
+    totalSaves: tracks.reduce((sum, t) => sum + (t.savesCount ?? 0), 0),
+    tracks,
+  };
+}
+
+export function moderateStoredSound(
+  soundId: string,
+  patch: { moderationStatus?: SoundModerationStatus; allowReuse?: boolean }
+): StoredPlatformSound | null {
+  return runInSqlTransaction(() => {
+    const db = getSqlDb();
+    const row = db
+      .prepare('SELECT * FROM platform_sounds WHERE id = ? LIMIT 1')
+      .get(soundId) as SqlRow | undefined;
+    if (!row) return null;
+    const nextStatus: SoundModerationStatus =
+      patch.moderationStatus === 'active' ||
+      patch.moderationStatus === 'restricted' ||
+      patch.moderationStatus === 'removed'
+        ? patch.moderationStatus
+        : (asStr(row.moderation_status, 'active') as SoundModerationStatus);
+    const nextAllowReuse =
+      nextStatus !== 'active'
+        ? 0
+        : typeof patch.allowReuse === 'boolean'
+        ? patch.allowReuse
+          ? 1
+          : 0
+        : asNum(row.allow_reuse, 1);
+    const nextReported = nextStatus === 'active' ? 0 : asNum(row.copyright_reported, 0);
+
+    db.prepare(
+      'UPDATE platform_sounds SET moderation_status = ?, allow_reuse = ?, copyright_reported = ? WHERE id = ?'
+    ).run(nextStatus, nextAllowReuse, nextReported, soundId);
+
+    if (nextStatus === 'restricted' || nextStatus === 'removed') {
+      db.prepare(
+        "UPDATE moderation_reports SET status = 'resolved' WHERE target_type = 'sound' AND target_id = ?"
+      ).run(soundId);
+    }
+
+    const updated = db
+      .prepare('SELECT * FROM platform_sounds WHERE id = ? LIMIT 1')
+      .get(soundId) as SqlRow;
+    return rowToStoredPlatformSound(updated);
+  });
 }
 
 export function getStoredSoundFileInfo(soundId: string): {
@@ -4827,9 +5776,9 @@ export function getStoredSoundFileInfo(soundId: string): {
   resolvedPath: string;
 } | null {
   const row = getSqlDb()
-    .prepare('SELECT id, mime_type, file_path FROM platform_sounds WHERE id = ? LIMIT 1')
+    .prepare('SELECT id, mime_type, file_path, moderation_status FROM platform_sounds WHERE id = ? LIMIT 1')
     .get(soundId) as SqlRow | undefined;
-  if (!row) return null;
+  if (!row || asStr(row.moderation_status, 'active') === 'removed') return null;
   ensureSoundsDir();
   const rel = path.basename(asStr(row.file_path));
   const resolvedPath = path.resolve(SOUNDS_DIR, rel);
@@ -4843,13 +5792,26 @@ export function getStoredSoundFileInfo(soundId: string): {
   };
 }
 
-export function incrementStoredSoundUses(soundId: string): number {
+export function incrementStoredSoundUses(
+  soundId: string
+): { ok: true; usesCount: number } | { ok: false; error: string; status: number } {
   const db = getSqlDb();
-  db.prepare('UPDATE platform_sounds SET uses_count = uses_count + 1 WHERE id = ?').run(soundId);
   const row = db
+    .prepare('SELECT id, allow_reuse, moderation_status FROM platform_sounds WHERE id = ? LIMIT 1')
+    .get(soundId) as SqlRow | undefined;
+  if (!row || asStr(row.moderation_status, 'active') === 'removed') {
+    return { ok: false, error: 'Sound track not found.', status: 404 };
+  }
+  if (asStr(row.moderation_status, 'active') !== 'active' || !asBool(row.allow_reuse ?? 1)) {
+    return { ok: false, error: 'Sound reuse is disabled for this track.', status: 403 };
+  }
+  db.prepare('UPDATE platform_sounds SET uses_count = COALESCE(uses_count, 0) + 1 WHERE id = ?').run(
+    soundId
+  );
+  const updated = db
     .prepare('SELECT uses_count FROM platform_sounds WHERE id = ?')
     .get(soundId) as SqlRow | undefined;
-  return asNum(row?.uses_count, 1);
+  return { ok: true, usesCount: asNum(updated?.uses_count, 1) };
 }
 
 /* ================= TIKTOK-STYLE MULTI-STREAM MONETIZATION (USD) ================= */

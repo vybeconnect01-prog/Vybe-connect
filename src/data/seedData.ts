@@ -85,6 +85,9 @@ export const SOUNDTRACK_OPTIONS: string[] = [
 export interface TrendingSoundItem {
   id: string;
   title: string;
+  artist: string;
+  genre: string;
+  durationSec: number;
   uses: string;
   category: string;
   themeIndex: number;
@@ -94,6 +97,9 @@ export const TRENDING_SOUNDS: TrendingSoundItem[] = [
   {
     id: 'snd-kilimani',
     title: 'Kilimani Sunrise',
+    artist: 'Zuri Decks',
+    genre: 'Afrobeats',
+    durationSec: 162,
     uses: '48K uses',
     category: 'Music',
     themeIndex: 0,
@@ -101,6 +107,9 @@ export const TRENDING_SOUNDS: TrendingSoundItem[] = [
   {
     id: 'snd-kizomba',
     title: 'Kizomba Slow',
+    artist: 'Mila Solaire',
+    genre: 'Kizomba',
+    durationSec: 198,
     uses: '33K uses',
     category: 'Music',
     themeIndex: 1,
@@ -108,13 +117,19 @@ export const TRENDING_SOUNDS: TrendingSoundItem[] = [
   {
     id: 'snd-percussion',
     title: 'Market Percussion',
+    artist: 'Tobi Waves',
+    genre: 'Percussion',
+    durationSec: 145,
     uses: '22K uses',
     category: 'Music',
     themeIndex: 2,
   },
   {
     id: 'snd-maboneng',
-    title: 'Zuri — Maboneng Dubplate',
+    title: 'Maboneng Dubplate',
+    artist: 'Zuri Decks',
+    genre: 'Amapiano',
+    durationSec: 214,
     uses: '19K uses',
     category: 'Music',
     themeIndex: 3,
@@ -122,8 +137,11 @@ export const TRENDING_SOUNDS: TrendingSoundItem[] = [
   {
     id: 'snd-nbo-midnight',
     title: 'Nairobi Midnight',
+    artist: 'DJ Kairo',
+    genre: 'Afro-Synth',
+    durationSec: 184,
     uses: '14K uses',
-    category: 'Entertainment',
+    category: 'Music',
     themeIndex: 2,
   },
 ];
@@ -135,6 +153,7 @@ export const INITIAL_POSTS: VybePost[] = [
     authorName: 'Zuri Decks',
     handle: '@zuri_decks',
     avatarInitials: 'ZD',
+    authorAvatarUrl: CREATOR_MEDIA.zuriRooftop,
     verified: true,
     followed: false,
     isMine: false,
@@ -165,6 +184,7 @@ export const INITIAL_POSTS: VybePost[] = [
     authorName: 'Kairo Sessions',
     handle: '@dj_kairo_nbo',
     avatarInitials: 'DK',
+    authorAvatarUrl: CREATOR_MEDIA.nairobiSkyline,
     verified: true,
     followed: true,
     isMine: false,
@@ -194,6 +214,7 @@ export const INITIAL_POSTS: VybePost[] = [
     authorName: 'Tobi Waves',
     handle: '@tobiwaves',
     avatarInitials: 'TW',
+    authorAvatarUrl: CREATOR_MEDIA.tobiStudio,
     verified: true,
     followed: true,
     isMine: false,
@@ -223,6 +244,7 @@ export const INITIAL_POSTS: VybePost[] = [
     authorName: 'Mila Solaire',
     handle: '@milasolaire',
     avatarInitials: 'MS',
+    authorAvatarUrl: CREATOR_MEDIA.milaArtStudio,
     verified: false,
     followed: true,
     isMine: false,
@@ -241,8 +263,6 @@ export const INITIAL_POSTS: VybePost[] = [
     shares: 3100,
     reposts: 610,
     watchTimeScore: 96,
-    isSponsored: true,
-    sponsorBrand: 'AfroCanvas Pro',
     status: 'published',
     comments: [
       { id: 'c5', user: '@artby_sam', text: 'The palette balance is chef’s kiss 👌', time: '22m' },
@@ -296,6 +316,90 @@ export const TOP_CREATORS: CreatorSummary[] = [
     specialty: 'Contemporary Digital Art',
     views: '2.1M',
     engagementRate: '12.1%',
+  },
+];
+
+export interface SeedCreatorMetadata {
+  uid: string;
+  handle: string;
+  name: string;
+  bio: string;
+  avatarUrl: string;
+  avatarInitials: string;
+  verified: boolean;
+  city: string;
+  country: string;
+  specialty: string;
+  interests: string[];
+  followersCount: string;
+  followingCount: number;
+  likesCount: string;
+}
+
+export const SEED_CREATOR_DIRECTORY: SeedCreatorMetadata[] = [
+  {
+    uid: 'creator-zuri',
+    handle: '@zuri_decks',
+    name: 'Zuri Decks',
+    bio: 'Amapiano DJ & live rooftop set producer out of Maboneng. Always open to collaborating with vocalists and visual artists.',
+    avatarUrl: CREATOR_MEDIA.zuriRooftop,
+    avatarInitials: 'ZD',
+    verified: true,
+    city: 'Johannesburg, ZA',
+    country: 'South Africa',
+    specialty: 'Amapiano & Rooftop Sets',
+    interests: ['Music', 'Entertainment', 'Creativity'],
+    followersCount: '128.4K',
+    followingCount: 214,
+    likesCount: '1.9M',
+  },
+  {
+    uid: 'creator-nbo',
+    handle: '@dj_kairo_nbo',
+    name: 'Kairo Sessions',
+    bio: 'Nairobi Afro-House selector & live skyline session host curating late-night electronic sets across East Africa.',
+    avatarUrl: CREATOR_MEDIA.nairobiSkyline,
+    avatarInitials: 'DK',
+    verified: true,
+    city: 'Nairobi, KE',
+    country: 'Kenya',
+    specialty: 'Nairobi Afro-House Live',
+    interests: ['Music', 'Entertainment', 'Technology'],
+    followersCount: '94.6K',
+    followingCount: 168,
+    likesCount: '1.4M',
+  },
+  {
+    uid: 'creator-tobi',
+    handle: '@tobiwaves',
+    name: 'Tobi Waves',
+    bio: 'Bedroom studio synth architect crafting Afro-synth grooves, stems, and creator production breakdowns.',
+    avatarUrl: CREATOR_MEDIA.tobiStudio,
+    avatarInitials: 'TW',
+    verified: true,
+    city: 'Lagos, NG',
+    country: 'Nigeria',
+    specialty: 'Bedroom Studio Beats',
+    interests: ['Technology', 'Music', 'Creativity'],
+    followersCount: '71.2K',
+    followingCount: 305,
+    likesCount: '890K',
+  },
+  {
+    uid: 'creator-mila',
+    handle: '@milasolaire',
+    name: 'Mila Solaire',
+    bio: 'Contemporary digital portrait artist exploring Afrofuturist palettes, studio timelapses, and warm editorial lighting.',
+    avatarUrl: CREATOR_MEDIA.milaArtStudio,
+    avatarInitials: 'MS',
+    verified: false,
+    city: 'Lagos, NG',
+    country: 'Nigeria',
+    specialty: 'Contemporary Digital Art',
+    interests: ['Art', 'Creativity', 'Lifestyle'],
+    followersCount: '58.9K',
+    followingCount: 192,
+    likesCount: '740K',
   },
 ];
 

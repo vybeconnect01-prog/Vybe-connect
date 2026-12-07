@@ -24,7 +24,6 @@ import {
   MatchCandidate,
   UserSubscriptionState,
 } from '../types/vybe';
-import { SponsoredPlacementCard } from './SponsoredPlacementCard';
 
 /* ================= 1. MATCH VIEW ================= */
 interface MatchViewProps {
@@ -65,7 +64,6 @@ export function MatchView({
   const [selectedInterest, setSelectedInterest] = useState<string>('All');
   const [languageFilter, setLanguageFilter] = useState<string>('All');
 
-  const isAdFree = Boolean(premiumState?.entitlements?.adFree);
   const isConnectionPremium = Boolean(premiumState?.entitlements?.connectionPremium);
 
   const [preferredCity, setPreferredCity] = useState<string>(
@@ -177,17 +175,6 @@ export function MatchView({
             Privacy Controls
           </button>
         </div>
-
-        {!isAdFree && (
-          <SponsoredPlacementCard
-            surface="match"
-            adFree={isAdFree}
-            getAuthToken={getAuthToken}
-            onUpgrade={onOpenPremium}
-            onAction={(a) => onOpenSection?.(a as AppSection)}
-            className="mb-3"
-          />
-        )}
 
         {/* Filters */}
         <div className="flex flex-wrap items-center gap-2 mb-3">
@@ -453,7 +440,6 @@ export function CommunitiesView({
     initialCommunityId
   );
 
-  const isAdFree = Boolean(premiumState?.entitlements?.adFree);
   const isCommunityPremium = Boolean(premiumState?.entitlements?.communityPremium);
 
   useEffect(() => {
@@ -523,17 +509,6 @@ export function CommunitiesView({
             <span>{showCreate ? 'Cancel' : 'Create Community'}</span>
           </button>
         </div>
-
-        {!isAdFree && (
-          <SponsoredPlacementCard
-            surface="communities"
-            adFree={isAdFree}
-            getAuthToken={getAuthToken}
-            onUpgrade={onOpenPremium}
-            onAction={(a) => onOpenSection?.(a as AppSection)}
-            className="mb-3"
-          />
-        )}
 
         {/* Create Community Form */}
         {showCreate && (

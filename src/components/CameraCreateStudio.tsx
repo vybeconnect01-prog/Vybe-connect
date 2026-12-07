@@ -15,12 +15,16 @@ import {
   Mic,
   MicOff,
   Music2,
+  Pause,
+  Play,
   Radio,
   RefreshCw,
   Send,
+  Sliders,
   Sparkles,
   Timer,
   UserX,
+  Volume2,
   VolumeX,
   X,
   Zap,
@@ -38,17 +42,28 @@ import {
 import { INITIAL_GIFT_CATALOGUE } from '../data/giftCatalogue';
 import { useLiveWebRTC } from '../hooks/useLiveWebRTC';
 import { uploadMediaWithFallback } from '../lib/mediaUpload';
-import { GiftTier, LiveChatMessage, LivePoll } from '../types/vybe';
+import { GiftTier, LiveChatMessage, LivePoll, StoredPlatformSound } from '../types/vybe';
 import { HashtagSelector } from './HashtagSelector';
 import { MotionCanvas } from './MotionCanvas';
 import { VybeLiveArcade } from './VybeLiveArcade';
 
 type CaptureDurationMode = '10m' | '60s' | '15s' | 'PHOTO' | 'TEXT';
 
+interface SelectedStudioSound {
+  id?: string;
+  title: string;
+  label: string;
+  artist?: string;
+  audioUrl?: string;
+  durationSec?: number;
+}
+
 interface CameraCreateStudioProps {
   open: boolean;
   canAutoActivateCamera?: boolean;
   prefillTag: string;
+  preselectedSound?: SelectedStudioSound | null;
+  storedSounds?: StoredPlatformSound[];
   userHandle: string;
   uid?: string | null;
   getAuthToken?: () => Promise<string | null>;
@@ -74,6 +89,11 @@ interface CameraCreateStudioProps {
   onPublish: (payload: {
     caption: string;
     sound: string;
+    soundId?: string;
+    soundStartSec?: number;
+    soundEndSec?: number;
+    videoVolume?: number;
+    musicVolume?: number;
     category: string;
     themeIndex: number;
     mediaUrl?: string;
@@ -89,6 +109,8 @@ export function CameraCreateStudio({
   open,
   canAutoActivateCamera = true,
   prefillTag,
+  preselectedSound = null,
+  storedSounds = [],
   userHandle,
   uid = null,
   getAuthToken,
@@ -115,6 +137,8 @@ export function CameraCreateStudio({
 }: CameraCreateStudioProps) {
   const liveQuickGifts = giftCatalog.filter((g) => g.active).slice(0, 5);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const composerVideoRef = useRef<HTMLVideoElement | null>(null);
+  const studioAudioRef = useRef<HTMLAudioElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const recordedChunksRef = useRef<Blob[]>([]);
@@ -152,7 +176,14 @@ export function CameraCreateStudio({
   const [filterTrayOpen, setFilterTrayOpen] = useState(false);
   const [filterCategory, setFilterCategory] = useState<VisualFilterCategory>('All');
   const [studioPremiumFrame, setStudioPremiumFrame] = useState(false);
-  const [selectedSound, setSelectedSound] = useState<string>('');
+  const [selectedSound, setSelectedSound] = useState<string>(() => preselectedSound?.label || '');
+  const [selectedSoundMeta, setSelectedSoundMeta] = useState<SelectedStudioSound | null>(
+    () => preselectedSound || null
+  );
+  const [musicStartSec, setMusicStartSec] = useState<number>(0);
+  const [videoVolume, setVideoVolume] = useState<number>(0.75);
+  const [musicVolume, setMusicVolume] = useState<number>(0.85);
+  const [studioAudioPlaying, setStudioAudioPlaying] = useState(false);
   const [category, setCategory] = useState<string>(COMMUNITY_CATEGORIES[0]);
   const [caption, setCaption] = useState(
     'Late night Nairobi vibes on VYBE CONNECT #VybeConnect #Amapiano'
@@ -218,7 +249,22 @@ export function CameraCreateStudio({
     return () => ws.removeEventListener('message', onMsg);
   }, [ws, open]);
 
-  // Sync tag prefill when studio opens
+  const stopStudioAudio = () => {
+    const audio = studioAudioRef.current;
+    if (audio) {
+      try {
+        audio.pause();
+        audio.currentTime = 0;
+        audio.removeAttribute('src');
+        audio.load();
+      } catch {
+        // ignore
+      }
+    }
+    setStudioAudioPlaying(false);
+  };
+
+  // Sync tag prefill & preselected sound when studio opens
   useEffect(() => {
     if (!open) {
       if (liveCountdownTimerRef.current) {
@@ -226,6 +272,7 @@ export function CameraCreateStudio({
         liveCountdownTimerRef.current = null;
       }
       setLiveCountdown(null);
+      stopStudioAudio();
       return;
     }
     setBottomTab('camera');
@@ -251,17 +298,54 @@ export function CameraCreateStudio({
     setLiveCountdown(null);
     setLiveElapsedSec(0);
     setLiveEndedSummary(null);
+    stopStudioAudio();
+    if (preselectedSound) {
+      setSelectedSound(preselectedSound.label);
+      setSelectedSoundMeta(preselectedSound);
+      setMusicStartSec(0);
+      setVideoVolume(0.75);
+      setMusicVolume(0.85);
+    } else {
+      setSelectedSoundMeta(null);
+      setMusicStartSec(0);
+    }
     if (prefillTag) {
       setCaption(`Joining ${prefillTag} on VYBE CONNECT! #VybeConnect`);
     }
-  }, [open, prefillTag]);
+  }, [open, prefillTag, preselectedSound]);
+
+  // Keep preview video/music volumes synced and stop studio audio cleanly when hidden/unmounted
+  useEffect(() => {
+    if (composerVideoRef.current) {
+      composerVideoRef.current.volume = Math.max(0, Math.min(1, videoVolume));
+    }
+  }, [videoVolume, capturedPreviewUrl]);
 
   useEffect(() => {
+    if (studioAudioRef.current) {
+      studioAudioRef.current.volume = Math.max(0, Math.min(1, musicVolume));
+    }
+  }, [musicVolume]);
+
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        stopStudioAudio();
+      }
+    };
+    const onPageHide = () => {
+      stopStudioAudio();
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('pagehide', onPageHide);
     return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('pagehide', onPageHide);
       if (liveCountdownTimerRef.current) {
         window.clearInterval(liveCountdownTimerRef.current);
         liveCountdownTimerRef.current = null;
       }
+      stopStudioAudio();
     };
   }, []);
 
@@ -439,10 +523,19 @@ export function CameraCreateStudio({
         setUploadProgress(null);
 
         if (autoPublishRef.current) {
+          stopStudioAudio();
           onPublish({
             caption:
               caption.trim() || 'Fresh Vybe on VYBE CONNECT #VybeConnect',
-            sound: selectedSound || SOUNDTRACK_OPTIONS[0],
+            sound: selectedSoundMeta?.label || selectedSound || SOUNDTRACK_OPTIONS[0],
+            soundId: selectedSoundMeta?.id,
+            soundStartSec: selectedSoundMeta ? musicStartSec : undefined,
+            soundEndSec:
+              selectedSoundMeta?.durationSec && selectedSoundMeta.durationSec > musicStartSec
+                ? Math.min(selectedSoundMeta.durationSec, musicStartSec + 60)
+                : undefined,
+            videoVolume,
+            musicVolume,
             category,
             themeIndex,
             mediaUrl: uploaded.url,
@@ -595,11 +688,20 @@ export function CameraCreateStudio({
       }
     }
 
+    stopStudioAudio();
     onPublish({
       caption:
         caption.trim() ||
         (asDraft ? 'Draft Vybe' : 'Fresh Vybe on VYBE CONNECT #VybeConnect'),
-      sound: selectedSound || SOUNDTRACK_OPTIONS[0],
+      sound: selectedSoundMeta?.label || selectedSound || SOUNDTRACK_OPTIONS[0],
+      soundId: selectedSoundMeta?.id,
+      soundStartSec: selectedSoundMeta ? musicStartSec : undefined,
+      soundEndSec:
+        selectedSoundMeta?.durationSec && selectedSoundMeta.durationSec > musicStartSec
+          ? Math.min(selectedSoundMeta.durationSec, musicStartSec + 60)
+          : undefined,
+      videoVolume,
+      musicVolume,
       category,
       themeIndex,
       mediaUrl: finalMediaUrl,
@@ -1782,6 +1884,7 @@ export function CameraCreateStudio({
                 )}
                 {capturedPreviewUrl && capturedKind === 'video' && (
                   <video
+                    ref={composerVideoRef}
                     src={capturedPreviewUrl}
                     controls
                     playsInline
@@ -1803,6 +1906,157 @@ export function CameraCreateStudio({
                   </span>
                 </div>
               </div>
+
+              {/* Hidden Synced Studio Audio Player */}
+              <audio
+                ref={studioAudioRef}
+                onEnded={() => setStudioAudioPlaying(false)}
+                className="hidden"
+              />
+
+              {/* Attached Music Trim & Audio Mix Controls */}
+              {(selectedSoundMeta || selectedSound) && (
+                <div className="rounded-2xl bg-[#12121A] border border-vybeCyan/30 p-3.5 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <Sliders className="w-4 h-4 text-vybeCyan shrink-0" />
+                      <div className="min-w-0">
+                        <div className="text-xs font-bold text-white truncate">
+                          {selectedSoundMeta?.title || selectedSound}
+                        </div>
+                        <div className="text-[10px] text-zinc-400 truncate">
+                          {selectedSoundMeta?.artist || 'Vybe Sound Library'}
+                          {selectedSoundMeta?.id ? ' · Track attributed automatically' : ''}
+                        </div>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {selectedSoundMeta?.audioUrl && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const audio = studioAudioRef.current;
+                            if (!audio || !selectedSoundMeta.audioUrl) return;
+                            if (studioAudioPlaying) {
+                              audio.pause();
+                              composerVideoRef.current?.pause();
+                              setStudioAudioPlaying(false);
+                              return;
+                            }
+                            if (
+                              audio.src !== selectedSoundMeta.audioUrl &&
+                              !audio.src.endsWith(selectedSoundMeta.audioUrl)
+                            ) {
+                              audio.src = selectedSoundMeta.audioUrl;
+                            }
+                            audio.currentTime = musicStartSec;
+                            audio.volume = musicVolume;
+                            void audio.play().catch(() => {});
+                            if (composerVideoRef.current) {
+                              composerVideoRef.current.volume = videoVolume;
+                              void composerVideoRef.current.play().catch(() => {});
+                            }
+                            setStudioAudioPlaying(true);
+                          }}
+                          className="min-h-[36px] px-3 py-1.5 rounded-xl bg-vybeCyan text-black text-[11px] font-extrabold inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          {studioAudioPlaying ? (
+                            <>
+                              <Pause className="w-3.5 h-3.5 fill-black" />
+                              <span>Pause Mix</span>
+                            </>
+                          ) : (
+                            <>
+                              <Play className="w-3.5 h-3.5 fill-black" />
+                              <span>Preview Mix</span>
+                            </>
+                          )}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          stopStudioAudio();
+                          setSelectedSound('');
+                          setSelectedSoundMeta(null);
+                          setMusicStartSec(0);
+                        }}
+                        className="min-h-[36px] px-2.5 py-1.5 rounded-xl bg-white/8 hover:bg-white/15 text-[11px] font-semibold text-zinc-300 cursor-pointer"
+                      >
+                        Remove
+                      </button>
+                    </div>
+                  </div>
+
+                  {selectedSoundMeta?.audioUrl && (
+                    <div>
+                      <div className="flex items-center justify-between text-[11px] text-zinc-300 mb-1">
+                        <span>Music Trim Start</span>
+                        <span className="font-mono text-vybeCyan">
+                          {formatTimer(musicStartSec)} / {formatTimer(selectedSoundMeta.durationSec || 60)}
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={Math.max(15, (selectedSoundMeta.durationSec || 60) - 5)}
+                        step={1}
+                        value={musicStartSec}
+                        onChange={(e) => {
+                          const next = Number(e.target.value) || 0;
+                          setMusicStartSec(next);
+                          if (studioAudioRef.current && studioAudioPlaying) {
+                            studioAudioRef.current.currentTime = next;
+                          }
+                        }}
+                        aria-label="Music trim start seconds"
+                        className="w-full accent-vybeCyan cursor-pointer"
+                      />
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <div className="flex items-center justify-between text-[11px] text-zinc-300 mb-1">
+                        <span className="inline-flex items-center gap-1">
+                          <Volume2 className="w-3.5 h-3.5 text-zinc-400" />
+                          Original Video Volume
+                        </span>
+                        <span className="font-mono">{Math.round(videoVolume * 100)}%</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={1}
+                        step={0.05}
+                        value={videoVolume}
+                        onChange={(e) => setVideoVolume(Number(e.target.value))}
+                        aria-label="Original video volume"
+                        className="w-full accent-vybePink cursor-pointer"
+                      />
+                    </div>
+                    <div>
+                      <div className="flex items-center justify-between text-[11px] text-zinc-300 mb-1">
+                        <span className="inline-flex items-center gap-1">
+                          <Music2 className="w-3.5 h-3.5 text-vybeCyan" />
+                          Music Volume
+                        </span>
+                        <span className="font-mono">{Math.round(musicVolume * 100)}%</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={1}
+                        step={0.05}
+                        value={musicVolume}
+                        onChange={(e) => setMusicVolume(Number(e.target.value))}
+                        aria-label="Added music volume"
+                        className="w-full accent-vybeCyan cursor-pointer"
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
 
               {/* Category + Soundtrack (Custom Instant-Close Pickers) */}
               <div className="grid grid-cols-2 gap-3">
@@ -2039,14 +2293,59 @@ export function CameraCreateStudio({
                   <span>📱 Upload Music Direct From Phone</span>
                   <Music2 className="w-4 h-4 shrink-0" />
                 </button>
+                {storedSounds
+                  .filter(
+                    (s) =>
+                      s.allowReuse !== false &&
+                      s.moderationStatus !== 'restricted' &&
+                      s.moderationStatus !== 'removed'
+                  )
+                  .map((s) => {
+                    const chosen =
+                      selectedSoundMeta?.id === s.id || selectedSound === s.label;
+                    return (
+                      <button
+                        key={s.id}
+                        type="button"
+                        onClick={() => {
+                          setSelectedSound(s.label);
+                          setSelectedSoundMeta({
+                            id: s.id,
+                            title: s.title,
+                            label: s.label,
+                            artist: s.artist || s.uploaderHandle,
+                            audioUrl: s.audioUrl,
+                            durationSec: s.durationSec,
+                          });
+                          setMusicStartSec(0);
+                          setSoundSheetOpen(false);
+                        }}
+                        className={`w-full text-left px-3.5 py-2.5 rounded-xl border text-xs flex items-center justify-between cursor-pointer transition ${
+                          chosen
+                            ? 'bg-vybeCyan/15 border-vybeCyan text-white font-bold'
+                            : 'bg-card border-white/10 text-zinc-300 hover:border-white/25'
+                        }`}
+                      >
+                        <span className="truncate pr-2">
+                          🎵 {s.title} · {s.artist || s.uploaderHandle}
+                        </span>
+                        {chosen && <Check className="w-4 h-4 text-vybeCyan shrink-0" />}
+                      </button>
+                    );
+                  })}
                 {[...customSounds, ...SOUNDTRACK_OPTIONS].map((opt) => {
-                  const chosen = selectedSound === opt;
+                  const chosen = selectedSound === opt && !selectedSoundMeta?.id;
                   return (
                     <button
                       key={opt}
                       type="button"
                       onClick={() => {
                         setSelectedSound(opt);
+                        setSelectedSoundMeta({
+                          title: opt.split('—')[0].trim(),
+                          label: opt,
+                          artist: opt.includes('—') ? opt.split('—')[1].trim() : 'Vybe Sound',
+                        });
                         setSoundSheetOpen(false);
                       }}
                       className={`w-full text-left px-3.5 py-2.5 rounded-xl border text-xs flex items-center justify-between cursor-pointer transition ${

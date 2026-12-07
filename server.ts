@@ -18,6 +18,7 @@ import {
   adminReviewCreatorKyc,
   cancelUserSubscription,
   chargeVideoCallCoins,
+  checkServerHandleAvailability,
   claimCreatorRewardsFromViews,
   clearHashedContactRegistration,
   consumeDiscoverBoost,
@@ -40,6 +41,7 @@ import {
   getFriendsOverview,
   getGiftLeaderboard,
   getMonetizationOverview,
+  getMusicCreatorDashboard,
   getPaymentTransactionByGatewayOrderId,
   getPaymentTransactionByReference,
   getPayoutReceiptByRefOrId,
@@ -47,7 +49,9 @@ import {
   getPublicBiometricStatus,
   getPublicPremiumPlanConfig,
   getResolvedGiftCatalogue,
+  getServerCreatorProfile,
   getServerFollowStats,
+  getStoredSoundDetail,
   getStoredSoundFileInfo,
   getUserAccountByUid,
   getUserPremiumState,
@@ -73,12 +77,15 @@ import {
   markPaymentTransactionStatus,
   markPremiumNotificationsRead,
   matchHashedContacts,
+  moderateStoredSound,
   promoteVideoPost,
   purchaseCreatorShopItem,
   reconcilePaymentCreditReversal,
   recordProfileVisit,
+  recordStoredSoundPlay,
   refundSubscriptionTransaction,
   removeFriendOrCancelRequest,
+  reportStoredSoundCopyright,
   respondToFriendRequest,
   restoreUserSubscription,
   reverseGiftTransactionsForWithdrawal,
@@ -93,18 +100,22 @@ import {
   submitCreatorKycVerification,
   subscribeCreatorFanClub,
   toggleServerFollow,
+  toggleStoredSoundSave,
   transitionWithdrawalStatus,
   updateEconomyConfig,
   updateModerationReportStatus,
   updatePayoutReceiptStatus,
   updatePremiumPlanConfig,
   updatePremiumPreferences,
+  updateStoredSoundMetadata,
   upsertBiometricProfileRecord,
   upsertGiftCatalogOverride,
   upsertGiftCategory,
   upsertServerUserAccount,
   verifyAndCreditPaymentTransaction,
   verifySecurityPinHash,
+  type DirectMessageType,
+  type ServerDirectMessageRecord,
 } from './server/store';
 import {
   fetchPaystackKenyaBanks,
@@ -134,15 +145,39 @@ import {
   inspectGooglePlayConfig,
   verifyGooglePlaySubscriptionPurchase,
 } from './server/playBilling';
+import {
+  clearWatchHistory,
+  deleteWatchHistoryEntry,
+  getAdminDiscoveryAnalytics,
+  getDiscoverCreators,
+  getDiscoveryPreferences,
+  getMatchRecommendations,
+  getMusicRecommendations,
+  invalidateUserRecommendationCache,
+  listUserFeedback,
+  listWatchHistory,
+  rankForYouFeed,
+  recordRecommendationEvent,
+  recordUserSearchQuery,
+  recordWatchHistoryEntry,
+  removeContentFeedback,
+  resetUserRecommendations,
+  submitContentFeedback,
+  updateDiscoveryPreferences,
+} from './server/recommendationEngine';
 import { COIN_PACKAGES } from './src/data/giftCatalogue';
 import { buildOfficialVybePlusPlans } from './src/data/premiumConfig';
 import { TRENDING_HASHTAGS } from './src/data/trendingHashtags';
 import {
   CoinPackage,
+  DiscoveryFeedbackAction,
+  DiscoveryFeedbackTargetType,
   EconomyConfig,
   GiftFundingSource,
   GiftTier,
   PremiumUserPreferences,
+  RecommendationEventType,
+  RecommendationSurface,
   TrendingHashtag,
   WithdrawalChannel,
   WithdrawalChannelDetails,
@@ -234,6 +269,17 @@ function isVerifiedAdmin(decoded?: DecodedIdToken): boolean {
     Boolean(decoded?.email_verified) &&
     decoded?.email?.toLowerCase() === ADMIN_EMAIL
   );
+}
+
+async function resolveOptionalAuthUid(req: Request): Promise<string | undefined> {
+  const header = req.headers.authorization;
+  if (!header || !header.startsWith('Bearer ')) return undefined;
+  try {
+    const decoded = await adminAuth.verifyIdToken(header.slice('Bearer '.length).trim());
+    return decoded.uid;
+  } catch {
+    return undefined;
+  }
 }
 
 function getGeminiAiClient(): GoogleGenAI {
@@ -358,20 +404,36 @@ async function startServer() {
     }
   );
 
+  let dispatchDirectMessageWs: ((msg: ServerDirectMessageRecord) => void) | null = null;
+
   const uploadsDir = path.resolve(process.cwd(), '.vybe-data/uploads');
   if (!fs.existsSync(uploadsDir)) {
     fs.mkdirSync(uploadsDir, { recursive: true });
   }
+  const ATTACHMENT_DOWNLOAD_EXTS = new Set([
+    '.zip',
+    '.doc',
+    '.docx',
+    '.xls',
+    '.xlsx',
+    '.ppt',
+    '.pptx',
+    '.txt',
+    '.csv',
+  ]);
   app.use(
     '/uploads',
     express.static(uploadsDir, {
       maxAge: '7d',
       setHeaders: (res, filePath) => {
         res.setHeader('X-Content-Type-Options', 'nosniff');
+        const ext = path.extname(filePath).toLowerCase();
         if (filePath.endsWith('.glb')) {
           res.setHeader('Content-Type', 'model/gltf-binary');
         } else if (filePath.endsWith('.gltf')) {
           res.setHeader('Content-Type', 'model/gltf+json');
+        } else if (ATTACHMENT_DOWNLOAD_EXTS.has(ext)) {
+          res.setHeader('Content-Disposition', 'attachment');
         }
       },
     })
@@ -381,18 +443,90 @@ async function startServer() {
     'video/mp4': '.mp4',
     'video/webm': '.webm',
     'video/quicktime': '.mov',
+    'video/x-m4v': '.m4v',
+    'video/3gpp': '.3gp',
     'image/jpeg': '.jpg',
+    'image/jpg': '.jpg',
     'image/png': '.png',
     'image/webp': '.webp',
     'image/gif': '.gif',
+    'image/heic': '.heic',
+    'image/heif': '.heif',
     'audio/mpeg': '.mp3',
     'audio/mp3': '.mp3',
     'audio/wav': '.wav',
+    'audio/x-wav': '.wav',
     'audio/mp4': '.m4a',
+    'audio/x-m4a': '.m4a',
+    'audio/aac': '.aac',
     'audio/ogg': '.ogg',
-    'audio/webm': '.weba',
+    'audio/opus': '.opus',
+    'audio/webm': '.webm',
+    'application/pdf': '.pdf',
+    'text/plain': '.txt',
+    'text/csv': '.csv',
+    'application/msword': '.doc',
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document': '.docx',
+    'application/vnd.ms-excel': '.xls',
+    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': '.xlsx',
+    'application/vnd.ms-powerpoint': '.ppt',
+    'application/vnd.openxmlformats-officedocument.presentationml.presentation': '.pptx',
+    'application/zip': '.zip',
+    'application/x-zip-compressed': '.zip',
     'model/gltf-binary': '.glb',
     'model/gltf+json': '.gltf',
+  };
+
+  const BLOCKED_UPLOAD_EXTS = new Set([
+    '.html',
+    '.htm',
+    '.svg',
+    '.js',
+    '.mjs',
+    '.cjs',
+    '.php',
+    '.exe',
+    '.bat',
+    '.cmd',
+    '.sh',
+    '.apk',
+    '.dmg',
+    '.dll',
+  ]);
+
+  const EXT_MIME_MAP: Record<string, string> = {
+    '.mp4': 'video/mp4',
+    '.webm': 'video/webm',
+    '.mov': 'video/quicktime',
+    '.m4v': 'video/x-m4v',
+    '.3gp': 'video/3gpp',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.png': 'image/png',
+    '.webp': 'image/webp',
+    '.gif': 'image/gif',
+    '.heic': 'image/heic',
+    '.heif': 'image/heif',
+    '.mp3': 'audio/mpeg',
+    '.wav': 'audio/wav',
+    '.m4a': 'audio/mp4',
+    '.aac': 'audio/aac',
+    '.ogg': 'audio/ogg',
+    '.oga': 'audio/ogg',
+    '.opus': 'audio/opus',
+    '.weba': 'audio/webm',
+    '.pdf': 'application/pdf',
+    '.txt': 'text/plain',
+    '.csv': 'text/csv',
+    '.doc': 'application/msword',
+    '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    '.xls': 'application/vnd.ms-excel',
+    '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    '.ppt': 'application/vnd.ms-powerpoint',
+    '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    '.zip': 'application/zip',
+    '.glb': 'model/gltf-binary',
+    '.gltf': 'model/gltf+json',
   };
 
   app.post(
@@ -400,9 +534,22 @@ async function startServer() {
     createRateLimiter(20, 60_000),
     requireFirebaseAuth,
     express.raw({
-      type: ['video/*', 'image/*', 'audio/*', 'model/*', 'application/json', 'application/octet-stream'],
+      type: (req) => {
+        const ct = String(req.headers['content-type'] || '')
+          .split(';')[0]
+          .trim()
+          .toLowerCase();
+        return Boolean(ct) && !ct.startsWith('multipart/');
+      },
       limit: '25mb',
     }),
+    (err: unknown, _req: Request, res: Response, next: NextFunction) => {
+      if (err && typeof err === 'object' && 'type' in err && (err as { type?: string }).type === 'entity.too.large') {
+        res.status(413).json({ error: 'File exceeds the 25 MB maximum upload limit.' });
+        return;
+      }
+      next(err);
+    },
     (req: AuthenticatedRequest, res: Response) => {
       const uid = req.authUser?.uid;
       if (!uid) {
@@ -418,21 +565,38 @@ async function startServer() {
         .split(';')[0]
         .trim()
         .toLowerCase();
-      const rawName = String(req.headers['x-file-name'] || 'vybe_media').replace(
-        /[^a-zA-Z0-9._-]/g,
-        '_'
-      );
+      if (
+        contentType === 'image/svg+xml' ||
+        contentType === 'text/html' ||
+        contentType === 'application/javascript' ||
+        contentType === 'text/javascript'
+      ) {
+        res.status(415).json({ error: `Unsupported or unsafe file MIME type (${contentType}).` });
+        return;
+      }
+
+      const displayFileName = path
+        .basename(String(req.headers['x-file-name'] || 'vybe_media'))
+        .replace(/[^\w.\-() ]+/g, '_')
+        .slice(0, 140);
+      const rawName = displayFileName.replace(/[^a-zA-Z0-9._-]/g, '_');
       const extFromName = path.extname(rawName).toLowerCase();
-      const allowedExts = new Set(Object.values(MIME_EXT_MAP));
+      if (extFromName && BLOCKED_UPLOAD_EXTS.has(extFromName)) {
+        res.status(415).json({ error: `File extension ${extFromName} is not permitted.` });
+        return;
+      }
+
+      const allowedExts = new Set(Object.keys(EXT_MIME_MAP));
       const ext =
         (extFromName === '.glb' || extFromName === '.gltf' ? extFromName : null) ||
+        (extFromName && allowedExts.has(extFromName) ? extFromName : null) ||
         MIME_EXT_MAP[contentType] ||
-        (allowedExts.has(extFromName) ? extFromName : null);
+        null;
 
       if (!ext) {
         res.status(415).json({
           error:
-            'Unsupported media format. Upload MP4, WebM, MOV, JPG, PNG, WebP, MP3/WAV, or 3D GLB/GLTF.',
+            'Unsupported file format. Supported: JPG, PNG, WebP, MP4, WebM, MOV, MP3/M4A/OGG, PDF, Office docs, TXT, CSV, ZIP, or GLB/GLTF.',
         });
         return;
       }
@@ -466,11 +630,18 @@ async function startServer() {
       }
       fs.writeFileSync(targetPath, req.body);
 
+      const resolvedMime =
+        contentType && contentType !== 'application/octet-stream'
+          ? contentType
+          : EXT_MIME_MAP[ext] || 'application/octet-stream';
+
       res.status(201).json({
         url: `/uploads/${fileName}`,
-        storageBacked: true,
+        fileName: displayFileName || fileName,
+        mimeType: resolvedMime,
         sizeBytes: req.body.length,
-        contentType,
+        storageBacked: true,
+        contentType: resolvedMime,
       });
     }
   );
@@ -508,16 +679,63 @@ async function startServer() {
         req.authUser?.email ? `@${req.authUser.email.split('@')[0]}` : `@user_${uid.slice(0, 6)}`
       );
 
+      const decodeHeader = (name: string): string => {
+        const raw = String(req.headers[name] || '').trim();
+        if (!raw) return '';
+        try {
+          return decodeURIComponent(raw).trim();
+        } catch {
+          return raw;
+        }
+      };
+
+      const rawCover = decodeHeader('x-sound-cover-url');
+      const safeCoverUrl =
+        rawCover.startsWith('/uploads/') ||
+        rawCover.startsWith('https://') ||
+        rawCover.startsWith('data:image/jpeg;base64,') ||
+        rawCover.startsWith('data:image/png;base64,') ||
+        rawCover.startsWith('data:image/webp;base64,')
+          ? rawCover.slice(0, 250_000)
+          : '';
+
+      const rawTagsHeader = decodeHeader('x-sound-tags');
+      let parsedTags: string[] = [];
+      if (rawTagsHeader) {
+        try {
+          const maybeArr = JSON.parse(rawTagsHeader);
+          if (Array.isArray(maybeArr)) parsedTags = maybeArr.map((t) => String(t).trim()).filter(Boolean);
+        } catch {
+          parsedTags = rawTagsHeader.split(',').map((t) => t.trim()).filter(Boolean);
+        }
+      }
+      const durationSecRaw = Number(decodeHeader('x-sound-duration-sec') || '0');
+      const allowReuseHeader = decodeHeader('x-sound-allow-reuse').toLowerCase();
+      const rightsDeclaredHeader = decodeHeader('x-sound-rights-declared').toLowerCase();
+      const rightsDeclared = rightsDeclaredHeader === '0' || rightsDeclaredHeader === 'false' ? false : true;
+      const allowReuse = allowReuseHeader === '0' || allowReuseHeader === 'false' ? false : true;
+
       const saved = saveUploadedPhoneSound({
         buffer: req.body,
         fileName: rawName,
         mimeType: contentType,
+        title: decodeHeader('x-sound-title') || undefined,
+        artist: decodeHeader('x-sound-artist') || undefined,
+        album: decodeHeader('x-sound-album') || undefined,
+        coverUrl: safeCoverUrl || undefined,
+        description: decodeHeader('x-sound-description') || undefined,
+        genre: decodeHeader('x-sound-genre') || undefined,
+        tags: parsedTags,
+        durationSec: Number.isFinite(durationSecRaw) ? durationSecRaw : 0,
+        allowReuse,
+        rightsDeclared,
         uploaderUid: uid,
         uploaderHandle: acct.handle,
       });
 
       if ('error' in saved) {
-        res.status(415).json({ error: saved.error });
+        const statusCode = saved.error.includes('Ownership') ? 400 : 415;
+        res.status(statusCode).json({ error: saved.error });
         return;
       }
 
@@ -592,10 +810,43 @@ async function startServer() {
     });
   });
 
-  // Persistent Phone Music Library Endpoints
-  app.get('/api/sounds', (_req, res) => {
-    res.json({ sounds: listStoredPlatformSounds() });
+  // Persistent Music Library & Creator Sound Endpoints
+  app.get('/api/sounds', async (req: Request, res: Response) => {
+    let viewerUid: string | undefined;
+    const header = req.headers.authorization;
+    if (header && header.startsWith('Bearer ')) {
+      try {
+        const decoded = await adminAuth.verifyIdToken(header.slice('Bearer '.length).trim());
+        viewerUid = decoded.uid;
+      } catch {
+        // Public list fallback
+      }
+    }
+    const q = typeof req.query.q === 'string' ? req.query.q : undefined;
+    const genre = typeof req.query.genre === 'string' ? req.query.genre : undefined;
+    const uploaderUid = typeof req.query.uid === 'string' ? req.query.uid : undefined;
+    res.json({
+      sounds: listStoredPlatformSounds({
+        query: q,
+        genre,
+        uploaderUid,
+        viewerUid,
+      }),
+    });
   });
+
+  app.get(
+    '/api/sounds/creator/dashboard',
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      res.json({ dashboard: getMusicCreatorDashboard(uid) });
+    }
+  );
 
   app.get('/api/sounds/file/:id', (req, res) => {
     const soundId = String(req.params.id || '').replace(/[^a-zA-Z0-9_-]/g, '');
@@ -611,11 +862,159 @@ async function startServer() {
     res.sendFile(info.resolvedPath);
   });
 
+  app.get('/api/sounds/:id', async (req: Request, res: Response) => {
+    const soundId = String(req.params.id || '').replace(/[^a-zA-Z0-9_-]/g, '');
+    let viewerUid: string | undefined;
+    const header = req.headers.authorization;
+    if (header && header.startsWith('Bearer ')) {
+      try {
+        const decoded = await adminAuth.verifyIdToken(header.slice('Bearer '.length).trim());
+        viewerUid = decoded.uid;
+      } catch {
+        // Optional viewer auth
+      }
+    }
+    const detail = getStoredSoundDetail(soundId, viewerUid);
+    if (!detail) {
+      res.status(404).json({ error: 'Music track not found.' });
+      return;
+    }
+    res.json(detail);
+  });
+
+  app.patch(
+    '/api/sounds/:id',
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const soundId = String(req.params.id || '').replace(/[^a-zA-Z0-9_-]/g, '');
+      const body = (req.body || {}) as {
+        title?: string;
+        artist?: string;
+        album?: string;
+        coverUrl?: string;
+        description?: string;
+        genre?: string;
+        tags?: string[];
+        allowReuse?: boolean;
+      };
+      const safeCoverUrl =
+        typeof body.coverUrl === 'string' &&
+        (body.coverUrl === '' ||
+          body.coverUrl.startsWith('/uploads/') ||
+          body.coverUrl.startsWith('https://'))
+          ? body.coverUrl
+          : undefined;
+      const updated = updateStoredSoundMetadata(soundId, uid, isVerifiedAdmin(req.authUser), {
+        title: typeof body.title === 'string' ? body.title : undefined,
+        artist: typeof body.artist === 'string' ? body.artist : undefined,
+        album: typeof body.album === 'string' ? body.album : undefined,
+        coverUrl: safeCoverUrl,
+        description: typeof body.description === 'string' ? body.description : undefined,
+        genre: typeof body.genre === 'string' ? body.genre : undefined,
+        tags: Array.isArray(body.tags) ? body.tags : undefined,
+        allowReuse: typeof body.allowReuse === 'boolean' ? body.allowReuse : undefined,
+      });
+      if ('error' in updated) {
+        res.status(updated.status).json({ error: updated.error });
+        return;
+      }
+      res.json({ sound: updated });
+    }
+  );
+
+  app.post(
+    '/api/sounds/:id/play',
+    createRateLimiter(60, 60_000),
+    async (req: Request, res: Response) => {
+      const soundId = String(req.params.id || '').replace(/[^a-zA-Z0-9_-]/g, '');
+      let listenerKey = '';
+      const header = req.headers.authorization;
+      if (header && header.startsWith('Bearer ')) {
+        try {
+          const decoded = await adminAuth.verifyIdToken(header.slice('Bearer '.length).trim());
+          listenerKey = `uid:${decoded.uid}`;
+        } catch {
+          // fallback to ip/session hash
+        }
+      }
+      if (!listenerKey) {
+        const ip = String(req.headers['x-forwarded-for'] || req.ip || 'anon').split(',')[0].trim();
+        listenerKey = `anon:${crypto.createHash('sha256').update(ip).digest('hex').slice(0, 16)}`;
+      }
+      const result = recordStoredSoundPlay(soundId, listenerKey);
+      if (!result) {
+        res.status(404).json({ error: 'Music track not found.' });
+        return;
+      }
+      res.json({ id: soundId, ...result });
+    }
+  );
+
+  app.post(
+    '/api/sounds/:id/save',
+    createRateLimiter(30, 60_000),
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const soundId = String(req.params.id || '').replace(/[^a-zA-Z0-9_-]/g, '');
+      const result = toggleStoredSoundSave(soundId, uid);
+      if (!result) {
+        res.status(404).json({ error: 'Music track not found.' });
+        return;
+      }
+      res.json({ id: soundId, ...result });
+    }
+  );
+
   app.post('/api/sounds/:id/use', (req, res) => {
     const soundId = String(req.params.id || '').replace(/[^a-zA-Z0-9_-]/g, '');
-    const usesCount = incrementStoredSoundUses(soundId);
-    res.json({ ok: true, id: soundId, usesCount });
+    const result = incrementStoredSoundUses(soundId);
+    if (result.ok === false) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({ ok: true, id: soundId, usesCount: result.usesCount });
   });
+
+  app.post(
+    '/api/sounds/:id/report',
+    createRateLimiter(12, 60_000),
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const soundId = String(req.params.id || '').replace(/[^a-zA-Z0-9_-]/g, '');
+      const reason = String(req.body?.reason || '').trim();
+      if (!reason) {
+        res.status(400).json({ error: 'A copyright or policy report reason is required.' });
+        return;
+      }
+      const acct = ensureServerWallet(uid);
+      const report = reportStoredSoundCopyright({
+        soundId,
+        reporterUid: uid,
+        reporterHandle: acct.handle,
+        reason,
+      });
+      if (!report) {
+        res.status(404).json({ error: 'Music track not found.' });
+        return;
+      }
+      res.status(201).json({ ok: true, report });
+    }
+  );
 
   // TikTok-Style Multi-Stream Creator Monetization Endpoints (USD)
   app.get('/api/monetization/overview', async (req: Request, res: Response) => {
@@ -884,8 +1283,14 @@ async function startServer() {
         id?: string;
         authorHandle?: string;
         authorName?: string;
+        authorAvatarUrl?: string;
         caption?: string;
         sound?: string;
+        soundId?: string;
+        soundStartSec?: number;
+        soundEndSec?: number;
+        videoVolume?: number;
+        musicVolume?: number;
         visualTag?: string;
         themeIndex?: number;
         mediaUrl?: string;
@@ -900,6 +1305,17 @@ async function startServer() {
       if (!safety.allowed) {
         res.status(400).json({ error: safety.reason });
         return;
+      }
+      const cleanSoundId =
+        typeof body.soundId === 'string' && body.soundId.trim()
+          ? body.soundId.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64)
+          : undefined;
+      if (cleanSoundId && !body.isPrivate) {
+        const useRes = incrementStoredSoundUses(cleanSoundId);
+        if (useRes.ok === false && useRes.status === 403) {
+          res.status(403).json({ error: useRes.error });
+          return;
+        }
       }
       const isSafeMediaRef = (val: unknown, maxLen: number): string | undefined => {
         if (typeof val !== 'string') return undefined;
@@ -922,6 +1338,7 @@ async function startServer() {
             .filter(Boolean)
             .slice(0, 10)
         : [];
+      const acctRecord = getUserAccountByUid(uid);
       const post = createServerSocialPost({
         id: typeof body.id === 'string' && body.id ? body.id.slice(0, 64) : undefined,
         authorUid: uid,
@@ -933,8 +1350,15 @@ async function startServer() {
           typeof body.authorName === 'string' && body.authorName.trim()
             ? body.authorName.trim().slice(0, 50)
             : 'Vybe Creator',
+        authorAvatarUrl:
+          isSafeMediaRef(body.authorAvatarUrl, 250_000) ?? acctRecord?.avatarUrl,
         caption,
         sound: typeof body.sound === 'string' ? body.sound.slice(0, 120) : undefined,
+        soundId: cleanSoundId,
+        soundStartSec: typeof body.soundStartSec === 'number' ? body.soundStartSec : undefined,
+        soundEndSec: typeof body.soundEndSec === 'number' ? body.soundEndSec : undefined,
+        videoVolume: typeof body.videoVolume === 'number' ? body.videoVolume : undefined,
+        musicVolume: typeof body.musicVolume === 'number' ? body.musicVolume : undefined,
         visualTag: typeof body.visualTag === 'string' ? body.visualTag.slice(0, 60) : undefined,
         themeIndex: typeof body.themeIndex === 'number' ? body.themeIndex : 0,
         mediaUrl: isSafeMediaRef(body.mediaUrl, 400_000),
@@ -950,9 +1374,37 @@ async function startServer() {
             : 'Creators',
         hashtags: safeHashtags,
       });
+      invalidateUserRecommendationCache();
       res.status(201).json({ post });
     }
   );
+
+  app.get('/api/creators/profile', async (req: Request, res: Response) => {
+    const uid = typeof req.query.uid === 'string' ? req.query.uid.trim().slice(0, 128) : '';
+    const handle = typeof req.query.handle === 'string' ? req.query.handle.trim().slice(0, 40) : '';
+    if (!uid && !handle) {
+      res.status(400).json({ error: 'Creator uid or handle query parameter is required.' });
+      return;
+    }
+
+    let viewerUid: string | undefined;
+    const header = req.headers.authorization;
+    if (header && header.startsWith('Bearer ')) {
+      try {
+        const decoded = await adminAuth.verifyIdToken(header.slice('Bearer '.length).trim());
+        viewerUid = decoded.uid;
+      } catch {
+        // Optional auth for public creator profile reads
+      }
+    }
+
+    const profile = getServerCreatorProfile({ uid, handle, viewerUid });
+    if (!profile) {
+      res.json({ found: false, profile: null });
+      return;
+    }
+    res.json({ found: true, profile });
+  });
 
   app.post(
     '/api/social/posts/:id/interact',
@@ -1020,6 +1472,7 @@ async function startServer() {
           ? req.body.desiredFollowing
           : undefined;
       const result = toggleServerFollow(uid, targetHandle, desiredFollowing);
+      invalidateUserRecommendationCache(uid);
       res.json({ ok: true, ...result });
     }
   );
@@ -1058,19 +1511,57 @@ async function startServer() {
         recipientHandle?: string;
         senderHandle?: string;
         text?: string;
+        messageType?: DirectMessageType;
+        mediaUrl?: string;
+        mimeType?: string;
+        fileName?: string;
+        fileSize?: number;
+        durationSec?: number;
+        clientRequestId?: string;
       };
       const threadId = String(body.threadId || '').trim().slice(0, 80);
       const recipientHandle = String(body.recipientHandle || '').trim().slice(0, 60);
-      const text = String(body.text || '').trim();
+      const text = String(body.text || '').trim().slice(0, 1000);
+      const messageType: DirectMessageType =
+        body.messageType === 'voice' ||
+        body.messageType === 'image' ||
+        body.messageType === 'video' ||
+        body.messageType === 'file'
+          ? body.messageType
+          : 'text';
+      const rawMediaUrl = typeof body.mediaUrl === 'string' ? body.mediaUrl.trim().slice(0, 1000) : '';
+      if (rawMediaUrl && !rawMediaUrl.startsWith('/uploads/') && !rawMediaUrl.startsWith('https://')) {
+        res.status(400).json({ error: 'Invalid mediaUrl scheme.' });
+        return;
+      }
       if (!threadId || !recipientHandle) {
         res.status(400).json({ error: 'threadId and recipientHandle are required.' });
         return;
       }
-      const safety = checkSafetyFilter(text);
-      if (!safety.allowed) {
-        res.status(400).json({ error: safety.reason });
+      if (!text && !rawMediaUrl) {
+        res.status(400).json({ error: 'Message text or media attachment is required.' });
         return;
       }
+      if (text) {
+        const safety = checkSafetyFilter(text);
+        if (!safety.allowed) {
+          res.status(400).json({ error: safety.reason });
+          return;
+        }
+      }
+      const fileSize =
+        typeof body.fileSize === 'number' && Number.isFinite(body.fileSize)
+          ? body.fileSize
+          : undefined;
+      if (fileSize !== undefined && (fileSize < 0 || fileSize > 25 * 1024 * 1024)) {
+        res.status(413).json({ error: 'Attachment fileSize exceeds 25 MB limit.' });
+        return;
+      }
+      const durationSec =
+        typeof body.durationSec === 'number' && Number.isFinite(body.durationSec)
+          ? Math.max(0, Math.min(3600, body.durationSec))
+          : undefined;
+
       const acct = ensureServerWallet(uid);
       const senderHandle =
         typeof body.senderHandle === 'string' && body.senderHandle.trim()
@@ -1081,8 +1572,16 @@ async function startServer() {
         senderUid: uid,
         senderHandle,
         recipientHandle,
-        text,
+        text: text || (body.fileName ? String(body.fileName).slice(0, 120) : `[${messageType}]`),
+        messageType,
+        mediaUrl: rawMediaUrl || undefined,
+        mimeType: typeof body.mimeType === 'string' ? body.mimeType : undefined,
+        fileName: typeof body.fileName === 'string' ? body.fileName : undefined,
+        fileSize,
+        durationSec,
+        clientRequestId: typeof body.clientRequestId === 'string' ? body.clientRequestId : undefined,
       });
+      dispatchDirectMessageWs?.(msg);
       res.status(201).json({ message: msg });
     }
   );
@@ -1313,6 +1812,21 @@ async function startServer() {
     }
   );
 
+  app.get(
+    '/api/profile/check-username',
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const raw = typeof req.query.username === 'string' ? req.query.username : '';
+      const result = checkServerHandleAvailability(uid, raw);
+      res.json(result);
+    }
+  );
+
   app.post(
     '/api/economy/profile-sync',
     requireFirebaseAuth,
@@ -1322,17 +1836,100 @@ async function startServer() {
         res.status(401).json({ error: 'Authentication required.' });
         return;
       }
-      const handle = String(
+
+      const existingAcct = getUserAccountByUid(uid);
+      const explicitHandleChange = req.body?.explicitUsernameUpdate === true;
+      const requestedRawHandle = String(
         req.body?.handle ||
+          existingAcct?.handle ||
           (req.authUser?.email ? `@${req.authUser.email.split('@')[0]}` : `@user_${uid.slice(0, 6)}`)
       );
+
+      let finalHandle = existingAcct?.handle || requestedRawHandle;
+      if (explicitHandleChange || !existingAcct) {
+        const availability = checkServerHandleAvailability(uid, requestedRawHandle);
+        if (!availability.available) {
+          if (explicitHandleChange) {
+            const isFormatError = !availability.error?.includes('already taken') && !availability.error?.includes('reserved');
+            res.status(isFormatError ? 400 : 409).json({
+              error: availability.error || 'Username is unavailable.',
+              normalizedHandle: availability.normalizedHandle,
+            });
+            return;
+          }
+          // Passive first-time registration fallback: keep valid format and disambiguate cleanly
+          const cleanBase = requestedRawHandle
+            .replace(/^@+/, '')
+            .replace(/[^a-zA-Z0-9_.]/g, '')
+            .slice(0, 17) || 'member';
+          finalHandle = `@${cleanBase}_${uid.slice(0, 4).toLowerCase()}`;
+        } else {
+          finalHandle = availability.normalizedHandle;
+        }
+      }
+
+      const sanitizeMediaField = (val: unknown): string | null | undefined => {
+        if (val === null) return null;
+        if (typeof val !== 'string') return undefined;
+        const s = val.trim();
+        if (!s) return '';
+        if (s.length > 350_000) return undefined;
+        if (
+          s.startsWith('/uploads/') ||
+          s.startsWith('https://') ||
+          s.startsWith('data:image/jpeg;base64,') ||
+          s.startsWith('data:image/png;base64,') ||
+          s.startsWith('data:image/webp;base64,')
+        ) {
+          return s;
+        }
+        return undefined;
+      };
+
+      const sanitizeExternalUrl = (val: unknown): { ok: boolean; value?: string; error?: string } => {
+        if (typeof val !== 'string') return { ok: true, value: undefined };
+        const trimmed = val.trim().slice(0, 240);
+        if (!trimmed) return { ok: true, value: '' };
+        const normalized = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+        try {
+          const parsed = new URL(normalized);
+          if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+            return { ok: false, error: 'Links must start with https:// or http://.' };
+          }
+          return { ok: true, value: parsed.toString() };
+        } catch {
+          return { ok: false, error: 'Please enter a valid website or social URL.' };
+        }
+      };
+
+      const safeWebsite = sanitizeExternalUrl(req.body?.websiteUrl);
+      if (!safeWebsite.ok) {
+        res.status(400).json({ error: safeWebsite.error });
+        return;
+      }
+      const safeSocial = sanitizeExternalUrl(req.body?.socialLink);
+      if (!safeSocial.ok) {
+        res.status(400).json({ error: safeSocial.error });
+        return;
+      }
+
+      const safeAvatarUrl = sanitizeMediaField(req.body?.avatarUrl);
+      const safeCoverUrl = sanitizeMediaField(req.body?.coverUrl);
       const acct = upsertServerUserAccount({
         uid,
-        handle,
+        handle: finalHandle,
         displayName: typeof req.body?.displayName === 'string' ? req.body.displayName : undefined,
         email: req.authUser?.email || '',
         role: isVerifiedAdmin(req.authUser) ? 'admin' : 'creator',
         ageVerified: req.body?.ageVerified !== false,
+        avatarUrl: safeAvatarUrl,
+        coverUrl: safeCoverUrl,
+        bio: typeof req.body?.bio === 'string' ? req.body.bio : undefined,
+        location: typeof req.body?.location === 'string' ? req.body.location : undefined,
+        websiteUrl: safeWebsite.value,
+        socialLink: safeSocial.value,
+        interests: Array.isArray(req.body?.interests) ? req.body.interests : undefined,
+        verified: typeof req.body?.verified === 'boolean' ? req.body.verified : undefined,
       });
       const wallet = ensureServerWallet(uid, acct.handle);
       res.json({ account: acct, wallet });
@@ -1561,55 +2158,498 @@ async function startServer() {
     });
   });
 
-  // Personalized Multi-Signal Recommendation Model
-  app.post('/api/recommendations', (req, res) => {
+  // Personalized Multi-Signal For You Recommendation Engine
+  app.post('/api/recommendations', async (req: Request, res: Response) => {
+    const uid = await resolveOptionalAuthUid(req);
     const videos = Array.isArray(req.body?.videos) ? req.body.videos : [];
     const userInterests: string[] = Array.isArray(req.body?.userInterests)
-      ? req.body.userInterests.map((x: unknown) => String(x).toLowerCase())
+      ? req.body.userInterests.map((x: unknown) => String(x))
       : [];
+    const followedHandles: string[] = Array.isArray(req.body?.followedHandles)
+      ? req.body.followedHandles.map((x: unknown) => String(x))
+      : [];
+    const blockedHandles: string[] = Array.isArray(req.body?.blockedHandles)
+      ? req.body.blockedHandles.map((x: unknown) => String(x))
+      : [];
+    const searchHistory: string[] = Array.isArray(req.body?.searchHistory)
+      ? req.body.searchHistory.map((x: unknown) => String(x))
+      : [];
+    const offset = Number(req.body?.offset ?? 0);
+    const limit = Number(req.body?.limit ?? 50);
 
-    const ranked = [...videos]
-      .map((v) => {
-        const watchBonusFromMins = Math.min(20, Number(v.watchTimeMinutes ?? 0) * 1.5);
-        const watch = Math.min(100, Number(v.watchTimeScore ?? 75) + watchBonusFromMins);
-        const likes = Math.min(100, Math.log10(Math.max(1, Number(v.likes ?? 1))) * 22);
-        const shares = Math.min(100, Math.log10(Math.max(1, Number(v.shares ?? 1))) * 26);
-        const comments = Math.min(100, Math.log10(Math.max(1, Number(v.commentsCount ?? 1))) * 28);
-        const saves = Math.min(100, Math.log10(Math.max(1, Number(v.saves ?? 1))) * 28);
-        const category = String(v.category ?? '').toLowerCase();
-        const interestMatch =
-          category.length > 0 &&
-          userInterests.some((interest) => category.includes(interest) || interest.includes(category));
-        const affinityBoost = interestMatch ? 12 : 0;
-
-        const score =
-          watch * 0.35 +
-          likes * 0.2 +
-          shares * 0.2 +
-          comments * 0.15 +
-          saves * 0.1 +
-          affinityBoost;
-
-        const reason = interestMatch
-          ? `Matches your ${String(v.category)} interest`
-          : watch >= 90
-          ? `High ${Math.round(watch)}% watch retention`
-          : 'Trending on VYBE CONNECT';
-
-        return {
-          id: v.id,
-          score: Math.round(score * 100) / 100,
-          interestMatch,
-          reason,
-        };
-      })
-      .sort((a, b) => b.score - a.score);
-
-    res.json({
-      weights: { watchTime: 0.35, likes: 0.2, shares: 0.2, comments: 0.15, saves: 0.1, interestAffinity: 12 },
-      ranked,
+    const result = rankForYouFeed({
+      uid,
+      videos,
+      userInterests,
+      followedHandles,
+      blockedHandles,
+      searchHistory,
+      offset,
+      limit,
     });
+    res.json(result);
   });
+
+  app.get('/api/recommendations/feed', async (req: Request, res: Response) => {
+    const uid = await resolveOptionalAuthUid(req);
+    const interestsParam = typeof req.query.interests === 'string' ? req.query.interests : '';
+    const userInterests = interestsParam
+      ? interestsParam.split(',').map((s) => s.trim()).filter(Boolean)
+      : [];
+    const offset = Number(req.query.offset ?? 0);
+    const limit = Number(req.query.limit ?? 20);
+    res.json(rankForYouFeed({ uid, userInterests, offset, limit }));
+  });
+
+  app.get('/api/recommendations/creators', async (req: Request, res: Response) => {
+    const uid = await resolveOptionalAuthUid(req);
+    const interestsParam = typeof req.query.interests === 'string' ? req.query.interests : '';
+    const userInterests = interestsParam
+      ? interestsParam.split(',').map((s) => s.trim()).filter(Boolean)
+      : [];
+    const userHandle = typeof req.query.userHandle === 'string' ? req.query.userHandle : undefined;
+    const query = typeof req.query.q === 'string' ? req.query.q : undefined;
+    const limit = Number(req.query.limit ?? 12);
+    res.json(getDiscoverCreators({ uid, userHandle, userInterests, query, limit }));
+  });
+
+  app.post('/api/recommendations/creators', async (req: Request, res: Response) => {
+    const uid = await resolveOptionalAuthUid(req);
+    res.json(
+      getDiscoverCreators({
+        uid,
+        userHandle: typeof req.body?.userHandle === 'string' ? req.body.userHandle : undefined,
+        userInterests: Array.isArray(req.body?.userInterests) ? req.body.userInterests : undefined,
+        followedHandles: Array.isArray(req.body?.followedHandles) ? req.body.followedHandles : undefined,
+        blockedHandles: Array.isArray(req.body?.blockedHandles) ? req.body.blockedHandles : undefined,
+        query: typeof req.body?.query === 'string' ? req.body.query : undefined,
+        limit: Number(req.body?.limit ?? 12),
+      })
+    );
+  });
+
+  app.get('/api/recommendations/match', async (req: Request, res: Response) => {
+    const uid = await resolveOptionalAuthUid(req);
+    const interestsParam = typeof req.query.interests === 'string' ? req.query.interests : '';
+    const userInterests = interestsParam
+      ? interestsParam.split(',').map((s) => s.trim()).filter(Boolean)
+      : [];
+    res.json(
+      getMatchRecommendations({
+        uid,
+        userInterests,
+        userCountry: typeof req.query.country === 'string' ? req.query.country : undefined,
+        userLanguage: typeof req.query.language === 'string' ? req.query.language : undefined,
+        interestFilter: typeof req.query.interestFilter === 'string' ? req.query.interestFilter : undefined,
+        languageFilter: typeof req.query.languageFilter === 'string' ? req.query.languageFilter : undefined,
+        preferredCity: typeof req.query.preferredCity === 'string' ? req.query.preferredCity : undefined,
+        offset: Number(req.query.offset ?? 0),
+        limit: Number(req.query.limit ?? 20),
+      })
+    );
+  });
+
+  app.post('/api/recommendations/match', async (req: Request, res: Response) => {
+    const uid = await resolveOptionalAuthUid(req);
+    const sortMode =
+      req.body?.sortMode === 'shared_interests' || req.body?.sortMode === 'recent_active'
+        ? req.body.sortMode
+        : 'relevance';
+    res.json(
+      getMatchRecommendations({
+        uid,
+        userInterests: Array.isArray(req.body?.userInterests) ? req.body.userInterests : undefined,
+        userCountry: typeof req.body?.userCountry === 'string' ? req.body.userCountry : undefined,
+        userLanguage: typeof req.body?.userLanguage === 'string' ? req.body.userLanguage : undefined,
+        followedHandles: Array.isArray(req.body?.followedHandles) ? req.body.followedHandles : undefined,
+        blockedHandles: Array.isArray(req.body?.blockedHandles) ? req.body.blockedHandles : undefined,
+        joinedCommunityCategories: Array.isArray(req.body?.joinedCommunityCategories)
+          ? req.body.joinedCommunityCategories
+          : undefined,
+        candidates: Array.isArray(req.body?.candidates) ? req.body.candidates : undefined,
+        interestFilter: typeof req.body?.interestFilter === 'string' ? req.body.interestFilter : undefined,
+        languageFilter: typeof req.body?.languageFilter === 'string' ? req.body.languageFilter : undefined,
+        preferredCity: typeof req.body?.preferredCity === 'string' ? req.body.preferredCity : undefined,
+        sortMode,
+        verifiedOnly: Boolean(req.body?.verifiedOnly),
+        offset: Number(req.body?.offset ?? 0),
+        limit: Number(req.body?.limit ?? 20),
+      })
+    );
+  });
+
+  app.get('/api/recommendations/music', async (req: Request, res: Response) => {
+    const uid = await resolveOptionalAuthUid(req);
+    const interestsParam = typeof req.query.interests === 'string' ? req.query.interests : '';
+    const userInterests = interestsParam
+      ? interestsParam.split(',').map((s) => s.trim()).filter(Boolean)
+      : [];
+    res.json(
+      getMusicRecommendations({
+        uid,
+        userInterests,
+        limit: Number(req.query.limit ?? 12),
+      })
+    );
+  });
+
+  app.post('/api/recommendations/music', async (req: Request, res: Response) => {
+    const uid = await resolveOptionalAuthUid(req);
+    res.json(
+      getMusicRecommendations({
+        uid,
+        userInterests: Array.isArray(req.body?.userInterests) ? req.body.userInterests : undefined,
+        followedHandles: Array.isArray(req.body?.followedHandles) ? req.body.followedHandles : undefined,
+        blockedHandles: Array.isArray(req.body?.blockedHandles) ? req.body.blockedHandles : undefined,
+        limit: Number(req.body?.limit ?? 12),
+      })
+    );
+  });
+
+  app.post(
+    '/api/recommendations/event',
+    createRateLimiter(90, 60_000),
+    async (req: Request, res: Response) => {
+      const uid = await resolveOptionalAuthUid(req);
+      const validSurfaces: RecommendationSurface[] = [
+        'foryou',
+        'discover_creators',
+        'match',
+        'music',
+        'search',
+      ];
+      const validItemTypes = ['video', 'creator', 'match', 'sound'] as const;
+      const validEvents: RecommendationEventType[] = [
+        'impression',
+        'click',
+        'watch_complete',
+        'like',
+        'save',
+        'follow',
+        'connect',
+        'not_interested',
+        'hide_creator',
+        'skip',
+      ];
+      const surface = req.body?.surface;
+      const itemType = req.body?.itemType;
+      const eventType = req.body?.eventType;
+      const itemId = String(req.body?.itemId || '').trim();
+      if (
+        !validSurfaces.includes(surface) ||
+        !validItemTypes.includes(itemType) ||
+        !validEvents.includes(eventType) ||
+        !itemId
+      ) {
+        res.status(400).json({ error: 'Valid surface, itemType, eventType, and itemId are required.' });
+        return;
+      }
+      recordRecommendationEvent({
+        uid,
+        surface,
+        itemType,
+        itemId,
+        eventType,
+        category: typeof req.body?.category === 'string' ? req.body.category : undefined,
+      });
+      res.status(201).json({ ok: true });
+    }
+  );
+
+  // Private Per-User Watch History System (Strictly authenticated, per-UID scoped)
+  app.get(
+    '/api/watch-history',
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const limit = Number(req.query.limit ?? 40);
+      const offset = Number(req.query.offset ?? 0);
+      res.json(listWatchHistory(uid, limit, offset));
+    }
+  );
+
+  app.post(
+    '/api/watch-history',
+    createRateLimiter(80, 60_000),
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const postId = String(req.body?.postId || '').trim();
+      if (!postId || postId.length > 80) {
+        res.status(400).json({ error: 'Valid postId is required.' });
+        return;
+      }
+      const result = recordWatchHistoryEntry(uid, {
+        postId,
+        creatorUid: typeof req.body?.creatorUid === 'string' ? req.body.creatorUid : undefined,
+        creatorHandle: typeof req.body?.creatorHandle === 'string' ? req.body.creatorHandle : undefined,
+        creatorName: typeof req.body?.creatorName === 'string' ? req.body.creatorName : undefined,
+        caption: typeof req.body?.caption === 'string' ? req.body.caption : undefined,
+        category: typeof req.body?.category === 'string' ? req.body.category : undefined,
+        sound: typeof req.body?.sound === 'string' ? req.body.sound : undefined,
+        soundId: typeof req.body?.soundId === 'string' ? req.body.soundId : undefined,
+        mediaUrl: typeof req.body?.mediaUrl === 'string' ? req.body.mediaUrl : undefined,
+        posterUrl: typeof req.body?.posterUrl === 'string' ? req.body.posterUrl : undefined,
+        mediaType:
+          req.body?.mediaType === 'video' || req.body?.mediaType === 'image'
+            ? req.body.mediaType
+            : undefined,
+        durationSec: req.body?.durationSec !== undefined ? Number(req.body.durationSec) : undefined,
+        completed: Boolean(req.body?.completed),
+      });
+      res.status(201).json({ ok: true, ...result });
+    }
+  );
+
+  app.delete(
+    '/api/watch-history/:id',
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const entryId = String(req.params.id || '').trim();
+      if (!entryId) {
+        res.status(400).json({ error: 'Watch history entry id is required.' });
+        return;
+      }
+      const removed = deleteWatchHistoryEntry(uid, entryId);
+      if (!removed) {
+        res.status(404).json({ error: 'Watch history entry not found.' });
+        return;
+      }
+      res.json({ ok: true, deletedId: entryId });
+    }
+  );
+
+  app.delete(
+    '/api/watch-history',
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const clearedCount = clearWatchHistory(uid);
+      res.json({ ok: true, clearedCount });
+    }
+  );
+
+  // Discovery Preferences, Search History Signal & Reset Recommendations
+  app.get(
+    '/api/discovery/preferences',
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      res.json({ preferences: getDiscoveryPreferences(uid) });
+    }
+  );
+
+  app.patch(
+    '/api/discovery/preferences',
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const updated = updateDiscoveryPreferences(uid, {
+        preferredTopics: Array.isArray(req.body?.preferredTopics) ? req.body.preferredTopics : undefined,
+        preferredGenres: Array.isArray(req.body?.preferredGenres) ? req.body.preferredGenres : undefined,
+        preferredLanguages: Array.isArray(req.body?.preferredLanguages)
+          ? req.body.preferredLanguages
+          : undefined,
+        preferredCity: typeof req.body?.preferredCity === 'string' ? req.body.preferredCity : undefined,
+        discoveryEnabled:
+          typeof req.body?.discoveryEnabled === 'boolean' ? req.body.discoveryEnabled : undefined,
+        watchHistoryPaused:
+          typeof req.body?.watchHistoryPaused === 'boolean'
+            ? req.body.watchHistoryPaused
+            : undefined,
+        showInMatch: typeof req.body?.showInMatch === 'boolean' ? req.body.showInMatch : undefined,
+        matchGoal:
+          req.body?.matchGoal === 'all' ||
+          req.body?.matchGoal === 'creators' ||
+          req.body?.matchGoal === 'friends' ||
+          req.body?.matchGoal === 'collab'
+            ? req.body.matchGoal
+            : undefined,
+        locationScope:
+          req.body?.locationScope === 'global' ||
+          req.body?.locationScope === 'country' ||
+          req.body?.locationScope === 'city'
+            ? req.body.locationScope
+            : undefined,
+      });
+      res.json({ ok: true, preferences: updated });
+    }
+  );
+
+  app.post(
+    '/api/discovery/search-signal',
+    createRateLimiter(60, 60_000),
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const query = String(req.body?.query || '').trim();
+      const searchHistory = recordUserSearchQuery(uid, query);
+      res.json({ ok: true, searchHistory });
+    }
+  );
+
+  app.post(
+    '/api/discovery/reset',
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const preferences = resetUserRecommendations(uid);
+      res.json({ ok: true, preferences });
+    }
+  );
+
+  // User Content Feedback & Account Blocking Controls
+  app.get(
+    '/api/discovery/feedback',
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const rawAction = typeof req.query.action === 'string' ? req.query.action : undefined;
+      const validActions: DiscoveryFeedbackAction[] = [
+        'not_interested',
+        'hide_creator',
+        'skip',
+        'block',
+      ];
+      const action =
+        rawAction && validActions.includes(rawAction as DiscoveryFeedbackAction)
+          ? (rawAction as DiscoveryFeedbackAction)
+          : undefined;
+      res.json({ feedback: listUserFeedback(uid, action) });
+    }
+  );
+
+  app.post(
+    '/api/discovery/feedback',
+    createRateLimiter(60, 60_000),
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const validTypes: DiscoveryFeedbackTargetType[] = [
+        'video',
+        'creator',
+        'match',
+        'sound',
+        'topic',
+      ];
+      const validActions: DiscoveryFeedbackAction[] = [
+        'not_interested',
+        'hide_creator',
+        'skip',
+        'block',
+      ];
+      const targetType = req.body?.targetType;
+      const action = req.body?.action;
+      const targetId = String(req.body?.targetId || '').trim();
+      if (!validTypes.includes(targetType) || !validActions.includes(action) || !targetId) {
+        res.status(400).json({ error: 'Valid targetType, action, and targetId are required.' });
+        return;
+      }
+      const record = submitContentFeedback(uid, {
+        targetType,
+        targetId,
+        targetHandle: typeof req.body?.targetHandle === 'string' ? req.body.targetHandle : undefined,
+        action,
+        reason: typeof req.body?.reason === 'string' ? req.body.reason : undefined,
+        category: typeof req.body?.category === 'string' ? req.body.category : undefined,
+        surface: req.body?.surface,
+      });
+      res.status(201).json({ ok: true, record });
+    }
+  );
+
+  app.delete(
+    '/api/discovery/feedback',
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const id =
+        typeof req.query.id === 'string'
+          ? req.query.id
+          : typeof req.body?.id === 'string'
+          ? req.body.id
+          : undefined;
+      const targetId =
+        typeof req.query.targetId === 'string'
+          ? req.query.targetId
+          : typeof req.body?.targetId === 'string'
+          ? req.body.targetId
+          : undefined;
+      const targetHandle =
+        typeof req.query.targetHandle === 'string'
+          ? req.query.targetHandle
+          : typeof req.body?.targetHandle === 'string'
+          ? req.body.targetHandle
+          : undefined;
+      const action =
+        typeof req.query.action === 'string'
+          ? (req.query.action as DiscoveryFeedbackAction)
+          : typeof req.body?.action === 'string'
+          ? (req.body.action as DiscoveryFeedbackAction)
+          : undefined;
+
+      const removed = removeContentFeedback(uid, { id, targetId, targetHandle, action });
+      res.json({ ok: true, removed });
+    }
+  );
+
+  // Admin Discovery & Recommendation Analytics (SQLite-backed, Admin-only)
+  app.get(
+    '/api/admin/analytics/discovery',
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      if (!isVerifiedAdmin(req.authUser)) {
+        res.status(403).json({ error: 'Admin privileges required.' });
+        return;
+      }
+      res.json({ analytics: getAdminDiscoveryAnalytics() });
+    }
+  );
 
   // Trending Hashtags Endpoint (Merges live SQLite post hashtags + curated platform trends)
   app.get('/api/trending-hashtags', (req, res) => {
@@ -1680,7 +2720,7 @@ async function startServer() {
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
       const { targetType, targetId, reason, reporterHandle } = req.body as {
-        targetType?: 'video' | 'user' | 'comment' | 'stream' | 'community';
+        targetType?: 'video' | 'user' | 'comment' | 'stream' | 'community' | 'sound';
         targetId?: string;
         reason?: string;
         reporterHandle?: string;
@@ -2227,6 +3267,44 @@ async function startServer() {
         return;
       }
       res.json({ deleted: true, giftCategories: listGiftCategories() });
+    }
+  );
+
+  app.get(
+    '/api/admin/sounds',
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      if (!isVerifiedAdmin(req.authUser)) {
+        res.status(403).json({ error: 'Admin privileges required.' });
+        return;
+      }
+      res.json({ sounds: listStoredPlatformSounds({ includeRemoved: true }) });
+    }
+  );
+
+  app.post(
+    '/api/admin/sounds/:id/moderate',
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      if (!isVerifiedAdmin(req.authUser)) {
+        res.status(403).json({ error: 'Admin privileges required.' });
+        return;
+      }
+      const soundId = String(req.params.id || '').replace(/[^a-zA-Z0-9_-]/g, '');
+      const status = req.body?.moderationStatus;
+      const allowReuse = req.body?.allowReuse;
+      const updated = moderateStoredSound(soundId, {
+        moderationStatus:
+          status === 'active' || status === 'restricted' || status === 'removed'
+            ? status
+            : undefined,
+        allowReuse: typeof allowReuse === 'boolean' ? allowReuse : undefined,
+      });
+      if (!updated) {
+        res.status(404).json({ error: 'Music track not found.' });
+        return;
+      }
+      res.json({ ok: true, sound: updated });
     }
   );
 
@@ -3478,6 +4556,34 @@ async function startServer() {
   const roomMutedHandles = new Map<string, Set<string>>();
   const roomKickedHandles = new Map<string, Set<string>>();
   const wsMessageRate = new Map<WebSocket, number[]>();
+  const wsChatMeta = new Map<
+    WebSocket,
+    { uid?: string; handle?: string; threads: Set<string> }
+  >();
+
+  dispatchDirectMessageWs = (record: ServerDirectMessageRecord) => {
+    const senderNorm = record.senderHandle.trim().toLowerCase();
+    const recipientNorm = record.recipientHandle.trim().toLowerCase();
+    const isGroupThread = record.threadId.startsWith('grp-');
+    const eventRaw = JSON.stringify({
+      type: 'chat:message',
+      roomId: record.threadId,
+      payload: record,
+      serverTime: record.createdAt,
+    });
+    for (const [client, meta] of wsChatMeta.entries()) {
+      if (client.readyState !== WebSocket.OPEN) continue;
+      const authorizedForThread = isGroupThread
+        ? meta.threads.has(record.threadId) || Boolean(meta.uid || meta.handle)
+        : Boolean(
+            (meta.uid && meta.uid === record.senderUid) ||
+              (meta.handle && (meta.handle === senderNorm || meta.handle === recipientNorm))
+          );
+      if (authorizedForThread) {
+        client.send(eventRaw);
+      }
+    }
+  };
 
   function broadcastToRoom(roomId: string, event: unknown) {
     const clients = liveRooms.get(roomId);
@@ -3511,6 +4617,7 @@ async function startServer() {
       .toString(36)
       .slice(2, 7)}`;
     peerSockets.set(peerId, ws);
+    wsChatMeta.set(ws, { threads: new Set() });
 
     let joinedRoom = 'global-live';
     if (!liveRooms.has(joinedRoom)) liveRooms.set(joinedRoom, new Set());
@@ -3540,6 +4647,35 @@ async function startServer() {
         };
 
         const targetRoom = typeof msg.roomId === 'string' && msg.roomId ? msg.roomId : joinedRoom;
+
+        if (msg.type === 'chat:register' && msg.payload) {
+          const meta = wsChatMeta.get(ws) ?? { threads: new Set<string>() };
+          if (typeof msg.payload.handle === 'string' && msg.payload.handle.trim()) {
+            meta.handle = msg.payload.handle.trim().toLowerCase().slice(0, 60);
+          }
+          if (Array.isArray(msg.payload.threadIds)) {
+            for (const tid of msg.payload.threadIds.slice(0, 100)) {
+              if (typeof tid === 'string' && tid.trim()) {
+                meta.threads.add(tid.trim().slice(0, 80));
+              }
+            }
+          }
+          wsChatMeta.set(ws, meta);
+          if (typeof msg.payload.token === 'string' && msg.payload.token.trim()) {
+            void adminAuth
+              .verifyIdToken(msg.payload.token.trim())
+              .then((decoded) => {
+                const cur = wsChatMeta.get(ws);
+                if (cur) {
+                  cur.uid = decoded.uid;
+                }
+              })
+              .catch(() => {
+                // Keep thread subscription without uid verification
+              });
+          }
+          return;
+        }
 
         if (msg.type === 'room:join' && typeof msg.roomId === 'string') {
           liveRooms.get(joinedRoom)?.delete(ws);
@@ -4097,6 +5233,38 @@ async function startServer() {
             return;
           }
 
+          if (msg.type === 'chat:message') {
+            const payload = msg.payload ?? {};
+            const threadId = targetRoom;
+            const senderHandle = String(payload.senderHandle || payload.sender || '@member').trim().slice(0, 60);
+            const recipientHandle = String(payload.recipientHandle || '').trim().slice(0, 60);
+            const senderNorm = senderHandle.toLowerCase();
+            const recipientNorm = recipientHandle.toLowerCase();
+            const isGroupThread = threadId.startsWith('grp-');
+            const eventRaw = JSON.stringify({
+              type: 'chat:message',
+              roomId: threadId,
+              payload: {
+                ...payload,
+                threadId,
+                senderHandle,
+                recipientHandle,
+              },
+              serverTime: new Date().toISOString(),
+            });
+            for (const [client, meta] of wsChatMeta.entries()) {
+              if (client.readyState !== WebSocket.OPEN) continue;
+              const match =
+                meta.threads.has(threadId) ||
+                (meta.handle && (meta.handle === senderNorm || meta.handle === recipientNorm)) ||
+                isGroupThread;
+              if (match) {
+                client.send(eventRaw);
+              }
+            }
+            return;
+          }
+
           broadcastToRoom(targetRoom, {
             type: msg.type,
             roomId: targetRoom,
@@ -4164,6 +5332,7 @@ async function startServer() {
     ws.on('close', () => {
       peerSockets.delete(peerId);
       wsMessageRate.delete(ws);
+      wsChatMeta.delete(ws);
       for (const [room, hostId] of roomHostPeer.entries()) {
         if (hostId === peerId) {
           roomHostPeer.delete(room);
@@ -4422,78 +5591,8 @@ async function startServer() {
     }
   );
 
-  // Backend-authoritative Ad Placements (Stopped for active VYBE+ members; restored on expiration)
-  const PARTNER_AD_PLACEMENTS = [
-    {
-      id: 'ad_home_1',
-      surface: 'home',
-      advertiser: 'Safaricom Hook Studio',
-      headline: '5G Creator Data Bundles from KES 250',
-      body: 'Stream in 1080p HD across Kenya with zero buffering.',
-      ctaLabel: 'Explore Plans',
-      ctaAction: 'discover',
-    },
-    {
-      id: 'ad_discover_1',
-      surface: 'discover',
-      advertiser: 'JBL Audio Africa',
-      headline: 'Live DJ & Creator Condenser Mics',
-      body: 'Studio clarity for mobile live streams & rooftop sets.',
-      ctaLabel: 'View Gear',
-      ctaAction: 'wallet',
-    },
-    {
-      id: 'ad_match_1',
-      surface: 'match',
-      advertiser: 'Nairobi SoundFest',
-      headline: 'Early-Bird Creator Networking Pass',
-      body: 'Connect in person with 2,000+ East African filmmakers & DJs.',
-      ctaLabel: 'See Lineup',
-      ctaAction: 'communities',
-    },
-    {
-      id: 'ad_chat_1',
-      surface: 'chat',
-      advertiser: 'Vybe Creator Studio',
-      headline: 'Upgrade to VYBE+ for Ad-Free Messaging',
-      body: 'Remove sponsored messages, unlock +5 daily boosts & analytics.',
-      ctaLabel: 'Go Ad-Free',
-      ctaAction: 'premium',
-    },
-    {
-      id: 'ad_communities_1',
-      surface: 'communities',
-      advertiser: 'Meta & Audio Cloud',
-      headline: 'Royalty-Free Afro-House Stem Packs',
-      body: 'Clear commercial licensing for Vybe Connect short videos.',
-      ctaLabel: 'Browse Loops',
-      ctaAction: 'create',
-    },
-  ] as const;
-
-  app.get('/api/ads/placements', async (req: Request, res: Response) => {
-    let adFree = false;
-    const header = req.headers.authorization;
-    if (header && header.startsWith('Bearer ')) {
-      try {
-        const decoded = await adminAuth.verifyIdToken(header.slice('Bearer '.length).trim());
-        const premium = getUserPremiumState(decoded.uid);
-        adFree = premium.entitlements.adFree;
-      } catch {
-        // Optional auth; treat invalid/unauthenticated as non-premium
-      }
-    }
-
-    if (adFree) {
-      res.json({ adFree: true, placements: [] });
-      return;
-    }
-
-    const surface = typeof req.query.surface === 'string' ? req.query.surface.trim().toLowerCase() : '';
-    const placements = surface
-      ? PARTNER_AD_PLACEMENTS.filter((p) => p.surface === surface)
-      : PARTNER_AD_PLACEMENTS;
-    res.json({ adFree: false, placements });
+  app.get('/api/ads/placements', (_req: Request, res: Response) => {
+    res.json({ adFree: true, placements: [] });
   });
 
   // Admin VYBE+ Management Routes
