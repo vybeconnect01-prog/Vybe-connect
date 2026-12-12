@@ -9,7 +9,6 @@ import {
   Play,
   Search,
   ShieldBan,
-  ShieldCheck,
   SlidersHorizontal,
   Sparkles,
   ThumbsDown,
@@ -28,6 +27,8 @@ import {
   VybePost,
 } from '../types/vybe';
 import { formatNumber, getInitials } from '../utils/formatters';
+import { VerifiedBadge } from './VerifiedBadge';
+import { isOfficialVybeAccount } from '../utils/verification';
 
 interface RecommendationsViewProps {
   user: UserProfile;
@@ -319,7 +320,7 @@ export function RecommendationsView({
         if (matchedInterest) sections.push('interests');
         if (isMusic) sections.push('music');
         return {
-          uid: c.handle,
+          uid: c.uid || c.handle,
           handle: c.handle,
           name: c.name,
           initials: c.initials,
@@ -334,7 +335,7 @@ export function RecommendationsView({
           isFollowed: followedHandleSet.has(c.handle.toLowerCase()),
           isMusicCreator: isMusic,
           isNewCreator: false,
-          verified: true,
+          verified: Boolean(c.verified),
           score: (parseFloat(c.engagementRate) || 8) + (matchedInterest ? 8 : 0),
           reason: matchedInterest
             ? `Matches ${matchedInterest}`
@@ -530,7 +531,10 @@ export function RecommendationsView({
             <div className="text-xs font-bold text-white group-hover:text-vybeCyan truncate flex items-center gap-1 transition">
               <span className="truncate">{creator.name}</span>
               {creator.verified && (
-                <ShieldCheck className="w-3.5 h-3.5 text-vybeCyan shrink-0" />
+                <VerifiedBadge
+                  size="xs"
+                  isOfficial={isOfficialVybeAccount({ uid: creator.uid })}
+                />
               )}
             </div>
             <div className="text-[11px] text-zinc-400 truncate">

@@ -1,21 +1,21 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   BarChart2,
-  Check,
   Coins,
-  Gamepad2,
   Gift,
   Heart,
+  LogOut,
+  MoreVertical,
   Radio,
   Send,
   ShieldAlert,
-  X,
 } from 'lucide-react';
 import { INITIAL_GIFT_CATALOGUE } from '../data/giftCatalogue';
 import { useLiveWebRTC } from '../hooks/useLiveWebRTC';
 import { GiftTier, LiveChatMessage, LivePoll } from '../types/vybe';
 import { MotionCanvas } from './MotionCanvas';
-import { VybeLiveArcade } from './VybeLiveArcade';
+import { VerifiedBadge } from './VerifiedBadge';
+import { isOfficialVybeAccount } from '../utils/verification';
 
 interface FloatingHeart {
   id: string;
@@ -33,8 +33,10 @@ interface LiveStreamViewProps {
   ws?: WebSocket | null;
   roomId?: string;
   userHandle?: string;
+  liveHostUid?: string;
   liveHostHandle: string;
   liveHostInitials: string;
+  liveHostVerified?: boolean;
   liveTitle: string;
   liveCategory: string;
   liveAllowGifts: boolean;
@@ -60,8 +62,10 @@ export function LiveStreamView({
   ws = null,
   roomId = 'global-live',
   userHandle = '@guest',
+  liveHostUid,
   liveHostHandle,
   liveHostInitials,
+  liveHostVerified = false,
   liveTitle,
   liveCategory,
   liveAllowGifts,
@@ -80,17 +84,36 @@ export function LiveStreamView({
   onSendChat,
   onReportStream,
 }: LiveStreamViewProps) {
-  const quickGiftTiers = giftCatalog.filter((g) => g.active).slice(0, 5);
+  const quickGiftTiers = giftCatalog.filter((g) => g.active).slice(0, 4);
   const [inputValue, setInputValue] = useState('');
   const [floatingHearts, setFloatingHearts] = useState<FloatingHeart[]>([]);
   const [tapBursts, setTapBursts] = useState<TapHeartBurst[]>([]);
   const [liveLikes, setLiveLikes] = useState<number>(128);
-  const [arcadeOpen, setArcadeOpen] = useState(false);
+  const [headerMenuOpen, setHeaderMenuOpen] = useState(false);
   const [activePoll, setActivePoll] = useState<LivePoll | null>(null);
   const [votedPollOptId, setVotedPollOptId] = useState<string | null>(null);
   const chatBoxRef = useRef<HTMLDivElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
+  const headerMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!headerMenuOpen) return;
+    const onPointerDown = (ev: MouseEvent) => {
+      if (headerMenuRef.current && !headerMenuRef.current.contains(ev.target as Node)) {
+        setHeaderMenuOpen(false);
+      }
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') setHeaderMenuOpen(false);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [headerMenuOpen]);
 
   const { remoteStream, rtcStatus } = useLiveWebRTC({
     ws,
@@ -242,7 +265,7 @@ export function LiveStreamView({
       ))}
 
       {/* Top Host Info Bar */}
-      <div className="relative z-10 pt-4 px-4 flex items-center justify-between gap-2">
+      <div className="relative z-10 pt-[max(84px,calc(env(safe-area-inset-top)+78px))] px-4 flex items-center justify-between gap-2">
         <div className="flex items-center gap-2.5 glass px-3 py-1.5 rounded-full min-w-0">
           <div className="w-8 h-8 rounded-full vybe-gradient-bg p-0.5 shrink-0">
             <div className="w-full h-full rounded-full bg-zinc-900 flex items-center justify-center text-xs font-bold text-vybeCyan">
@@ -250,16 +273,16 @@ export function LiveStreamView({
             </div>
           </div>
           <div className="min-w-0">
-            <div className="flex items-center gap-1">
+            <div className="flex items-center gap-1 min-w-0">
               <span className="text-xs font-bold text-white truncate">
                 {liveHostHandle}
               </span>
-              <span
-                className="w-3.5 h-3.5 rounded-full bg-vybePurple text-white inline-flex items-center justify-center shrink-0"
-                title="Verified Creator"
-              >
-                <Check className="w-2.5 h-2.5 stroke-[3]" />
-              </span>
+              {(liveHostVerified || isOfficialVybeAccount({ uid: liveHostUid })) && (
+                <VerifiedBadge
+                  size="xs"
+                  isOfficial={isOfficialVybeAccount({ uid: liveHostUid })}
+                />
+              )}
             </div>
             {giftsVisible && (
               <div className="text-[11px] text-zinc-300 flex items-center gap-1 font-mono tabular-nums">
@@ -295,23 +318,56 @@ export function LiveStreamView({
             <Radio className="w-3.5 h-3.5 text-vybePink animate-pulse" />
             <span>{liveViewerCount.toLocaleString()}</span>
           </div>
-          <button
-            type="button"
-            onClick={onReportStream}
-            aria-label="Report live stream"
-            title="Report stream"
-            className="w-10 h-10 rounded-full glass flex items-center justify-center text-zinc-300 hover:text-vybePink transition cursor-pointer"
-          >
-            <ShieldAlert className="w-4 h-4" />
-          </button>
-          <button
-            type="button"
-            onClick={onExitLive}
-            aria-label="Exit live stream"
-            className="w-10 h-10 rounded-full glass flex items-center justify-center text-white/85 hover:text-white hover:bg-white/10 transition cursor-pointer"
-          >
-            <X className="w-4 h-4" />
-          </button>
+          <div ref={headerMenuRef} className="relative">
+            <button
+              type="button"
+              onClick={() => setHeaderMenuOpen((open) => !open)}
+              aria-label="Stream options"
+              aria-expanded={headerMenuOpen}
+              aria-haspopup="menu"
+              title="Stream options"
+              className={`w-10 h-10 rounded-full glass flex items-center justify-center transition cursor-pointer ${
+                headerMenuOpen
+                  ? 'text-vybeCyan bg-white/15'
+                  : 'text-white/85 hover:text-white hover:bg-white/10'
+              }`}
+            >
+              <MoreVertical className="w-4 h-4" />
+            </button>
+
+            {headerMenuOpen && (
+              <div
+                role="menu"
+                aria-label="Live stream actions"
+                className="absolute right-0 top-full mt-2 z-40 w-44 rounded-2xl bg-[#141422]/95 backdrop-blur-xl border border-white/15 shadow-2xl p-1.5 space-y-1 animate-slide-up"
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setHeaderMenuOpen(false);
+                    onReportStream();
+                  }}
+                  className="w-full px-3 py-2.5 rounded-xl hover:bg-white/10 text-left text-xs font-semibold text-zinc-200 hover:text-vybePink flex items-center gap-2.5 cursor-pointer transition"
+                >
+                  <ShieldAlert className="w-4 h-4 text-vybePink shrink-0" />
+                  <span>Report Stream</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setHeaderMenuOpen(false);
+                    onExitLive();
+                  }}
+                  className="w-full px-3 py-2.5 rounded-xl hover:bg-white/10 text-left text-xs font-semibold text-zinc-200 hover:text-white flex items-center gap-2.5 cursor-pointer transition"
+                >
+                  <LogOut className="w-4 h-4 text-zinc-400 shrink-0" />
+                  <span>Exit Live</span>
+                </button>
+              </div>
+            )}
+          </div>
         </div>
       </div>
 
@@ -348,22 +404,8 @@ export function LiveStreamView({
         ))}
       </div>
 
-      {/* Live Arcade Games Overlay (Play directly without leaving video) */}
-      <VybeLiveArcade
-        open={arcadeOpen}
-        onClose={() => setArcadeOpen(false)}
-        ws={ws}
-        roomId={roomId}
-        userHandle={userHandle}
-        hostHandle={liveHostHandle}
-        isHost={false}
-        onOpenGiftTray={
-          liveAllowGifts ? () => onOpenGiftTray(liveHostHandle, true) : undefined
-        }
-      />
-
       {/* Bottom Chat, Live Poll, Quick Gifts & Action Bar */}
-      <div className="relative z-10 px-4 pb-4 flex flex-col gap-2.5">
+      <div className="relative z-10 px-4 pb-[max(16px,env(safe-area-inset-bottom))] flex flex-col gap-2.5">
         {activePoll && (
           <div
             onClick={(e) => e.stopPropagation()}
@@ -433,9 +475,17 @@ export function LiveStreamView({
               <span
                 className={`${
                   msg.highlight ? 'text-white' : 'text-vybeCyan'
-                } font-bold mr-1.5`}
+                } font-bold mr-1.5 inline-flex items-center gap-1 align-baseline`}
               >
-                {msg.user}
+                <span>{msg.user}</span>
+                {(msg.verified || isOfficialVybeAccount({ uid: msg.uid })) && (
+                  <VerifiedBadge
+                    size="xs"
+                    isOfficial={Boolean(
+                      msg.isOfficialAccount || isOfficialVybeAccount({ uid: msg.uid })
+                    )}
+                  />
+                )}
               </span>
               <span>{msg.text}</span>
             </div>
@@ -510,22 +560,7 @@ export function LiveStreamView({
             </button>
           </form>
 
-          <button
-            type="button"
-            onClick={() => setArcadeOpen((o) => !o)}
-            aria-label="Open Vybe Live Games Arcade"
-            title="Play Live Games"
-            className={`px-3 h-11 rounded-full border text-xs font-extrabold inline-flex items-center gap-1.5 shadow-lg active:scale-95 transition cursor-pointer shrink-0 ${
-              arcadeOpen
-                ? 'bg-vybePurple text-white border-vybePurple'
-                : 'bg-black/65 backdrop-blur-md text-vybeCyan border-vybeCyan/40 hover:bg-vybeCyan/15'
-            }`}
-          >
-            <Gamepad2 className="w-4 h-4" />
-            <span className="hidden sm:inline">Games</span>
-          </button>
-
-          {liveAllowGifts && (
+          {liveAllowGifts && giftsVisible && (
             <button
               type="button"
               onClick={() => onOpenGiftTray(liveHostHandle, true)}

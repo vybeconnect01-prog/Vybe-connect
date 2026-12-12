@@ -27,10 +27,14 @@ import {
   Users,
   X,
 } from 'lucide-react';
+import { VerifiedBadge } from './VerifiedBadge';
+import { isOfficialVybeAccount } from '../utils/verification';
 import { SUPPORT_EMAILS } from '../data/legalDocuments';
 import {
   DEFAULT_ECONOMY_CONFIG,
   DEFAULT_GIFT_CATEGORY_CONFIGS,
+  GIFT_BUNDLE_PRESETS,
+  GIFT_VALUE_TIERS,
   calculateGiftCommission,
   formatGiftValuation,
   formatKesAmount,
@@ -50,6 +54,7 @@ import {
   EconomyConfig,
   GiftCategoryConfig,
   GiftFundingSource,
+  GiftRarity,
   GiftTier,
   UserProfile,
   VybePost,
@@ -124,9 +129,19 @@ export function CommentsDrawer({
                   {c.user.replace('@', '').slice(0, 2).toUpperCase()}
                 </div>
                 <div className="flex-1 min-w-0">
-                  <div className="flex items-center gap-2">
-                    <span className="text-xs font-bold text-zinc-300">{c.user}</span>
-                    <span className="text-[10px] text-zinc-500">{c.time}</span>
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <span className="inline-flex items-center gap-1 min-w-0">
+                      <span className="text-xs font-bold text-zinc-300 truncate">{c.user}</span>
+                      {(c.verified || isOfficialVybeAccount({ uid: c.uid })) && (
+                        <VerifiedBadge
+                          size="xs"
+                          isOfficial={Boolean(
+                            c.isOfficialAccount || isOfficialVybeAccount({ uid: c.uid })
+                          )}
+                        />
+                      )}
+                    </span>
+                    <span className="text-[10px] text-zinc-500 shrink-0">{c.time}</span>
                   </div>
                   <p className="text-xs text-white mt-0.5 leading-relaxed">{c.text}</p>
                 </div>
@@ -199,10 +214,18 @@ export function GiftTrayModal({
   onOpenTopUp,
 }: GiftTrayModalProps) {
   const [selectedCategory, setSelectedCategory] = useState<string>('All');
+  const [selectedTier, setSelectedTier] = useState<'All' | GiftRarity>('All');
   const [searchQuery, setSearchQuery] = useState('');
   const [fundingSource, setFundingSource] = useState<GiftFundingSource>('purchased');
   const [quantity, setQuantity] = useState<number>(1);
   const [previewGift, setPreviewGift] = useState<GiftTier | null>(null);
+  const [sendingLock, setSendingLock] = useState(false);
+
+  useEffect(() => {
+    if (!open) {
+      setSendingLock(false);
+    }
+  }, [open]);
 
   if (!open || (!config.giftsVisible && !isLive)) return null;
 
@@ -223,14 +246,22 @@ export function GiftTrayModal({
         : selectedCategory === 'Favorites'
         ? favSet.has(g.id)
         : g.category === selectedCategory;
+    const tierMatch = selectedTier === 'All' || g.rarity === selectedTier;
     const qMatch =
       !q ||
       g.name.toLowerCase().includes(q) ||
       g.category.toLowerCase().includes(q) ||
       g.rarity.toLowerCase().includes(q) ||
       (g.animationLevel ? `l${g.animationLevel}` : '').includes(q);
-    return catMatch && qMatch;
+    return catMatch && tierMatch && qMatch;
   });
+
+  const activeBundles = GIFT_BUNDLE_PRESETS.map((bundle) => {
+    const gift = giftCatalog.find(
+      (g) => g.id === bundle.giftId && g.active && g.costVc >= config.minGiftVc && g.costVc <= maxVc
+    );
+    return gift ? { ...bundle, gift } : null;
+  }).filter((b): b is NonNullable<typeof b> => Boolean(b));
 
   const activeBalance = fundingSource === 'bonus' ? bonusCoins : coins;
   const previewSplit = previewGift
@@ -262,26 +293,36 @@ export function GiftTrayModal({
         <div className="w-10 h-1 rounded-full bg-white/20 mx-auto mb-3 lg:hidden" />
         <div className="flex items-center justify-between mb-2.5 gap-2">
           <div className="min-w-0">
-            <h3 className="font-display font-extrabold text-base text-white">
-              VYBE VIRTUAL GIFT UNIVERSE ({filteredGifts.length})
+            <h3 className="font-display font-extrabold text-base text-white truncate">
+              Premium Virtual Gifts ({filteredGifts.length})
             </h3>
             <p className="text-xs text-zinc-400 truncate">
               Send to <span className="text-vybeCyan font-semibold">{recipientHandle}</span> ·{' '}
-              {config.creatorSharePercent}% Creator / {config.platformSharePercent}% Platform
+              $1–$500 · {config.creatorSharePercent}% Creator / {config.platformSharePercent}% Platform
             </p>
           </div>
-          <button
-            type="button"
-            onClick={onOpenTopUp}
-            className="min-h-[36px] flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-vybeCyan/15 border border-vybeCyan/30 text-xs font-bold text-vybeCyan cursor-pointer shrink-0 font-mono tabular-nums"
-          >
-            <span>{coins.toLocaleString()} VC</span>
-            <span className="text-[10px] underline ml-0.5">+Buy</span>
-          </button>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={onOpenTopUp}
+              className="min-h-[34px] flex items-center gap-1.5 px-3 py-1 rounded-full bg-vybeCyan/15 border border-vybeCyan/30 text-xs font-bold text-vybeCyan cursor-pointer font-mono tabular-nums"
+            >
+              <span>{coins.toLocaleString()} VC</span>
+              <span className="text-[10px] underline ml-0.5">+Buy</span>
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close gift tray"
+              className="w-8 h-8 rounded-full bg-white/10 hover:bg-white/20 text-zinc-300 hover:text-white flex items-center justify-center cursor-pointer transition"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </div>
 
         {/* Funding Source (Purchased vs Bonus) + Quantity Selector */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 mb-2.5">
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 mb-2">
           <div className="grid grid-cols-2 gap-1.5 bg-card p-1 rounded-xl border border-white/10">
             <button
               type="button"
@@ -307,15 +348,15 @@ export function GiftTrayModal({
             </button>
           </div>
 
-          <div className="flex items-center justify-between gap-1.5 bg-card px-2.5 py-1 rounded-xl border border-white/10">
-            <span className="text-[11px] text-zinc-400 font-semibold">Qty:</span>
-            <div className="flex items-center gap-1">
-              {[1, 2, 5, 10].map((qOpt) => (
+          <div className="flex items-center justify-between gap-1 bg-card px-2.5 py-1 rounded-xl border border-white/10">
+            <span className="text-[11px] text-zinc-400 font-semibold shrink-0">Qty:</span>
+            <div className="flex items-center gap-1 overflow-x-auto no-scrollbar">
+              {[1, 2, 3, 5, 10].map((qOpt) => (
                 <button
                   key={qOpt}
                   type="button"
                   onClick={() => setQuantity(qOpt)}
-                  className={`px-2 py-1 rounded-md text-[11px] font-mono font-bold cursor-pointer ${
+                  className={`px-2 py-1 rounded-md text-[11px] font-mono font-bold cursor-pointer shrink-0 ${
                     quantity === qOpt
                       ? 'bg-vybePurple text-white'
                       : 'bg-surface text-zinc-300 hover:text-white'
@@ -333,11 +374,37 @@ export function GiftTrayModal({
                 onChange={(e) =>
                   setQuantity(Math.max(1, Math.min(99, Math.floor(Number(e.target.value) || 1))))
                 }
-                className="w-11 bg-surface border border-white/15 rounded-md px-1.5 py-0.5 text-[11px] text-white font-mono text-center"
+                className="w-11 bg-surface border border-white/15 rounded-md px-1 py-0.5 text-[11px] text-white font-mono text-center shrink-0"
               />
             </div>
           </div>
         </div>
+
+        {/* Quick Multi-Gift Bundles */}
+        {activeBundles.length > 0 && (
+          <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1.5 mb-1.5 shrink-0">
+            <span className="text-[10px] font-bold uppercase tracking-wider text-zinc-400 shrink-0">
+              Bundles:
+            </span>
+            {activeBundles.map((bundle) => (
+              <button
+                key={bundle.id}
+                type="button"
+                onClick={() => {
+                  setQuantity(bundle.quantity);
+                  setPreviewGift(bundle.gift);
+                }}
+                className="px-2.5 py-1 rounded-lg bg-white/[0.05] hover:bg-vybePurple/25 border border-white/10 hover:border-vybeCyan/50 text-[11px] font-semibold text-zinc-100 whitespace-nowrap inline-flex items-center gap-1 cursor-pointer transition shrink-0"
+              >
+                <span>{bundle.gift.emoji}</span>
+                <span>{bundle.label}</span>
+                <span className="text-[10px] font-mono text-vybeCyan">
+                  ({(bundle.gift.costVc * bundle.quantity).toLocaleString()} VC)
+                </span>
+              </button>
+            ))}
+          </div>
+        )}
 
         {fundingSource === 'bonus' && (
           <p className="text-[10px] text-vybeCyan/90 mb-2">
@@ -345,15 +412,30 @@ export function GiftTrayModal({
           </p>
         )}
 
-        <div className="relative mb-2.5">
-          <Search className="w-3.5 h-3.5 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-          <input
-            type="text"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Search 3D gifts, collections, tier (L1–L5)..."
-            className="w-full bg-card border border-white/10 rounded-xl py-2 pl-9 pr-3 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-vybeCyan"
-          />
+        <div className="flex items-center gap-2 mb-2">
+          <div className="relative flex-1">
+            <Search className="w-3.5 h-3.5 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search gifts, categories, tiers..."
+              className="w-full bg-card border border-white/10 rounded-xl py-2 pl-9 pr-3 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-vybeCyan"
+            />
+          </div>
+          <select
+            aria-label="Filter by gift value tier"
+            value={selectedTier}
+            onChange={(e) => setSelectedTier(e.target.value as 'All' | GiftRarity)}
+            className="bg-card border border-white/10 rounded-xl px-2.5 py-2 text-xs text-white focus:outline-none focus:border-vybeCyan cursor-pointer shrink-0"
+          >
+            <option value="All">All Tiers</option>
+            {GIFT_VALUE_TIERS.map((t) => (
+              <option key={t.tier} value={t.tier}>
+                {t.label}
+              </option>
+            ))}
+          </select>
         </div>
 
         <div className="flex gap-1.5 overflow-x-auto no-scrollbar pb-2 mb-2 shrink-0">
@@ -417,7 +499,7 @@ export function GiftTrayModal({
                 <div className="text-[10px] text-emerald-300 font-mono mt-0.5">
                   {fundingSource === 'bonus'
                     ? 'Bonus Funded · $0.00 USD Cash Commission'
-                    : `Creator (${config.creatorSharePercent}%): ${formatKesAmount(previewSplit.creatorShareKes)} · Vybe (${config.platformSharePercent}%): ${formatKesAmount(previewSplit.platformShareKes)}`}
+                    : `Creator (${config.creatorSharePercent}%): ${formatUsdAmount(previewSplit.usdValue * (config.creatorSharePercent / 100))} (${formatKesAmount(previewSplit.creatorShareKes)}) · Vybe (${config.platformSharePercent}%): ${formatUsdAmount(previewSplit.usdValue * (config.platformSharePercent / 100))}`}
                 </div>
                 {isPreviewMinorBlocked && (
                   <div className="mt-1 inline-flex items-center gap-1 text-[10px] font-bold text-rose-300">
@@ -437,22 +519,26 @@ export function GiftTrayModal({
               </button>
               <button
                 type="button"
-                disabled={isPreviewMinorBlocked || activeBalance < previewSplit.totalVc}
+                disabled={sendingLock || isPreviewMinorBlocked || activeBalance < previewSplit.totalVc}
                 onClick={() => {
+                  if (sendingLock) return;
+                  setSendingLock(true);
                   const chosen = previewGift.id;
                   setPreviewGift(null);
                   onSendGift(chosen, { quantity, fundingSource });
                 }}
                 className={`px-4 py-2 rounded-xl text-xs font-extrabold transition ${
-                  !isPreviewMinorBlocked && activeBalance >= previewSplit.totalVc
+                  !sendingLock && !isPreviewMinorBlocked && activeBalance >= previewSplit.totalVc
                     ? 'vybe-gradient-bg text-white cursor-pointer hover:brightness-110'
                     : 'bg-zinc-800 text-zinc-500 cursor-not-allowed'
                 }`}
               >
-                {isPreviewMinorBlocked
+                {sendingLock
+                  ? 'Sending...'
+                  : isPreviewMinorBlocked
                   ? '18+ Required'
                   : activeBalance >= previewSplit.totalVc
-                  ? 'Confirm & Send'
+                  ? `Confirm & Send (${formatUsdAmount(previewSplit.usdValue)})`
                   : 'Insufficient Balance'}
               </button>
             </div>
@@ -1294,7 +1380,7 @@ export function TopUpModal({
     paypalConfigured || !paystackConfigured ? 'paypal' : 'paystack'
   );
   const [selectedPkgId, setSelectedPkgId] = useState<string>(
-    coinPackages[3]?.id || coinPackages[0]?.id || 'pkg_kes_1000'
+    coinPackages[2]?.id || coinPackages[0]?.id || 'pkg_usd_10'
   );
 
   useEffect(() => {
@@ -1309,11 +1395,14 @@ export function TopUpModal({
     coinPackages.find((p) => p.id === selectedPkgId) || coinPackages[0];
   const selectedBonus = selectedPkg?.bonusVc ?? 0;
   const selectedTotalVc = selectedPkg ? selectedPkg.totalVc ?? selectedPkg.vc + selectedBonus : 0;
-  const selectedKes = selectedPkg?.kes ?? 0;
   const selectedUsd =
     selectedPkg && selectedPkg.usd > 0
-      ? Math.max(0.5, Math.round(selectedPkg.usd * 100) / 100)
-      : Math.max(0.5, Math.round((selectedKes / Math.max(1, config.kesPerUsd)) * 100) / 100);
+      ? Math.round(selectedPkg.usd * 100) / 100
+      : Math.round(((selectedPkg?.kes ?? 0) / Math.max(1, config.kesPerUsd)) * 100) / 100;
+  const selectedKes =
+    selectedPkg && selectedPkg.kes > 0
+      ? selectedPkg.kes
+      : Math.round(selectedUsd * Math.max(1, config.kesPerUsd));
 
   return (
     <div
@@ -1326,7 +1415,7 @@ export function TopUpModal({
         <div className="flex items-center justify-between mb-2">
           <h3 className="font-display font-extrabold text-base text-white flex items-center gap-1.5">
             <Coins className="w-4 h-4 text-vybeCyan" />
-            <span>Buy Vybe Coins</span>
+            <span>Buy Vybe Coins (100 VC = $1.00 USD)</span>
           </h3>
           <button
             type="button"
@@ -1339,14 +1428,18 @@ export function TopUpModal({
           </button>
         </div>
 
-        {/* 1. Coin Packages Grid (KES + Separate Bonus Coins) */}
+        {/* 1. Official 8 USD Coin Deposit Packages */}
         <div className="text-[11px] font-semibold text-zinc-400 mb-2">
-          1. Select Coin Package (Kenyan Shillings)
+          1. Select Official USD Deposit Package ($1 – $500 · Zero Hidden Fees)
         </div>
-        <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 mb-3.5 overflow-y-auto no-scrollbar pr-1">
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 mb-3.5 overflow-y-auto no-scrollbar pr-1">
           {coinPackages.map((pkg) => {
             const bonusVc = pkg.bonusVc ?? 0;
             const totalVc = pkg.totalVc ?? pkg.vc + bonusVc;
+            const pkgUsd =
+              pkg.usd > 0
+                ? Math.round(pkg.usd * 100) / 100
+                : Math.round((pkg.kes / Math.max(1, config.kesPerUsd)) * 100) / 100;
             const isSelected = selectedPkg?.id === pkg.id;
             return (
               <button
@@ -1363,18 +1456,17 @@ export function TopUpModal({
                 }`}
               >
                 <div className="flex items-center justify-between text-[10px] text-zinc-400 mb-0.5">
-                  <span className="truncate">{pkg.name}</span>
-                  {pkg.popular && <span className="text-vybeCyan font-bold shrink-0">Popular</span>}
+                  <span className="truncate font-semibold">{pkg.name}</span>
+                  {pkg.popular && <span className="text-vybeCyan font-bold shrink-0">Best Value</span>}
                 </div>
                 <div className="text-sm font-extrabold text-white font-mono tabular-nums">
-                  {totalVc.toLocaleString()} Coins
+                  {totalVc.toLocaleString()} VC
                 </div>
-                <div className="text-[10px] font-semibold text-vybeCyan font-mono mt-0.5">
-                  {pkg.vc.toLocaleString()} Base
-                  {bonusVc > 0 ? ` + ${bonusVc.toLocaleString()} Bonus` : ''}
+                <div className="text-xs font-extrabold text-vybeCyan mt-1 font-mono tabular-nums">
+                  {formatUsdAmount(pkgUsd)} USD
                 </div>
-                <div className="text-xs font-extrabold text-zinc-200 mt-1.5 font-mono tabular-nums">
-                  {formatKesCurrency(pkg.kes)}
+                <div className="text-[10px] text-zinc-400 font-mono tabular-nums">
+                  ~{formatKesCurrency(pkg.kes)}
                 </div>
               </button>
             );

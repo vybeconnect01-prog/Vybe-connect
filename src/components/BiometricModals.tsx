@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
   Check,
+  Copy,
   Fingerprint,
   KeyRound,
   Lock,
@@ -12,11 +13,15 @@ import {
 import {
   BiometricPurpose,
   BiometricSecurityStatus,
+  disableTotp2fa,
+  enableTotp2fa,
   enrollDeviceBiometrics,
   isPlatformBiometricAvailable,
+  setupTotp2fa,
   updateBiometricPreferences,
   verifyWithBackupPin,
   verifyWithDevicePasskey,
+  verifyWithTotpCode,
 } from '../lib/biometricAuth';
 
 interface BiometricChallengeModalProps {
@@ -46,16 +51,22 @@ export function BiometricChallengeModal({
 }: BiometricChallengeModalProps) {
   const [busy, setBusy] = useState(false);
   const [pin, setPin] = useState('');
+  const [totpInput, setTotpInput] = useState('');
   const [showPinEntry, setShowPinEntry] = useState(() => !status.hasPasskey && status.hasPin);
+  const [showTotpEntry, setShowTotpEntry] = useState(
+    () => !status.hasPasskey && !status.hasPin && Boolean(status.totpEnabled)
+  );
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   useEffect(() => {
     if (open) {
       setPin('');
+      setTotpInput('');
       setErrorMsg(null);
       setShowPinEntry(!status.hasPasskey && status.hasPin);
+      setShowTotpEntry(!status.hasPasskey && !status.hasPin && Boolean(status.totpEnabled));
     }
-  }, [open, status.hasPasskey, status.hasPin]);
+  }, [open, status.hasPasskey, status.hasPin, status.totpEnabled]);
 
   if (!open) return null;
 
@@ -93,6 +104,26 @@ export function BiometricChallengeModal({
       onVerified(proof);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Incorrect Security PIN.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleTotpVerify = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!totpInput.trim()) {
+      setErrorMsg('Enter your 6-digit Authenticator code or recovery code.');
+      return;
+    }
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      const idToken = await getIdToken();
+      if (!idToken) throw new Error('Please sign in again to verify 2FA.');
+      const proof = await verifyWithTotpCode(idToken, purpose, totpInput.trim());
+      onVerified(proof);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Incorrect 2FA code.');
     } finally {
       setBusy(false);
     }
@@ -177,15 +208,58 @@ export function BiometricChallengeModal({
           </form>
         )}
 
-        {status.hasPasskey && status.hasPin && !showPinEntry && (
-          <button
-            type="button"
-            onClick={() => setShowPinEntry(true)}
-            className="w-full text-center text-[11px] font-semibold text-zinc-400 hover:text-vybeCyan cursor-pointer"
-          >
-            Use 6-digit Security PIN instead
-          </button>
+        {status.totpEnabled && (showTotpEntry || (!status.hasPasskey && !status.hasPin)) && (
+          <form onSubmit={(e) => void handleTotpVerify(e)} className="space-y-2.5">
+            <label className="block text-[11px] font-bold text-zinc-400">
+              Enter 6-digit Authenticator 2FA Code (or Recovery Code)
+            </label>
+            <div className="flex gap-2">
+              <input
+                type="text"
+                inputMode="text"
+                maxLength={12}
+                value={totpInput}
+                onChange={(e) => setTotpInput(e.target.value.toUpperCase())}
+                placeholder="123456 or ABCD-1234"
+                className="flex-1 min-h-[44px] bg-surface border border-white/15 rounded-xl px-3.5 py-2 text-center text-sm tracking-[0.2em] font-mono font-bold text-white focus:outline-none focus:border-vybeCyan"
+              />
+              <button
+                type="submit"
+                disabled={busy || !totpInput.trim()}
+                className="px-4 min-h-[44px] rounded-xl bg-white/10 hover:bg-white/20 text-xs font-extrabold text-white cursor-pointer disabled:opacity-40"
+              >
+                Verify 2FA
+              </button>
+            </div>
+          </form>
         )}
+
+        <div className="flex flex-wrap items-center justify-center gap-3">
+          {status.hasPasskey && status.hasPin && !showPinEntry && (
+            <button
+              type="button"
+              onClick={() => {
+                setShowPinEntry(true);
+                setShowTotpEntry(false);
+              }}
+              className="text-[11px] font-semibold text-zinc-400 hover:text-vybeCyan cursor-pointer"
+            >
+              Use 6-digit Security PIN
+            </button>
+          )}
+          {status.totpEnabled && !showTotpEntry && (
+            <button
+              type="button"
+              onClick={() => {
+                setShowTotpEntry(true);
+                setShowPinEntry(false);
+              }}
+              className="text-[11px] font-semibold text-zinc-400 hover:text-vybeCyan cursor-pointer"
+            >
+              Use Authenticator App (2FA)
+            </button>
+          )}
+        </div>
 
         {errorMsg && (
           <div className="p-3 rounded-xl bg-red-500/15 border border-red-500/35 text-xs text-red-200 flex items-start gap-2">
@@ -256,11 +330,19 @@ export function BiometricSetupModal({
   const [pinInput, setPinInput] = useState('');
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [totpDraft, setTotpDraft] = useState<{
+    secret: string;
+    otpauthUri: string;
+    recoveryCodes: string[];
+  } | null>(null);
+  const [totpVerifyCode, setTotpVerifyCode] = useState('');
 
   useEffect(() => {
     if (!open) return;
     setErrorMsg(null);
     setPinInput('');
+    setTotpDraft(null);
+    setTotpVerifyCode('');
     setProtectLogin(status.enabled ? status.protectLogin : true);
     setProtectDeposit(status.enabled ? status.protectDeposit : true);
     setProtectWithdrawal(status.enabled ? status.protectWithdrawal : true);
@@ -374,6 +456,77 @@ export function BiometricSetupModal({
     }
   };
 
+  const handleStartTotpSetup = async () => {
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      const idToken = await getIdToken();
+      if (!idToken) throw new Error('Sign in first to set up 2FA.');
+      let manageProof: string | undefined;
+      if (status.enabled && status.totpEnabled) {
+        const verified = await onRequestManageProof(
+          'Verify your current security lock before rotating 2FA.'
+        );
+        if (!verified) {
+          setBusy(false);
+          return;
+        }
+        manageProof = verified;
+      }
+      const data = await setupTotp2fa(idToken, manageProof);
+      setTotpDraft(data);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to start 2FA setup.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleConfirmTotpEnable = async () => {
+    if (!/^\d{6}$/.test(totpVerifyCode.trim())) {
+      setErrorMsg('Enter the 6-digit code from your Authenticator app.');
+      return;
+    }
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      const idToken = await getIdToken();
+      if (!idToken) throw new Error('Sign in first.');
+      const res = await enableTotp2fa(idToken, totpVerifyCode.trim());
+      onStatusChange(res.status);
+      setTotpDraft(null);
+      setTotpVerifyCode('');
+      onShowToast?.('Authenticator 2FA enabled on your account', '🔐');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Invalid 2FA verification code.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDisableTotp = async () => {
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      const idToken = await getIdToken();
+      if (!idToken) throw new Error('Sign in first.');
+      const proof = await onRequestManageProof(
+        'Verify your security lock or 2FA code to turn off Authenticator 2FA.'
+      );
+      if (!proof) {
+        setBusy(false);
+        return;
+      }
+      const next = await disableTotp2fa(idToken, { manageProof: proof });
+      onStatusChange(next);
+      onShowToast?.('Authenticator 2FA disabled', '🔓');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to disable 2FA.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <div
       className="fixed inset-0 z-[80] bg-black/85 backdrop-blur-md flex items-center justify-center p-4 overflow-y-auto"
@@ -419,6 +572,7 @@ export function BiometricSetupModal({
                 ? [
                     status.hasPasskey ? 'Device Passkey active' : null,
                     status.hasPin ? '6-digit PIN active' : null,
+                    status.totpEnabled ? 'Authenticator 2FA active' : null,
                   ]
                     .filter(Boolean)
                     .join(' · ')
@@ -509,6 +663,95 @@ export function BiometricSetupModal({
           <p className="text-[11px] text-zinc-500">
             Stored securely with cryptographic salted hashing on the server so payouts stay protected even on devices without hardware biometrics.
           </p>
+        </div>
+
+        {/* Optional Authenticator App (RFC 6238 TOTP 2FA) */}
+        <div className="p-3.5 rounded-2xl bg-surface border border-white/10 space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <div className="text-xs font-bold text-white flex items-center gap-1.5">
+                <Lock className="w-3.5 h-3.5 text-emerald-400" />
+                <span>Authenticator App (2FA)</span>
+              </div>
+              <div className="text-[11px] text-zinc-400">
+                {status.totpEnabled
+                  ? 'Active with Google Authenticator / Authy + backup recovery codes'
+                  : 'Add 6-digit TOTP codes for extra login & withdrawal security'}
+              </div>
+            </div>
+            {status.totpEnabled ? (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleDisableTotp()}
+                className="px-3 py-1.5 rounded-lg bg-red-500/15 hover:bg-red-500/25 border border-red-500/30 text-[11px] font-bold text-red-300 cursor-pointer shrink-0"
+              >
+                Disable 2FA
+              </button>
+            ) : !totpDraft ? (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleStartTotpSetup()}
+                className="px-3 py-1.5 rounded-lg bg-vybeCyan/15 hover:bg-vybeCyan/25 border border-vybeCyan/35 text-[11px] font-bold text-vybeCyan cursor-pointer shrink-0"
+              >
+                Set Up 2FA
+              </button>
+            ) : null}
+          </div>
+
+          {totpDraft && (
+            <div className="pt-2 border-t border-white/10 space-y-2.5">
+              <div className="text-[11px] text-zinc-300">
+                Add this secret key manually in Google Authenticator / Authy, save your backup recovery codes, then enter the 6-digit code below:
+              </div>
+              <div className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-black/40 border border-white/10 font-mono text-xs text-emerald-300">
+                <span className="truncate">{totpDraft.secret}</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(totpDraft.secret);
+                    onShowToast?.('2FA secret copied', '📋');
+                  }}
+                  className="text-zinc-400 hover:text-white cursor-pointer shrink-0"
+                  title="Copy 2FA secret"
+                >
+                  <Copy className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              {totpDraft.recoveryCodes.length > 0 && (
+                <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/25 space-y-1">
+                  <div className="text-[10px] font-bold uppercase tracking-wider text-amber-300">
+                    One-Time Recovery Codes (Save Offline)
+                  </div>
+                  <div className="grid grid-cols-2 gap-1 font-mono text-[11px] text-zinc-200">
+                    {totpDraft.recoveryCodes.map((c) => (
+                      <span key={c}>{c}</span>
+                    ))}
+                  </div>
+                </div>
+              )}
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  maxLength={6}
+                  value={totpVerifyCode}
+                  onChange={(e) => setTotpVerifyCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                  placeholder="6-digit code"
+                  className="flex-1 min-h-[38px] bg-black/40 border border-white/15 rounded-xl px-3 text-center text-sm font-mono tracking-[0.3em] text-white focus:outline-none focus:border-vybeCyan"
+                />
+                <button
+                  type="button"
+                  disabled={busy || totpVerifyCode.length !== 6}
+                  onClick={() => void handleConfirmTotpEnable()}
+                  className="px-3.5 min-h-[38px] rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-xs font-bold text-emerald-200 cursor-pointer disabled:opacity-40"
+                >
+                  Confirm 2FA
+                </button>
+              </div>
+            </div>
+          )}
         </div>
 
         {errorMsg && (

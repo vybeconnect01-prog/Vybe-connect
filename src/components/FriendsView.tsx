@@ -1,14 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
   Check,
   Clock,
   Contact2,
   Crown,
   Lock,
   MessageCircle,
+  RefreshCw,
   Search,
   Share2,
-  ShieldCheck,
   Sparkles,
   Tag,
   UserCheck,
@@ -26,6 +27,8 @@ import {
   UserSubscriptionState,
 } from '../types/vybe';
 import { VybePremiumBadge } from './VybePremiumBadge';
+import { VerifiedBadge } from './VerifiedBadge';
+import { isOfficialVybeAccount } from '../utils/verification';
 
 const FRIEND_CATEGORIES = [
   'Close Circle',
@@ -36,13 +39,33 @@ const FRIEND_CATEGORIES = [
 
 interface FriendsViewProps {
   user: UserProfile;
+  userPhoneNumber?: string;
+  followedHandles?: string[];
   premiumState?: UserSubscriptionState | null;
   getAuthToken: () => Promise<string | null>;
   onUpdatePremiumPreferences?: (patch: {
     connectionCategories?: Record<string, string>;
   }) => Promise<boolean> | void;
   onOpenPremium?: () => void;
-  onOpenChatWithUser: (target: { handle: string; name: string }) => void;
+  onOpenChatWithUser: (target: {
+    uid?: string;
+    handle: string;
+    name: string;
+    avatarUrl?: string;
+    verified?: boolean;
+    isOfficialAccount?: boolean;
+  }) => void;
+  onToggleFollowHandle?: (handle: string) => void;
+  onOpenCreatorProfileByHandle?: (
+    handle: string,
+    meta?: {
+      uid?: string;
+      name?: string;
+      avatarUrl?: string;
+      verified?: boolean;
+      isOfficialAccount?: boolean;
+    }
+  ) => void;
   onReportUser: (handle: string) => void;
   onShowToast: (text: string, icon?: string) => void;
   onPendingRequestsChange?: (count: number) => void;
@@ -61,27 +84,6 @@ interface NavigatorContactsApi {
   getProperties?: () => Promise<string[]>;
 }
 
-function parseVcfContacts(vcfText: string): Array<{ name: string; tels: string[] }> {
-  const cards = vcfText.split(/BEGIN:VCARD/i).slice(1);
-  const results: Array<{ name: string; tels: string[] }> = [];
-  for (const card of cards) {
-    const fnMatch = card.match(/^FN(?:;[^:]*)?:(.+)$/im);
-    const nMatch = card.match(/^N(?:;[^:]*)?:(.+)$/im);
-    const rawName = (fnMatch?.[1] || nMatch?.[1]?.replace(/;/g, ' ') || '').trim();
-    const tels: string[] = [];
-    const telRegex = /^TEL(?:;[^:]*)?:(.+)$/gim;
-    let m: RegExpExecArray | null;
-    while ((m = telRegex.exec(card)) !== null) {
-      const cleaned = m[1].trim();
-      if (cleaned) tels.push(cleaned);
-    }
-    if (tels.length > 0) {
-      results.push({ name: rawName || 'Phone Contact', tels });
-    }
-  }
-  return results;
-}
-
 async function sha256Hex(input: string): Promise<string> {
   const data = new TextEncoder().encode(input);
   const digest = await crypto.subtle.digest('SHA-256', data);
@@ -91,11 +93,37 @@ async function sha256Hex(input: string): Promise<string> {
 }
 
 async function hashPhoneVariants(rawPhone: string): Promise<string[]> {
-  const digits = rawPhone.replace(/\D/g, '');
-  if (digits.length < 7) return [];
-  const variants = new Set<string>([digits]);
+  const trimmed = String(rawPhone || '').trim();
+  if (!trimmed) return [];
+  let digits = trimmed.replace(/\D/g, '');
+  if (!digits || digits.length < 7) return [];
+  if (digits.startsWith('00') && digits.length > 9) {
+    digits = digits.slice(2);
+  }
+  const variants = new Set<string>([digits, `+${digits}`]);
   if (digits.length >= 9) {
     variants.add(digits.slice(-9));
+  }
+  // Support Kenyan (+2547xxxxxxxx, +2541xxxxxxxx, 254..., 07..., 01...) formats
+  if (digits.startsWith('254') && digits.length === 12) {
+    const local9 = digits.slice(3);
+    variants.add(local9);
+    variants.add(`0${local9}`);
+    variants.add(`254${local9}`);
+    variants.add(`+254${local9}`);
+  } else if (
+    (digits.startsWith('07') || digits.startsWith('01')) &&
+    digits.length === 10
+  ) {
+    const local9 = digits.slice(1);
+    variants.add(local9);
+    variants.add(`0${local9}`);
+    variants.add(`254${local9}`);
+    variants.add(`+254${local9}`);
+  } else if ((digits.startsWith('7') || digits.startsWith('1')) && digits.length === 9) {
+    variants.add(`0${digits}`);
+    variants.add(`254${digits}`);
+    variants.add(`+254${digits}`);
   }
   const hashes: string[] = [];
   for (const v of variants) {
@@ -132,11 +160,15 @@ function setStoredContactState(uid: string, status: ContactSyncStatus): void {
 
 export function FriendsView({
   user,
+  userPhoneNumber,
+  followedHandles = [],
   premiumState = null,
   getAuthToken,
   onUpdatePremiumPreferences,
   onOpenPremium,
   onOpenChatWithUser,
+  onToggleFollowHandle,
+  onOpenCreatorProfileByHandle,
   onReportUser,
   onShowToast,
   onPendingRequestsChange,
@@ -159,6 +191,7 @@ export function FriendsView({
   });
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [failedAvatars, setFailedAvatars] = useState<Record<string, boolean>>({});
 
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState<FriendUserSummary[]>([]);
@@ -167,14 +200,47 @@ export function FriendsView({
   const [contactSyncStatus, setContactSyncStatus] = useState<ContactSyncStatus>(() =>
     getStoredContactState(user.uid || 'guest')
   );
-  const [permissionModalOpen, setPermissionModalOpen] = useState(false);
   const [syncingContacts, setSyncingContacts] = useState(false);
   const [syncedContacts, setSyncedContacts] = useState<SyncedContactMatch[]>([]);
+  const [hasSyncedOnce, setHasSyncedOnce] = useState(false);
+  const [contactSyncError, setContactSyncError] = useState<string | null>(null);
   const [contactPrivacyNotice, setContactPrivacyNotice] = useState<string | null>(null);
-  const vcfInputRef = useRef<HTMLInputElement | null>(null);
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+  const lastHashedEntriesRef = useRef<
+    Array<{ contactId: string; displayName: string; phoneHashes: string[] }>
+  >([]);
+
+  const followedSet = useMemo(
+    () => new Set(followedHandles.map((h) => h.trim().toLowerCase().replace(/^@+/, ''))),
+    [followedHandles]
+  );
 
   useEffect(() => {
-    setContactSyncStatus(getStoredContactState(user.uid || 'guest'));
+    let active = true;
+    const stored = getStoredContactState(user.uid || 'guest');
+    setContactSyncStatus(stored);
+
+    const perms = navigator.permissions as
+      | { query?: (desc: { name: string }) => Promise<PermissionStatus> }
+      | undefined;
+    if (perms && typeof perms.query === 'function') {
+      void perms
+        .query({ name: 'contacts' })
+        .then((status) => {
+          if (!active) return;
+          if (status.state === 'denied') {
+            setContactSyncStatus('denied');
+            setStoredContactState(user.uid || 'guest', 'denied');
+          }
+        })
+        .catch(() => {
+          // contacts permission descriptor not supported on all browsers
+        });
+    }
+
+    return () => {
+      active = false;
+    };
   }, [user.uid]);
 
   const loadOverview = useCallback(async () => {
@@ -429,151 +495,221 @@ export function FriendsView({
     }
   };
 
-  const processRawContactsSecurely = async (
-    rawContacts: Array<{ name: string; tels: string[] }>
-  ) => {
-    setSyncingContacts(true);
-    try {
-      const entries: Array<{ contactId: string; displayName: string; phoneHashes: string[] }> = [];
-      for (let i = 0; i < rawContacts.length; i++) {
-        const item = rawContacts[i];
-        const phoneHashes: string[] = [];
-        for (const tel of item.tels.slice(0, 3)) {
-          const hashed = await hashPhoneVariants(tel);
-          for (const h of hashed) phoneHashes.push(h);
-        }
-        if (phoneHashes.length > 0) {
-          entries.push({
-            contactId: `c_${i}_${item.name.slice(0, 12).replace(/\W/g, '')}`,
-            displayName: item.name || 'Phone Contact',
-            phoneHashes,
-          });
-        }
-      }
-
+  const matchEntriesWithBackend = useCallback(
+    async (
+      entries: Array<{ contactId: string; displayName: string; phoneHashes: string[] }>,
+      options?: { isRefresh?: boolean }
+    ) => {
       if (entries.length === 0) {
+        setHasSyncedOnce(true);
         setContactSyncStatus('granted');
         setStoredContactState(user.uid || 'guest', 'granted');
         setSyncedContacts([]);
+        setContactSyncError(null);
         setContactPrivacyNotice(
-          'No contacts with valid phone numbers were selected. Raw numbers are never stored or shared.'
+          'No contacts with valid phone numbers were found. Raw numbers are never stored or shared.'
         );
         return;
       }
 
-      const token = await getAuthToken();
-      if (!token) return;
+      setSyncingContacts(true);
+      setContactSyncError(null);
+      try {
+        const token = await getAuthToken();
+        if (!token) {
+          setContactSyncError('Please sign in to match contacts with registered Vybe Connect users.');
+          return;
+        }
 
-      const res = await fetch('/api/friends/contacts/match', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
-          handle: user.handle,
-          entries,
-        }),
-      });
-      const data = (await res.json()) as { matches?: SyncedContactMatch[] };
-      setSyncedContacts(Array.isArray(data.matches) ? data.matches : []);
-      setContactSyncStatus('granted');
-      setStoredContactState(user.uid || 'guest', 'granted');
-      setActiveTab('contacts');
-      setContactPrivacyNotice(
-        `Matched ${entries.length} selected contact(s) using local SHA-256 cryptographic hashes. Phone numbers are never uploaded or shown publicly.`
-      );
-      onShowToast('Contacts synced privately via encrypted hash matching', '🔒');
+        let selfPhoneHash: string | undefined;
+        if (userPhoneNumber) {
+          const selfVariants = await hashPhoneVariants(userPhoneNumber);
+          selfPhoneHash = selfVariants[0];
+        }
+
+        const res = await fetch('/api/friends/contacts/match', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            handle: user.handle,
+            selfPhoneHash,
+            entries,
+          }),
+        });
+
+        if (!res.ok) {
+          const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+          throw new Error(errBody.error || 'Failed to match contacts with backend.');
+        }
+
+        const data = (await res.json()) as { matches?: SyncedContactMatch[] };
+        const rawMatches = Array.isArray(data.matches) ? data.matches : [];
+        // Deduplicate matched Vybe users and non-matched entries by contactId
+        const seenMatchedHandles = new Set<string>();
+        const seenInviteIds = new Set<string>();
+        const dedupedMatches: SyncedContactMatch[] = [];
+        for (const m of rawMatches) {
+          if (m.matchedUser) {
+            const hKey = m.matchedUser.handle.toLowerCase();
+            if (seenMatchedHandles.has(hKey)) continue;
+            seenMatchedHandles.add(hKey);
+            dedupedMatches.push(m);
+          } else {
+            const cKey = m.contactId || m.displayName.toLowerCase();
+            if (seenInviteIds.has(cKey)) continue;
+            seenInviteIds.add(cKey);
+            dedupedMatches.push(m);
+          }
+        }
+
+        lastHashedEntriesRef.current = entries;
+        setSyncedContacts(dedupedMatches);
+        setHasSyncedOnce(true);
+        setLastSyncedAt(
+          new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+        );
+        setContactSyncStatus('granted');
+        setStoredContactState(user.uid || 'guest', 'granted');
+        setActiveTab('contacts');
+        const matchedCount = dedupedMatches.filter((m) => m.matchedUser !== null).length;
+        setContactPrivacyNotice(
+          `Checked ${entries.length} contact(s) privately via SHA-256 hashes — ${matchedCount} registered friend${matchedCount === 1 ? '' : 's'} found.`
+        );
+        onShowToast(
+          options?.isRefresh
+            ? `Refreshed matches (${matchedCount} found)`
+            : `Synced ${entries.length} contact(s) · ${matchedCount} on Vybe Connect`,
+          '🔒'
+        );
+      } catch (err) {
+        setContactSyncError(
+          (err as Error)?.message || 'Unable to match contacts right now. Please try again.'
+        );
+        onShowToast('Unable to match contacts securely right now.', '⚠️');
+      } finally {
+        setSyncingContacts(false);
+      }
+    },
+    [getAuthToken, user.handle, user.uid, userPhoneNumber, onShowToast]
+  );
+
+  const processRawContactsSecurely = async (
+    rawContacts: Array<{ name: string; tels: string[] }>
+  ) => {
+    setSyncingContacts(true);
+    setContactSyncError(null);
+    try {
+      // Merge with previously synced entries in memory and deduplicate by normalized phone hash
+      const mergedByFingerprint = new Map<
+        string,
+        { contactId: string; displayName: string; phoneHashes: string[] }
+      >();
+      for (const prevEntry of lastHashedEntriesRef.current) {
+        const fp = prevEntry.phoneHashes.slice().sort().join('|');
+        if (fp) mergedByFingerprint.set(fp, prevEntry);
+      }
+
+      for (let i = 0; i < rawContacts.length; i++) {
+        const item = rawContacts[i];
+        const hashSet = new Set<string>();
+        for (const tel of item.tels.slice(0, 4)) {
+          const hashed = await hashPhoneVariants(tel);
+          for (const h of hashed) hashSet.add(h);
+        }
+        const phoneHashes = Array.from(hashSet);
+        if (phoneHashes.length > 0) {
+          const fp = phoneHashes.slice().sort().join('|');
+          if (!mergedByFingerprint.has(fp)) {
+            mergedByFingerprint.set(fp, {
+              contactId: `c_${fp.slice(0, 12)}`,
+              displayName: item.name || 'Phone Contact',
+              phoneHashes,
+            });
+          }
+        }
+      }
+
+      await matchEntriesWithBackend(Array.from(mergedByFingerprint.values()));
     } catch {
-      onShowToast('Unable to match contacts securely right now.', '⚠️');
-    } finally {
       setSyncingContacts(false);
+      setContactSyncError('Failed to process phone numbers securely.');
     }
   };
 
-  const handleRequestOsContactPermission = async () => {
-    setPermissionModalOpen(false);
-    setContactPrivacyNotice(null);
+  const handleSyncPhoneContacts = async () => {
+    if (syncingContacts) return;
+    if (contactSyncStatus === 'denied') {
+      setContactSyncError(
+        'Contact access was denied on this device. Enable Contacts permission in your device or browser settings to sync later.'
+      );
+      return;
+    }
 
-    // 1. Check Android / Chromium Contact Picker API (`navigator.contacts.select`)
-    const navWithContacts = navigator as Navigator & { contacts?: NavigatorContactsApi };
-    if (navWithContacts.contacts && typeof navWithContacts.contacts.select === 'function') {
+    setContactPrivacyNotice(null);
+    setContactSyncError(null);
+
+    const perms = navigator.permissions as
+      | { query?: (desc: { name: string }) => Promise<PermissionStatus> }
+      | undefined;
+    if (perms && typeof perms.query === 'function') {
       try {
-        const picked = await navWithContacts.contacts.select(['name', 'tel'], { multiple: true });
-        if (!picked || picked.length === 0) {
-          setContactPrivacyNotice(
-            'No contacts were selected. Friends remains active and ready whenever you choose to sync.'
-          );
-          return;
-        }
-        const normalized = picked
-          .map((c) => ({
-            name: (c.name?.[0] || 'Phone Contact').trim(),
-            tels: Array.isArray(c.tel) ? c.tel.filter(Boolean) : [],
-          }))
-          .filter((c) => c.tels.length > 0);
-        await processRawContactsSecurely(normalized);
-        return;
-      } catch (err) {
-        const errName = (err as Error)?.name || '';
-        if (errName === 'NotAllowedError' || errName === 'SecurityError') {
+        const permStatus = await perms.query({ name: 'contacts' });
+        if (permStatus.state === 'denied') {
           setContactSyncStatus('denied');
           setStoredContactState(user.uid || 'guest', 'denied');
-          setContactPrivacyNotice(
-            'Contact permission was denied by the OS. You can continue using all Friends features normally or retry permission later.'
+          setContactSyncError(
+            'Contact access is denied by your device OS. Enable Contacts permission in device or browser settings to sync.'
           );
-          onShowToast('Contact access denied — Friends remains fully available', '🛡️');
           return;
         }
+      } catch {
+        // Continue to direct navigator.contacts.select check when permissions API doesn't expose 'contacts'
       }
     }
 
-    // 2. Fallback: explicit user-selected .vcf file (OS file picker) when running outside Android Chrome WebView Contact Picker
-    setActiveTab('contacts');
-    setContactPrivacyNotice(
-      'Your browser does not expose native OS Contact Picker directly. Tap "Import .vcf Contacts File" below to grant one-time access via a local vCard export — nothing is uploaded in plain text.'
-    );
-    if (vcfInputRef.current) {
-      vcfInputRef.current.value = '';
-      vcfInputRef.current.click();
+    const navWithContacts = navigator as Navigator & { contacts?: NavigatorContactsApi };
+    if (!navWithContacts.contacts || typeof navWithContacts.contacts.select !== 'function') {
+      setContactSyncError(
+        'Direct phone contact access is only available on supported mobile browsers (such as Android Chrome or the Vybe Connect Android app).'
+      );
+      return;
     }
-  };
 
-  const handleVcfSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
     try {
-      const text = await file.text();
-      const parsed = parseVcfContacts(text);
-      if (parsed.length === 0) {
-        onShowToast('No phone numbers found in that .vcf contacts file.', 'ℹ️');
+      const picked = await navWithContacts.contacts.select(['name', 'tel'], { multiple: true });
+      if (!picked || picked.length === 0) {
+        setContactPrivacyNotice(
+          'No contacts were selected. Tap Sync Phone Contacts whenever you want to match friends.'
+        );
         return;
       }
-      await processRawContactsSecurely(parsed);
-    } catch {
-      onShowToast('Could not read the selected .vcf file.', '⚠️');
-    }
-  };
-
-  const handleRevokeContactSync = async () => {
-    setSyncedContacts([]);
-    setContactSyncStatus('revoked');
-    setStoredContactState(user.uid || 'guest', 'revoked');
-    setContactPrivacyNotice(
-      'Contact synchronization stopped and permission revoked. Any local contact matches have been cleared.'
-    );
-    try {
-      const token = await getAuthToken();
-      if (token) {
-        await fetch('/api/friends/contacts/revoke', {
-          method: 'POST',
-          headers: { Authorization: `Bearer ${token}` },
-        });
+      const normalized = picked
+        .map((c) => ({
+          name: (c.name?.[0] || 'Phone Contact').trim(),
+          tels: Array.isArray(c.tel) ? c.tel.filter(Boolean) : [],
+        }))
+        .filter((c) => c.tels.length > 0);
+      if (normalized.length === 0) {
+        setContactPrivacyNotice('The selected contacts did not include phone numbers to match.');
+        return;
       }
-    } catch {
-      // ignore offline error
+      await processRawContactsSecurely(normalized);
+    } catch (err) {
+      const errName = (err as Error)?.name || '';
+      if (errName === 'NotAllowedError' || errName === 'SecurityError') {
+        setContactSyncStatus('denied');
+        setStoredContactState(user.uid || 'guest', 'denied');
+        setContactSyncError(
+          'Contact access was denied. Vybe Connect will not ask again unless you enable Contacts permission in device settings.'
+        );
+        onShowToast('Contact access denied — Friends remains fully available', '🛡️');
+        return;
+      }
+      setContactSyncError('Unable to access phone contacts right now. Please try again.');
     }
-    onShowToast('Contact synchronization stopped and revoked', '🔒');
   };
 
   const handleInviteContact = async (displayName: string) => {
@@ -604,13 +740,6 @@ export function FriendsView({
     }
   };
 
-  const handleMaybeLater = () => {
-    setContactSyncStatus('dismissed');
-    setStoredContactState(user.uid || 'guest', 'dismissed');
-  };
-
-  const showPromptBanner = contactSyncStatus === 'prompt';
-
   const matchedContacts = useMemo(
     () => syncedContacts.filter((c) => c.matchedUser !== null),
     [syncedContacts]
@@ -620,33 +749,73 @@ export function FriendsView({
     [syncedContacts]
   );
 
-  const renderUserCard = (person: FriendUserSummary, variant: 'add' | 'friend' = 'add') => {
+  const renderUserCard = (
+    person: FriendUserSummary,
+    variant: 'add' | 'friend' | 'contact' = 'add'
+  ) => {
     const isBusy = busyId === person.handle || busyId === person.requestId;
+    const isFollowed =
+      followedSet.has(person.handle.trim().toLowerCase().replace(/^@+/, '')) ||
+      Boolean(person.isFollowed);
+    const showAvatar = Boolean(person.avatarUrl) && !failedAvatars[person.handle.toLowerCase()];
+
     return (
       <div
         key={`${person.handle}-${variant}`}
-        className="bg-card border border-white/10 rounded-2xl p-3.5 flex items-center justify-between gap-3"
+        className="bg-card border border-white/10 rounded-2xl p-3.5 flex flex-wrap sm:flex-nowrap items-center justify-between gap-3"
       >
-        <div className="flex items-center gap-3 min-w-0">
+        <div
+          onClick={() =>
+            onOpenCreatorProfileByHandle?.(person.handle, {
+              uid: person.uid,
+              name: person.name,
+              avatarUrl: person.avatarUrl,
+              verified: person.verified,
+              isOfficialAccount: person.isOfficialAccount,
+            })
+          }
+          className={`flex items-center gap-3 min-w-0 flex-1 ${
+            onOpenCreatorProfileByHandle ? 'cursor-pointer group' : ''
+          }`}
+        >
           <div className="w-11 h-11 rounded-full vybe-gradient-bg p-0.5 shrink-0">
-            <div className="w-full h-full rounded-full bg-zinc-900 flex items-center justify-center font-display font-extrabold text-xs text-white">
-              {person.initials}
+            <div className="w-full h-full rounded-full bg-zinc-900 overflow-hidden flex items-center justify-center font-display font-extrabold text-xs text-white">
+              {showAvatar ? (
+                <img
+                  src={person.avatarUrl}
+                  alt={person.name}
+                  referrerPolicy="no-referrer"
+                  onError={() =>
+                    setFailedAvatars((prev) => ({
+                      ...prev,
+                      [person.handle.toLowerCase()]: true,
+                    }))
+                  }
+                  className="w-full h-full object-cover"
+                />
+              ) : (
+                person.initials
+              )}
             </div>
           </div>
           <div className="min-w-0">
             <div className="flex items-center gap-1.5 flex-wrap">
-              <span className="font-display font-bold text-xs text-white truncate">
-                {person.name}
+              <span className="inline-flex items-center gap-1 min-w-0">
+                <span className="font-display font-bold text-xs text-white group-hover:text-vybeCyan transition truncate">
+                  {person.name}
+                </span>
+                {person.verified && (
+                  <VerifiedBadge
+                    size="xs"
+                    isOfficial={Boolean(
+                      person.isOfficialAccount || isOfficialVybeAccount({ uid: person.uid })
+                    )}
+                  />
+                )}
               </span>
               <span className="text-[11px] font-mono text-vybeCyan truncate">
                 {person.handle}
               </span>
-              {person.verified && (
-                <ShieldCheck
-                  className="w-3.5 h-3.5 text-vybeCyan shrink-0"
-                  aria-label="Verified user"
-                />
-              )}
             </div>
             {(person.reasonTag || person.bio) && (
               <p className="text-[11px] text-zinc-400 truncate mt-0.5">
@@ -663,11 +832,40 @@ export function FriendsView({
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
+          {variant === 'contact' && onToggleFollowHandle && (
+            <button
+              type="button"
+              onClick={() => onToggleFollowHandle(person.handle)}
+              className={`min-h-[36px] px-3 py-1.5 rounded-xl text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer transition ${
+                isFollowed
+                  ? 'bg-white/10 hover:bg-white/15 border border-white/15 text-zinc-200'
+                  : 'bg-vybeCyan/15 hover:bg-vybeCyan/25 border border-vybeCyan/35 text-vybeCyan'
+              }`}
+            >
+              {isFollowed ? (
+                <>
+                  <Check className="w-3.5 h-3.5 text-vybeCyan" />
+                  <span>Following</span>
+                </>
+              ) : (
+                <span>Follow</span>
+              )}
+            </button>
+          )}
           {person.relationStatus === 'friends' ? (
             <>
               <button
                 type="button"
-                onClick={() => onOpenChatWithUser({ handle: person.handle, name: person.name })}
+                onClick={() =>
+                  onOpenChatWithUser({
+                    uid: person.uid,
+                    handle: person.handle,
+                    name: person.name,
+                    avatarUrl: person.avatarUrl,
+                    verified: person.verified,
+                    isOfficialAccount: person.isOfficialAccount,
+                  })
+                }
                 className="min-h-[36px] px-3 py-1.5 rounded-xl bg-vybeCyan/15 hover:bg-vybeCyan/25 border border-vybeCyan/35 text-[11px] font-bold text-vybeCyan inline-flex items-center gap-1 cursor-pointer transition"
               >
                 <MessageCircle className="w-3.5 h-3.5" />
@@ -724,15 +922,6 @@ export function FriendsView({
 
   return (
     <section className="w-full h-full overflow-y-auto no-scrollbar bg-obsidian pt-4 pb-24 lg:pb-8 px-4 lg:px-8">
-      <input
-        ref={vcfInputRef}
-        type="file"
-        accept=".vcf,text/vcard,text/x-vcard"
-        onChange={(e) => void handleVcfSelected(e)}
-        className="hidden"
-        aria-label="Import contacts vCard file"
-      />
-
       <div className="max-w-4xl mx-auto space-y-5">
         {/* Header */}
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -745,67 +934,10 @@ export function FriendsView({
               )}
             </h1>
             <p className="text-xs text-zinc-400 mt-0.5">
-              Find friends, manage incoming &amp; sent requests, discover people you may know, and optionally sync phone contacts.
+              Find friends, manage incoming &amp; sent requests, discover people you may know, and sync phone contacts privately.
             </p>
           </div>
-
-          <div className="flex items-center gap-2">
-            {contactSyncStatus === 'granted' ? (
-              <button
-                type="button"
-                onClick={() => void handleRevokeContactSync()}
-                className="min-h-[38px] px-3 py-1.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-xs font-bold text-rose-200 inline-flex items-center gap-1.5 cursor-pointer transition"
-              >
-                <X className="w-3.5 h-3.5" />
-                <span>Stop Contact Sync</span>
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={() => setPermissionModalOpen(true)}
-                className="min-h-[38px] px-3 py-1.5 rounded-xl bg-vybeCyan/15 hover:bg-vybeCyan/25 border border-vybeCyan/35 text-xs font-bold text-vybeCyan inline-flex items-center gap-1.5 cursor-pointer transition"
-              >
-                <Contact2 className="w-3.5 h-3.5" />
-                <span>Sync Contacts</span>
-              </button>
-            )}
-          </div>
         </div>
-
-        {/* Optional Prompt Banner: Find Friends from Your Contacts */}
-        {showPromptBanner && (
-          <div className="rounded-2xl bg-gradient-to-r from-[#1A1A2E] via-[#221636] to-[#1A1A2E] border border-vybeCyan/35 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-lg">
-            <div className="flex items-start gap-3">
-              <div className="w-10 h-10 rounded-xl bg-vybeCyan/15 border border-vybeCyan/30 flex items-center justify-center shrink-0">
-                <Contact2 className="w-5 h-5 text-vybeCyan" />
-              </div>
-              <div>
-                <h2 className="font-display font-bold text-sm text-white">
-                  Find Friends from Your Contacts
-                </h2>
-                <p className="text-xs text-zinc-300 mt-0.5 leading-relaxed">
-                  Connect your phone contacts to discover people you already know on Vybe Connect. Phone numbers are hashed on-device and never publicly exposed.
-                </p>
-              </div>
-            </div>
-            <div className="flex items-center gap-2 shrink-0">
-              <button
-                type="button"
-                onClick={handleMaybeLater}
-                className="min-h-[40px] px-3.5 py-2 rounded-xl bg-white/8 hover:bg-white/15 border border-white/10 text-xs font-semibold text-zinc-300 cursor-pointer transition"
-              >
-                Maybe Later
-              </button>
-              <button
-                type="button"
-                onClick={() => setPermissionModalOpen(true)}
-                className="min-h-[40px] px-4 py-2 rounded-xl vybe-gradient-bg text-xs font-extrabold text-white cursor-pointer hover:brightness-110 transition"
-              >
-                Sync Contacts
-              </button>
-            </div>
-          </div>
-        )}
 
         {/* Search Users Bar */}
         <div className="relative">
@@ -940,8 +1072,18 @@ export function FriendsView({
                                 </div>
                               </div>
                               <div className="min-w-0">
-                                <div className="text-xs font-bold text-white truncate">
-                                  {reqItem.name}
+                                <div className="flex items-center gap-1 min-w-0">
+                                  <span className="text-xs font-bold text-white truncate">
+                                    {reqItem.name}
+                                  </span>
+                                  {reqItem.verified && (
+                                    <VerifiedBadge
+                                      size="xs"
+                                      isOfficial={Boolean(
+                                        reqItem.isOfficialAccount || isOfficialVybeAccount({ uid: reqItem.uid })
+                                      )}
+                                    />
+                                  )}
                                 </div>
                                 <div className="text-[11px] font-mono text-vybeCyan truncate">
                                   {reqItem.handle}
@@ -1052,8 +1194,18 @@ export function FriendsView({
                                 </div>
                               </div>
                               <div className="min-w-0">
-                                <div className="text-xs font-bold text-white truncate">
-                                  {reqItem.name}
+                                <div className="flex items-center gap-1 min-w-0">
+                                  <span className="text-xs font-bold text-white truncate">
+                                    {reqItem.name}
+                                  </span>
+                                  {reqItem.verified && (
+                                    <VerifiedBadge
+                                      size="xs"
+                                      isOfficial={Boolean(
+                                        reqItem.isOfficialAccount || isOfficialVybeAccount({ uid: reqItem.uid })
+                                      )}
+                                    />
+                                  )}
                                 </div>
                                 <div className="text-[11px] font-mono text-vybeCyan truncate">
                                   {reqItem.handle}
@@ -1113,8 +1265,18 @@ export function FriendsView({
                                 {reqItem.initials}
                               </div>
                               <div className="min-w-0">
-                                <div className="text-xs font-bold text-white truncate">
-                                  {reqItem.name}
+                                <div className="flex items-center gap-1 min-w-0">
+                                  <span className="text-xs font-bold text-white truncate">
+                                    {reqItem.name}
+                                  </span>
+                                  {reqItem.verified && (
+                                    <VerifiedBadge
+                                      size="xs"
+                                      isOfficial={Boolean(
+                                        reqItem.isOfficialAccount || isOfficialVybeAccount({ uid: reqItem.uid })
+                                      )}
+                                    />
+                                  )}
                                 </div>
                                 <div className="text-[11px] font-mono text-zinc-400 truncate">
                                   {reqItem.handle} · Awaiting response
@@ -1152,10 +1314,10 @@ export function FriendsView({
                     <div className="space-y-1">
                       <h2 className="font-display font-bold text-sm text-white flex items-center gap-2">
                         <Lock className="w-4 h-4 text-vybeCyan" />
-                        <span>Mobile Contact Synchronization</span>
+                        <span>Phone Contact Synchronization</span>
                       </h2>
                       <p className="text-xs text-zinc-400 leading-relaxed max-w-xl">
-                        Contacts are only accessed after your explicit OS permission. Phone numbers are hashed with SHA-256 on your device, never publicly displayed, and friend requests or invitations are never sent automatically.
+                        Contacts are accessed only after your explicit OS permission. Phone numbers (including +254 and local formats) are normalized and SHA-256 hashed on your device — never stored or displayed publicly.
                       </p>
                     </div>
                     <span
@@ -1168,7 +1330,9 @@ export function FriendsView({
                       }`}
                     >
                       {contactSyncStatus === 'granted'
-                        ? 'Permission Granted'
+                        ? lastSyncedAt
+                          ? `Synced · ${lastSyncedAt}`
+                          : 'Synced'
                         : contactSyncStatus === 'denied'
                         ? 'Permission Denied'
                         : contactSyncStatus === 'revoked'
@@ -1177,8 +1341,24 @@ export function FriendsView({
                     </span>
                   </div>
 
-                  {contactPrivacyNotice && (
-                    <div className="p-3 rounded-xl bg-surface border border-vybeCyan/25 text-xs text-zinc-200">
+                  {contactSyncStatus === 'denied' && !contactSyncError && (
+                    <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-200 flex items-start gap-2">
+                      <AlertCircle className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
+                      <span>
+                        Contact permission was denied. Enable Contacts access for Vybe Connect in your device or browser settings if you want to sync phone contacts later.
+                      </span>
+                    </div>
+                  )}
+
+                  {contactSyncError && (
+                    <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-xs text-rose-200 flex items-start gap-2">
+                      <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                      <span>{contactSyncError}</span>
+                    </div>
+                  )}
+
+                  {contactPrivacyNotice && !contactSyncError && (
+                    <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-xs text-emerald-100">
                       {contactPrivacyNotice}
                     </div>
                   )}
@@ -1186,59 +1366,56 @@ export function FriendsView({
                   <div className="flex flex-wrap items-center gap-2.5">
                     <button
                       type="button"
-                      disabled={syncingContacts}
-                      onClick={() => setPermissionModalOpen(true)}
-                      className="min-h-[42px] px-4 py-2 rounded-xl vybe-gradient-bg text-xs font-extrabold text-white inline-flex items-center gap-1.5 cursor-pointer hover:brightness-110 transition disabled:opacity-50"
+                      disabled={syncingContacts || contactSyncStatus === 'denied'}
+                      onClick={() => void handleSyncPhoneContacts()}
+                      className="min-h-[44px] px-4 py-2 rounded-xl vybe-gradient-bg text-xs font-extrabold text-white inline-flex items-center gap-1.5 cursor-pointer hover:brightness-110 transition disabled:opacity-50 disabled:cursor-not-allowed"
                     >
                       <Contact2 className="w-4 h-4" />
                       <span>
                         {syncingContacts
-                          ? 'Syncing Contacts...'
-                          : contactSyncStatus === 'granted'
-                          ? 'Select More Contacts'
-                          : 'Sync Contacts'}
+                          ? 'Syncing Phone Contacts...'
+                          : contactSyncStatus === 'denied'
+                          ? 'Contact Permission Denied'
+                          : 'Sync Phone Contacts'}
                       </span>
                     </button>
-
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (vcfInputRef.current) {
-                          vcfInputRef.current.value = '';
-                          vcfInputRef.current.click();
-                        }
-                      }}
-                      className="min-h-[42px] px-3.5 py-2 rounded-xl bg-surface border border-white/15 hover:border-vybeCyan/50 text-xs font-semibold text-zinc-200 cursor-pointer transition"
-                    >
-                      Import .vcf Contacts File
-                    </button>
-
-                    {(contactSyncStatus === 'granted' || syncedContacts.length > 0) && (
-                      <button
-                        type="button"
-                        onClick={() => void handleRevokeContactSync()}
-                        className="min-h-[42px] px-3.5 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-xs font-bold text-rose-200 cursor-pointer transition"
-                      >
-                        Revoke Permission &amp; Stop Sync
-                      </button>
-                    )}
                   </div>
                 </div>
 
-                {matchedContacts.length > 0 && (
+                {syncingContacts && (
+                  <div className="bg-card border border-white/10 rounded-2xl p-6 flex items-center justify-center gap-2.5 text-xs text-zinc-300">
+                    <RefreshCw className="w-4 h-4 text-vybeCyan animate-spin" />
+                    <span>Matching phone contacts securely with Vybe Connect...</span>
+                  </div>
+                )}
+
+                {!syncingContacts && matchedContacts.length > 0 && (
                   <div className="space-y-2.5">
                     <h3 className="font-display font-bold text-xs uppercase tracking-wider text-vybeCyan">
                       Contacts on Vybe Connect ({matchedContacts.length})
                     </h3>
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                       {matchedContacts.map((entry) =>
-                        entry.matchedUser ? renderUserCard(entry.matchedUser, 'add') : null
+                        entry.matchedUser ? renderUserCard(entry.matchedUser, 'contact') : null
                       )}
                     </div>
                   </div>
                 )}
 
-                {inviteContacts.length > 0 && (
+                {!syncingContacts &&
+                  hasSyncedOnce &&
+                  matchedContacts.length === 0 && (
+                    <div className="bg-card border border-white/10 rounded-2xl p-5 text-center space-y-1.5">
+                      <p className="text-xs font-bold text-white">
+                        No matching Vybe Connect accounts found yet
+                      </p>
+                      <p className="text-[11px] text-zinc-400">
+                        None of your selected phone contacts matched an active Vybe Connect account right now. Invite them below or refresh later.
+                      </p>
+                    </div>
+                  )}
+
+                {!syncingContacts && inviteContacts.length > 0 && (
                   <div className="space-y-2.5">
                     <h3 className="font-display font-bold text-xs uppercase tracking-wider text-zinc-400">
                       Invite Contacts to Vybe Connect ({inviteContacts.length})
@@ -1414,63 +1591,6 @@ export function FriendsView({
         )}
       </div>
 
-      {/* OS Contact Permission Explanation Dialog */}
-      {permissionModalOpen && (
-        <div
-          className="fixed inset-0 z-[70] bg-black/80 backdrop-blur-sm flex items-center justify-center p-5"
-          role="dialog"
-          aria-modal="true"
-          aria-label="Contact Sync Permission Disclosure"
-        >
-          <div className="w-full max-w-md bg-surface border border-vybeCyan/35 rounded-3xl p-6 shadow-2xl space-y-4">
-            <div className="flex items-center gap-3">
-              <div className="w-11 h-11 rounded-2xl bg-vybeCyan/15 border border-vybeCyan/30 flex items-center justify-center shrink-0">
-                <Contact2 className="w-5 h-5 text-vybeCyan" />
-              </div>
-              <div>
-                <h3 className="font-display font-extrabold text-base text-white">
-                  Allow Contact Access?
-                </h3>
-                <p className="text-[11px] text-zinc-400">
-                  Android / OS Contact Permission Required
-                </p>
-              </div>
-            </div>
-
-            <div className="bg-card border border-white/10 rounded-2xl p-3.5 space-y-2 text-xs text-zinc-300 leading-relaxed">
-              <p>
-                <strong className="text-white">Why we ask:</strong> Contact access helps match friends you already know on Vybe Connect and lets you optionally share an invite link.
-              </p>
-              <ul className="list-disc list-inside space-y-1 text-[11px] text-zinc-400">
-                <li>Your OS will prompt you to approve or pick contacts explicitly.</li>
-                <li>Phone numbers are converted into one-way SHA-256 hashes on your device and never publicly exposed.</li>
-                <li>Vybe Connect never auto-sends friend requests or SMS/invites without you tapping Add Friend or Invite.</li>
-                <li>You can stop syncing and revoke permission at any time from Friends &gt; Contacts.</li>
-              </ul>
-            </div>
-
-            <div className="flex gap-2.5">
-              <button
-                type="button"
-                onClick={() => {
-                  setPermissionModalOpen(false);
-                  handleMaybeLater();
-                }}
-                className="flex-1 min-h-[44px] py-2.5 rounded-xl bg-white/8 hover:bg-white/15 text-xs font-bold text-zinc-300 cursor-pointer transition"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleRequestOsContactPermission()}
-                className="flex-1 min-h-[44px] py-2.5 rounded-xl vybe-gradient-bg text-xs font-extrabold text-white cursor-pointer hover:brightness-110 transition"
-              >
-                Continue to OS Prompt
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
     </section>
   );
 }

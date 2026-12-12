@@ -41,13 +41,18 @@ import {
 import {
   DEFAULT_ECONOMY_CONFIG,
   DEFAULT_GIFT_CATEGORY_CONFIGS,
+  GIFT_BUNDLE_PRESETS,
+  GIFT_VALUE_TIERS,
   calculateGiftCommission,
   formatGiftValuation,
   formatKesAmount,
   formatKesCurrency,
   formatUsdAmount,
+  formatVc,
   getVcPerUsd,
   internalUnitToUsd,
+  usdToVc,
+  vcToUsd,
 } from '../data/giftCatalogue';
 import { SUPPORT_EMAILS } from '../data/legalDocuments';
 import {
@@ -55,6 +60,8 @@ import {
   SUBSCRIPTION_PLANS,
   TOP_CREATORS,
 } from '../data/seedData';
+import { VerifiedBadge } from './VerifiedBadge';
+import { isOfficialVybeAccount } from '../utils/verification';
 import {
   CoinPackage,
   CreatorEarningsDashboardData,
@@ -74,7 +81,9 @@ import {
   ServerPaymentTransactionRecord,
   ServerWalletTransactionRecord,
   UserProfile,
+  VipLimitRequestRecord,
   VybePost,
+  WalletLedgerEntry,
   WalletState,
   WithdrawalRecord,
 } from '../types/vybe';
@@ -82,6 +91,7 @@ import {
   CreatorEarningsWithdrawalPanel,
   KycSubmitPayload,
   WithdrawalSubmitPayload,
+  WithdrawalSubmitResult,
 } from './CreatorEarningsWithdrawalPanel';
 import { GiftArtwork } from './GiftArtwork';
 
@@ -98,6 +108,9 @@ interface WalletAndGiftStoreViewProps {
   earningsDashboard?: CreatorEarningsDashboardData | null;
   paymentTransactions?: ServerPaymentTransactionRecord[];
   walletTransactions?: ServerWalletTransactionRecord[];
+  walletLedger?: WalletLedgerEntry[];
+  vipLimitRequests?: VipLimitRequestRecord[];
+  vipDepositLimitUsd?: number;
   transactions: LedgerTransaction[];
   withdrawals: WithdrawalRecord[];
   receivedGifts: ReceivedGiftRecord[];
@@ -113,6 +126,10 @@ interface WalletAndGiftStoreViewProps {
   getAuthToken?: () => Promise<string | null>;
   onRetryPaymentVerification?: (reference: string) => void;
   onDismissPaymentBanner?: () => void;
+  onRequestVipLimit?: (
+    requestedMaxUsd: number,
+    reason: string
+  ) => Promise<{ ok: boolean; error?: string }>;
   onBack?: () => void;
   onStartCheckout: (
     packageId: string,
@@ -120,7 +137,9 @@ interface WalletAndGiftStoreViewProps {
     provider: 'paystack' | 'paypal',
     options?: { customAmountUsd?: number; customAmountKes?: number }
   ) => void;
-  onRequestWithdrawal?: (payload: WithdrawalSubmitPayload) => Promise<boolean | void> | void;
+  onRequestWithdrawal?: (
+    payload: WithdrawalSubmitPayload
+  ) => Promise<WithdrawalSubmitResult | boolean | void> | void;
   onSubmitKyc?: (payload: KycSubmitPayload) => Promise<{ ok: boolean; error?: string } | void>;
   onReconcileWithdrawal?: (reference: string) => Promise<void> | void;
   onToggleFavorite?: (giftId: string) => void;
@@ -191,6 +210,9 @@ export function WalletAndGiftStoreView({
   earningsSummary = null,
   earningsDashboard = null,
   paymentTransactions = [],
+  walletLedger = [],
+  vipLimitRequests = [],
+  vipDepositLimitUsd = 500,
   transactions,
   withdrawals,
   receivedGifts,
@@ -206,6 +228,7 @@ export function WalletAndGiftStoreView({
   getAuthToken,
   onRetryPaymentVerification,
   onDismissPaymentBanner,
+  onRequestVipLimit,
   onBack,
   onStartCheckout,
   onRequestWithdrawal,
@@ -234,10 +257,15 @@ export function WalletAndGiftStoreView({
     paypalConfigured || !paystackConfigured ? 'paypal' : 'paystack'
   );
   const [selectedPkgId, setSelectedPkgId] = useState<string>(
-    coinPackages[3]?.id || coinPackages[0]?.id || 'pkg_kes_1000'
+    coinPackages[2]?.id || coinPackages[0]?.id || 'pkg_usd_10'
   );
-  const [customKesInput, setCustomKesInput] = useState('');
+  const [customUsdInput, setCustomUsdInput] = useState('');
   const [customTopUpError, setCustomTopUpError] = useState<string | null>(null);
+  const [vipFormOpen, setVipFormOpen] = useState(false);
+  const [vipRequestedMaxUsd, setVipRequestedMaxUsd] = useState('2500');
+  const [vipReason, setVipReason] = useState('');
+  const [vipRequestFeedback, setVipRequestFeedback] = useState<{ ok: boolean; msg: string } | null>(null);
+  const [vipSubmitting, setVipSubmitting] = useState(false);
   const [giftCategory, setGiftCategory] = useState<string>('All');
   const [rarityFilter, setRarityFilter] = useState<'All' | GiftRarity>('All');
   const [levelFilter, setLevelFilter] = useState<'All' | GiftAnimationLevel>('All');
@@ -246,7 +274,7 @@ export function WalletAndGiftStoreView({
   const [quantity, setQuantity] = useState<number>(1);
   const [previewGift, setPreviewGift] = useState<GiftTier | null>(null);
   const [ledgerTab, setLedgerTab] = useState<
-    'all' | 'purchases' | 'gifts' | 'payouts' | 'issues'
+    'all' | 'purchases' | 'gifts' | 'payouts' | 'ledger' | 'issues'
   >('all');
   const [ledgerSearch, setLedgerSearch] = useState('');
 
@@ -273,15 +301,25 @@ export function WalletAndGiftStoreView({
   }, []);
 
   const vcPerUsd = getVcPerUsd(config);
+  const minDepositUsd = Math.max(1, Number(config.minDepositUsd ?? 1));
+  const standardMaxUsd = Math.max(minDepositUsd, Number(config.standardMaxDepositUsd ?? 500));
+  const effectiveMaxDepositUsd = Math.max(standardMaxUsd, Number(vipDepositLimitUsd || 500));
+  const highValueReviewThresholdUsd = Math.max(1, Number(config.highValueDepositReviewUsd ?? 500));
+
   const selectedPackage = useMemo(
     () => coinPackages.find((p) => p.id === selectedPkgId) || coinPackages[0],
     [coinPackages, selectedPkgId]
   );
 
-  const parsedCustomKes = Math.round(Number(customKesInput) || 0);
-  const isCustomKesValid =
-    Number.isFinite(parsedCustomKes) && parsedCustomKes >= 100 && parsedCustomKes <= 500000;
-  const customCreditsVc = isCustomKesValid ? Math.round(parsedCustomKes * 0.8) : 0;
+  const parsedCustomUsd = Math.round((Number(customUsdInput) || 0) * 100) / 100;
+  const isCustomUsdValid =
+    Number.isFinite(parsedCustomUsd) &&
+    parsedCustomUsd >= minDepositUsd &&
+    parsedCustomUsd <= effectiveMaxDepositUsd;
+  const customCreditsVc = isCustomUsdValid ? usdToVc(parsedCustomUsd, config) : 0;
+  const customApproxKes = isCustomUsdValid
+    ? Math.max(1, Math.round(parsedCustomUsd * Math.max(1, config.kesPerUsd || 130)))
+    : 0;
   const isPayoutEligible = Boolean(user?.ageVerified ?? true);
 
   const totalEarningsKes = earningsSummary?.totalEarningsKes ?? (wallet.totalEarningsKes ?? 0);
@@ -294,19 +332,54 @@ export function WalletAndGiftStoreView({
   const handleCustomTopUpSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     setCustomTopUpError(null);
-    if (!customKesInput.trim()) {
-      setCustomTopUpError('Enter an amount in Kenyan Shillings (minimum KES 100).');
+    if (!customUsdInput.trim()) {
+      setCustomTopUpError(`Enter a USD deposit amount (minimum $${minDepositUsd.toFixed(2)} USD).`);
       return;
     }
-    if (!isCustomKesValid) {
-      setCustomTopUpError('Enter an amount between KES 100 and KES 500,000.');
+    if (!Number.isFinite(parsedCustomUsd) || parsedCustomUsd < minDepositUsd) {
+      setCustomTopUpError(`Minimum deposit is $${minDepositUsd.toFixed(2)} USD.`);
       return;
     }
-    const approxUsd = Math.round((parsedCustomKes / Math.max(1, config.kesPerUsd)) * 100) / 100;
+    if (parsedCustomUsd > effectiveMaxDepositUsd) {
+      setCustomTopUpError(
+        `Maximum deposit is $${effectiveMaxDepositUsd.toFixed(2)} USD. Request a VIP Higher Limit below to deposit more.`
+      );
+      setVipFormOpen(true);
+      return;
+    }
     onStartCheckout('custom', 'coin_package', paymentMethod, {
-      customAmountKes: parsedCustomKes,
-      customAmountUsd: approxUsd,
+      customAmountUsd: parsedCustomUsd,
+      customAmountKes: customApproxKes,
     });
+  };
+
+  const handleSubmitVipLimitRequest = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onRequestVipLimit) return;
+    const reqMax = Math.round((Number(vipRequestedMaxUsd) || 0) * 100) / 100;
+    if (reqMax <= standardMaxUsd || reqMax > 500000) {
+      setVipRequestFeedback({
+        ok: false,
+        msg: `Enter a limit between $${(standardMaxUsd + 1).toLocaleString()} and $500,000 USD.`,
+      });
+      return;
+    }
+    setVipSubmitting(true);
+    setVipRequestFeedback(null);
+    try {
+      const res = await onRequestVipLimit(reqMax, vipReason.trim());
+      if (res.ok) {
+        setVipRequestFeedback({
+          ok: true,
+          msg: `VIP deposit limit request ($${reqMax.toLocaleString()} USD) submitted for Admin review.`,
+        });
+        setVipReason('');
+      } else {
+        setVipRequestFeedback({ ok: false, msg: res.error || 'Could not submit VIP limit request.' });
+      }
+    } finally {
+      setVipSubmitting(false);
+    }
   };
 
   const maxGiftVc = Math.round(
@@ -695,25 +768,25 @@ export function WalletAndGiftStoreView({
       <div className="p-4 sm:p-5">
         {walletActionTab === 'deposit' ? (
           <div id="vybe-coin-packages" className="space-y-5">
-            {/* Step 1: 6 Official KES Coin Packages (Admin Editable) */}
+            {/* Step 1: 8 Official USD Coin Deposit Packages (100 VC = $1.00 USD) */}
             <div className="space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-xs font-bold text-white">
-                  1. Select Coin Package (Kenyan Shillings)
+                  1. Select Coin Deposit Package (USD)
                 </span>
-                <span className="text-[11px] text-zinc-400">
-                  Bonus coins displayed separately
+                <span className="text-[11px] text-vybeCyan font-mono">
+                  {vcPerUsd} VC = $1.00 USD · Zero Auto Bonus
                 </span>
               </div>
 
-              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
                 {coinPackages.map((pkg) => {
                   const pkgBonus = pkg.bonusVc ?? 0;
                   const pkgTotal = pkg.totalVc ?? pkg.vc + pkgBonus;
                   const pkgUsd =
                     pkg.usd > 0
-                      ? Math.max(0.5, Math.round(pkg.usd * 100) / 100)
-                      : Math.max(0.5, Math.round((pkg.kes / Math.max(1, config.kesPerUsd)) * 100) / 100);
+                      ? Math.round(pkg.usd * 100) / 100
+                      : Math.round((pkg.kes / Math.max(1, config.kesPerUsd)) * 100) / 100;
                   const isSelected = selectedPackage?.id === pkg.id;
                   return (
                     <button
@@ -734,25 +807,24 @@ export function WalletAndGiftStoreView({
                           <span className="text-zinc-300 font-semibold truncate">{pkg.name}</span>
                           {pkg.popular && (
                             <span className="text-[10px] text-vybeCyan font-bold shrink-0">
-                              Popular
+                              Best Value
                             </span>
                           )}
                         </div>
                         <div className="font-display font-extrabold text-base text-white font-mono tabular-nums">
-                          {pkgTotal.toLocaleString()} Coins
+                          {pkgTotal.toLocaleString()} VC
                         </div>
-                        <div className="text-[10px] text-vybeCyan font-mono tabular-nums mt-0.5">
-                          {pkg.vc.toLocaleString()} Base
-                          {pkgBonus > 0 ? ` + ${pkgBonus.toLocaleString()} Bonus` : ' (No bonus)'}
+                        <div className="text-[10px] text-zinc-400 font-mono tabular-nums mt-0.5">
+                          {pkgBonus > 0 ? `${pkg.vc.toLocaleString()} + ${pkgBonus.toLocaleString()} bonus` : 'Standard Balance'}
                         </div>
                       </div>
 
                       <div className="mt-3 pt-2 border-t border-white/8 flex items-center justify-between gap-1 font-mono tabular-nums">
-                        <span className="text-xs font-extrabold text-white">
-                          {formatKesCurrency(pkg.kes)}
+                        <span className="text-xs font-extrabold text-vybeCyan">
+                          {formatUsdAmount(pkgUsd)}
                         </span>
                         <span className="text-[10px] text-zinc-400">
-                          ~{formatUsdAmount(pkgUsd)}
+                          ~{formatKesCurrency(pkg.kes)}
                         </span>
                       </div>
                     </button>
@@ -902,31 +974,31 @@ export function WalletAndGiftStoreView({
               </div>
             )}
 
-            {/* Custom KES Top-Up Amount */}
+            {/* Custom USD Top-Up Amount + VIP Limit Request */}
             <form
               onSubmit={handleCustomTopUpSubmit}
               className="pt-4 border-t border-white/10 space-y-3"
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <label
-                  htmlFor="wallet-custom-topup-kes"
+                  htmlFor="wallet-custom-topup-usd"
                   className="text-xs font-bold text-white"
                 >
-                  Or Enter Custom Amount (KES)
+                  Or Enter Custom USD Deposit ($1 – ${effectiveMaxDepositUsd.toLocaleString()} USD)
                 </label>
                 <div className="flex flex-wrap items-center gap-1.5">
-                  {[300, 1500, 3000, 10000].map((presetKes) => (
+                  {[5, 15, 75, 250].map((presetUsd) => (
                     <button
-                      key={presetKes}
+                      key={presetUsd}
                       type="button"
                       disabled={checkoutLoading}
                       onClick={() => {
-                        setCustomKesInput(String(presetKes));
+                        setCustomUsdInput(String(presetUsd));
                         setCustomTopUpError(null);
                       }}
                       className="px-2.5 py-1 rounded-lg bg-[#141824] border border-white/10 hover:border-vybeCyan/50 text-[11px] font-mono font-bold text-zinc-200 cursor-pointer transition tabular-nums"
                     >
-                      KES {presetKes.toLocaleString()}
+                      ${presetUsd} ({(presetUsd * vcPerUsd).toLocaleString()} VC)
                     </button>
                   ))}
                 </div>
@@ -934,45 +1006,142 @@ export function WalletAndGiftStoreView({
 
               <div className="flex flex-col sm:flex-row gap-2.5">
                 <input
-                  id="wallet-custom-topup-kes"
+                  id="wallet-custom-topup-usd"
                   type="number"
-                  min={100}
-                  max={500000}
-                  step="1"
-                  value={customKesInput}
+                  min={minDepositUsd}
+                  max={effectiveMaxDepositUsd}
+                  step="0.01"
+                  value={customUsdInput}
                   onChange={(e) => {
-                    setCustomKesInput(e.target.value);
+                    setCustomUsdInput(e.target.value);
                     setCustomTopUpError(null);
                   }}
-                  placeholder="Enter KES amount (100 – 500,000)"
+                  placeholder={`Enter USD ($${minDepositUsd} – $${effectiveMaxDepositUsd.toLocaleString()})`}
                   className="flex-1 min-h-[44px] bg-[#080A10] border border-white/15 rounded-xl px-3.5 py-2 text-sm text-white placeholder-zinc-500 font-mono tabular-nums focus:outline-none focus:border-vybeCyan"
                 />
                 <button
                   type="submit"
                   disabled={checkoutLoading}
                   className={`min-h-[44px] px-5 py-2 rounded-xl text-white font-extrabold text-xs sm:text-sm whitespace-nowrap cursor-pointer hover:brightness-110 disabled:opacity-60 transition shrink-0 ${
-                    paymentMethod === 'paypal' ? 'bg-[#0070BA] hover:bg-[#005EA6]' : 'bg-vybePurple'
+                    paymentMethod === 'paypal' ? 'bg-[#0070BA] hover:bg-[#005EA6]' : 'vybe-gradient-bg'
                   }`}
                 >
-                  {isCustomKesValid
-                    ? `Pay Now via ${
-                        paymentMethod === 'paypal' ? 'PayPal' : 'Paystack'
-                      } · ${formatKesCurrency(parsedCustomKes)}`
-                    : `Pay Now · Custom Top Up`}
+                  {isCustomUsdValid
+                    ? paymentMethod === 'paypal'
+                      ? `Pay ${formatUsdAmount(parsedCustomUsd)} USD`
+                      : `Pay ${formatKesCurrency(customApproxKes)} (${formatUsdAmount(parsedCustomUsd)})`
+                    : 'Deposit Custom USD'}
                 </button>
               </div>
 
-              <p className="text-[11px] text-zinc-400 font-mono tabular-nums">
-                {isCustomKesValid
-                  ? `Credits ${customCreditsVc.toLocaleString()} Coins (~${formatUsdAmount(
-                      Math.max(0.5, Math.round((parsedCustomKes / Math.max(1, config.kesPerUsd)) * 100) / 100)
-                    )} USD)`
-                  : 'Minimum KES 100 · Verified on server before crediting coins'}
-              </p>
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-400 font-mono tabular-nums">
+                <span>
+                  {isCustomUsdValid
+                    ? `Credits ${customCreditsVc.toLocaleString()} VC · ~${formatKesCurrency(customApproxKes)}${
+                        parsedCustomUsd > highValueReviewThresholdUsd
+                          ? ' · Held for Admin Security Review'
+                          : ''
+                      }`
+                    : `Min $${minDepositUsd.toFixed(2)} USD · Standard Max $${standardMaxUsd.toLocaleString()} USD (${vcPerUsd} VC/$1)`}
+                </span>
+                {onRequestVipLimit && (
+                  <button
+                    type="button"
+                    onClick={() => setVipFormOpen((prev) => !prev)}
+                    className="text-vybeCyan font-sans font-bold hover:underline cursor-pointer"
+                  >
+                    {effectiveMaxDepositUsd > standardMaxUsd
+                      ? `VIP Limit Active: $${effectiveMaxDepositUsd.toLocaleString()}`
+                      : 'Need >$500? Request VIP Limit'}
+                  </button>
+                )}
+              </div>
 
               {customTopUpError && (
                 <div className="p-2.5 rounded-xl bg-red-500/15 border border-red-500/35 text-[11px] text-red-200">
                   {customTopUpError}
+                </div>
+              )}
+
+              {vipFormOpen && onRequestVipLimit && (
+                <div className="p-3.5 rounded-xl bg-[#0B0F19] border border-vybeCyan/30 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-white flex items-center gap-1.5">
+                      <Crown className="w-3.5 h-3.5 text-vybeCyan" />
+                      <span>VIP Higher Deposit Limit Request</span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setVipFormOpen(false)}
+                      className="text-[11px] text-zinc-400 hover:text-white cursor-pointer"
+                    >
+                      Close
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <input
+                      type="number"
+                      min={standardMaxUsd + 1}
+                      max={500000}
+                      value={vipRequestedMaxUsd}
+                      onChange={(e) => setVipRequestedMaxUsd(e.target.value)}
+                      placeholder="Requested Max USD"
+                      className="bg-obsidian border border-white/15 rounded-xl px-3 py-2 text-xs text-white font-mono"
+                    />
+                    <input
+                      type="text"
+                      value={vipReason}
+                      onChange={(e) => setVipReason(e.target.value)}
+                      placeholder="Reason (e.g. Live tournament gifting)"
+                      className="sm:col-span-2 bg-obsidian border border-white/15 rounded-xl px-3 py-2 text-xs text-white"
+                    />
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[10px] text-zinc-400">
+                      Deposits above ${highValueReviewThresholdUsd.toLocaleString()} USD undergo Admin review before VC credit.
+                    </span>
+                    <button
+                      type="button"
+                      disabled={vipSubmitting}
+                      onClick={handleSubmitVipLimitRequest}
+                      className="px-3.5 py-1.5 rounded-xl bg-vybeCyan text-obsidian font-extrabold text-xs cursor-pointer disabled:opacity-50"
+                    >
+                      {vipSubmitting ? 'Submitting...' : 'Submit VIP Limit Request'}
+                    </button>
+                  </div>
+                  {vipRequestFeedback && (
+                    <div
+                      className={`p-2 rounded-lg text-[11px] ${
+                        vipRequestFeedback.ok
+                          ? 'bg-emerald-500/15 text-emerald-200 border border-emerald-500/30'
+                          : 'bg-rose-500/15 text-rose-200 border border-rose-500/30'
+                      }`}
+                    >
+                      {vipRequestFeedback.msg}
+                    </div>
+                  )}
+                  {vipLimitRequests.length > 0 && (
+                    <div className="pt-2 border-t border-white/10 space-y-1">
+                      {vipLimitRequests.slice(0, 3).map((vr) => (
+                        <div key={vr.id} className="flex items-center justify-between text-[11px] font-mono">
+                          <span className="text-zinc-300">
+                            Max ${vr.requestedMaxUsd.toLocaleString()} USD
+                          </span>
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-sans font-bold capitalize ${
+                              vr.status === 'approved'
+                                ? 'bg-emerald-500/15 text-emerald-300'
+                                : vr.status === 'rejected'
+                                ? 'bg-rose-500/15 text-rose-300'
+                                : 'bg-amber-500/15 text-amber-300'
+                            }`}
+                          >
+                            {vr.status}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -1414,11 +1583,12 @@ export function WalletAndGiftStoreView({
             {(
               [
                 { id: 'all', label: 'All' },
-                { id: 'purchases', label: 'Coin Purchases' },
+                { id: 'purchases', label: 'Coin Deposits' },
                 ...(config.giftsVisible
                   ? [{ id: 'gifts' as const, label: 'Gifts & Earnings' }]
                   : []),
                 { id: 'payouts', label: 'Withdrawals' },
+                { id: 'ledger', label: `Audit Ledger (${walletLedger.length})` },
                 { id: 'issues', label: 'Failed / Pending' },
               ] as const
             ).map((t) => (
@@ -1439,7 +1609,50 @@ export function WalletAndGiftStoreView({
         </div>
 
         {/* Ledger Rows */}
-        {ledgerTab === 'payouts' && filteredTransactions.length === 0 ? (
+        {ledgerTab === 'ledger' ? (
+          walletLedger.length === 0 ? (
+            <div className="py-10 px-4 text-center text-xs text-zinc-400">
+              No immutable wallet ledger entries recorded yet.
+            </div>
+          ) : (
+            <div className="divide-y divide-white/8 max-h-[540px] overflow-y-auto no-scrollbar">
+              {walletLedger.map((entry) => (
+                <div
+                  key={entry.id}
+                  className="px-4 sm:px-5 py-3 flex items-center justify-between gap-3 hover:bg-white/[0.02] transition"
+                >
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-white truncate">
+                      {entry.entryType.replace(/_/g, ' ')} ·{' '}
+                      <span className="text-vybeCyan">{entry.walletBucket.replace('_', ' ')}</span>
+                    </div>
+                    <div className="text-[11px] text-zinc-400 font-mono truncate">
+                      {entry.reference || entry.id} · {entry.createdAt}
+                    </div>
+                  </div>
+                  <div className="text-right shrink-0 font-mono tabular-nums">
+                    <div
+                      className={`text-xs font-bold ${
+                        entry.deltaAmount >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                      }`}
+                    >
+                      {entry.deltaAmount >= 0 ? '+' : ''}
+                      {entry.walletBucket === 'creator_earnings'
+                        ? formatKesCurrency(entry.deltaAmount)
+                        : `${formatVc(entry.deltaAmount)} VC`}
+                    </div>
+                    <div className="text-[10px] text-zinc-500">
+                      Bal:{' '}
+                      {entry.walletBucket === 'creator_earnings'
+                        ? formatKesCurrency(entry.balanceAfter)
+                        : `${formatVc(entry.balanceAfter)} VC`}
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )
+        ) : ledgerTab === 'payouts' && filteredTransactions.length === 0 ? (
           filteredWithdrawals.length === 0 ? (
             <div className="py-10 px-4 text-center space-y-2">
               <p className="text-xs text-zinc-400">
@@ -1647,10 +1860,10 @@ export function WalletAndGiftStoreView({
             <Gift className="w-4 h-4 text-vybeCyan" />
             <div>
               <h2 className="font-display font-bold text-sm text-white">
-                VYBE VIRTUAL GIFT UNIVERSE ({visibleGifts.length} Active Gifts · {activeCategories.length} Collections)
+                VYBE PREMIUM GIFT STORE ({visibleGifts.length} Active Gifts · {activeCategories.length} Categories)
               </h2>
               <p className="text-[11px] text-zinc-400">
-                1 VC to 1,000,000 VC · {config.creatorSharePercent}% Creator Share / {config.platformSharePercent}% Vybe Connect Commission (USD)
+                100 VC to 50,000 VC ($1.00 – $500.00 USD) · {config.creatorSharePercent}% Creator Share / {config.platformSharePercent}% Platform Share
               </p>
             </div>
           </div>
@@ -1703,7 +1916,7 @@ export function WalletAndGiftStoreView({
           <div className="flex items-center justify-between gap-2 bg-obsidian px-3 py-1.5 rounded-xl border border-white/10">
             <span className="text-xs text-zinc-400 font-semibold">Quantity:</span>
             <div className="flex items-center gap-1">
-              {[1, 2, 5, 10].map((qOpt) => (
+              {[1, 2, 3, 5, 10].map((qOpt) => (
                 <button
                   key={qOpt}
                   type="button"
@@ -1732,6 +1945,32 @@ export function WalletAndGiftStoreView({
           </div>
         </div>
 
+        {/* Quick Bundles */}
+        <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1">
+          <span className="text-[11px] font-bold text-zinc-400 shrink-0">Quick Bundles:</span>
+          {GIFT_BUNDLE_PRESETS.map((bundle) => {
+            const matched = giftCatalog.find((g) => g.id === bundle.giftId && g.active);
+            if (!matched) return null;
+            return (
+              <button
+                key={bundle.id}
+                type="button"
+                onClick={() => {
+                  setQuantity(bundle.quantity);
+                  setPreviewGift(matched);
+                }}
+                className="px-2.5 py-1 rounded-xl bg-surface border border-white/10 hover:border-vybeCyan/50 text-[11px] font-semibold text-white inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition shrink-0"
+              >
+                <span>{matched.emoji}</span>
+                <span>{bundle.label}</span>
+                <span className="text-vybeCyan font-mono text-[10px]">
+                  {(matched.costVc * bundle.quantity).toLocaleString()} VC
+                </span>
+              </button>
+            );
+          })}
+        </div>
+
         <div className="flex flex-wrap items-center gap-2.5">
           <div className="relative flex-1 min-w-[180px]">
             <Search className="w-3.5 h-3.5 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -1739,7 +1978,7 @@ export function WalletAndGiftStoreView({
               type="text"
               value={giftSearch}
               onChange={(e) => setGiftSearch(e.target.value)}
-              placeholder="Search animals, wildlife, ocean, fantasy..."
+              placeholder="Search love, party, luxury, music, achievements..."
               className="w-full bg-[#080A10] border border-white/10 rounded-xl py-2 pl-9 pr-3 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-vybeCyan"
             />
           </div>
@@ -1750,12 +1989,12 @@ export function WalletAndGiftStoreView({
             onChange={(e) => setRarityFilter(e.target.value as 'All' | GiftRarity)}
             className="bg-[#080A10] border border-white/10 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-vybeCyan cursor-pointer"
           >
-            <option value="All">All Tiers</option>
-            <option value="Starter">Starter</option>
-            <option value="Premium">Premium</option>
-            <option value="VIP">VIP</option>
-            <option value="Luxury">Luxury</option>
-            <option value="Ultra-Exclusive">Ultra-Exclusive</option>
+            <option value="All">All Value Tiers</option>
+            {GIFT_VALUE_TIERS.map((t) => (
+              <option key={t.tier} value={t.tier}>
+                {t.label}
+              </option>
+            ))}
           </select>
 
           <select
@@ -2100,18 +2339,20 @@ export function WalletAndGiftStoreView({
               {howItWorksOpen && (
                 <div className="mt-3 p-3 rounded-xl bg-black/35 border border-white/10 text-[11px] text-zinc-300 space-y-1">
                   <div>
-                    • Purchased VC: {wallet.purchasedCoins.toLocaleString()} VC (Non-withdrawable) ·
-                    Bonus VC: {bonusCoins.toLocaleString()} VC (Non-withdrawable)
+                    • Official Exchange Rate: {vcPerUsd} VC = $1.00 USD ($0.01/VC · ~{formatKesCurrency(config.coinToKesRate)}/VC)
                   </div>
                   <div>
-                    • Creator Earnings (KES): {formatKesCurrency(availableEarningsKes)}{' '}
-                    (Withdrawable via M-Pesa, Kenyan Bank &amp; PayPal)
+                    • Purchased VC: {formatVc(wallet.purchasedCoins)} VC ({formatUsdAmount(vcToUsd(wallet.purchasedCoins, config))} USD · Non-withdrawable)
                   </div>
                   <div>
-                    • Creator Gifting Split: {config.creatorSharePercent}% Creator /{' '}
-                    {config.platformSharePercent}% Vybe Connect
+                    • Bonus VC: {formatVc(bonusCoins)} VC ({formatUsdAmount(vcToUsd(bonusCoins, config))} USD · Promo · Non-withdrawable)
                   </div>
-                  <div>• Coins are credited only after verified Paystack or PayPal settlement.</div>
+                  <div>
+                    • Creator Earnings: {formatUsdAmount(availableEarningsUsd)} USD ({formatKesCurrency(availableEarningsKes)}) · Withdrawable via M-Pesa, Kenyan Bank &amp; PayPal
+                  </div>
+                  <div>
+                    • Creator Revenue Share: {config.creatorSharePercent}% Creator / {config.platformSharePercent}% Vybe Connect (Gifts &amp; Paid Calls)
+                  </div>
                 </div>
               )}
 
@@ -2121,10 +2362,12 @@ export function WalletAndGiftStoreView({
                   <div className="flex items-center gap-1.5 mt-1">
                     <Coins className="w-4 h-4 text-vybeCyan shrink-0" />
                     <span className="font-display font-extrabold text-xl text-white font-mono tabular-nums leading-none">
-                      {wallet.purchasedCoins.toLocaleString()}
+                      {formatVc(wallet.purchasedCoins)}
                     </span>
                   </div>
-                  <div className="text-[10px] text-zinc-500 mt-1">Non-withdrawable coins</div>
+                  <div className="text-[10px] text-zinc-400 font-mono mt-1">
+                    {formatUsdAmount(vcToUsd(wallet.purchasedCoins, config))} USD · Non-withdrawable
+                  </div>
                 </div>
 
                 <div className="p-3 rounded-xl bg-black/25 border border-white/8">
@@ -2132,22 +2375,24 @@ export function WalletAndGiftStoreView({
                   <div className="flex items-center gap-1.5 mt-1">
                     <Sparkles className="w-4 h-4 text-amber-300 shrink-0" />
                     <span className="font-display font-extrabold text-xl text-amber-300 font-mono tabular-nums leading-none">
-                      {bonusCoins.toLocaleString()}
+                      {formatVc(bonusCoins)}
                     </span>
                   </div>
-                  <div className="text-[10px] text-zinc-500 mt-1">Promo coins · Non-withdrawable</div>
+                  <div className="text-[10px] text-zinc-400 font-mono mt-1">
+                    {formatUsdAmount(vcToUsd(bonusCoins, config))} USD · Promo · Non-withdrawable
+                  </div>
                 </div>
 
                 <div className="p-3 rounded-xl bg-black/25 border border-emerald-500/25">
-                  <div className="text-[11px] text-emerald-300">Creator Earnings (KES)</div>
+                  <div className="text-[11px] text-emerald-300">Creator Cash Earnings</div>
                   <div className="flex items-center gap-1.5 mt-1">
                     <Wallet className="w-4 h-4 text-emerald-400 shrink-0" />
                     <span className="font-display font-extrabold text-xl text-emerald-400 font-mono tabular-nums leading-none">
-                      {formatKesCurrency(availableEarningsKes)}
+                      {formatUsdAmount(availableEarningsUsd)}
                     </span>
                   </div>
                   <div className="text-[10px] text-zinc-400 mt-1 font-mono tabular-nums">
-                    Total {formatKesCurrency(totalEarningsKes)} · Withdrawable
+                    {formatKesCurrency(availableEarningsKes)} · Withdrawable
                   </div>
                 </div>
               </div>
@@ -2537,7 +2782,9 @@ interface CreatorCentreViewProps {
   onPurchaseShopItem?: (itemId: string) => Promise<boolean | void> | void;
   onSubscribeFanClub?: (creatorHandle: string) => Promise<boolean | void> | void;
   onSubmitBrandDeal?: (campaignId: string, postId: string) => Promise<boolean | void> | void;
-  onRequestWithdrawal: (payload: WithdrawalSubmitPayload) => Promise<boolean | void> | void;
+  onRequestWithdrawal: (
+    payload: WithdrawalSubmitPayload
+  ) => Promise<WithdrawalSubmitResult | boolean | void> | void;
   onSubmitKyc?: (payload: KycSubmitPayload) => Promise<{ ok: boolean; error?: string } | void>;
   onReconcileWithdrawal?: (reference: string) => Promise<void> | void;
   onOpenInsights?: () => void;
@@ -2689,33 +2936,55 @@ export function CreatorCentreView({
 
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 font-mono tabular-nums">
             <div className="bg-card/80 border border-white/10 rounded-xl p-3">
-              <div className="text-[11px] text-zinc-400 font-sans">Total Gifts Received</div>
+              <div className="text-[11px] text-zinc-400 font-sans">Gifts Received</div>
               <div className="text-lg font-extrabold text-white mt-0.5">
                 {(creatorGiftDashboard?.totalGiftsReceived ?? 0).toLocaleString()}
               </div>
-            </div>
-            <div className="bg-card/80 border border-white/10 rounded-xl p-3">
-              <div className="text-[11px] text-zinc-400 font-sans">Total Coins Earned</div>
-              <div className="text-lg font-extrabold text-amber-300 mt-0.5">
-                {(creatorGiftDashboard?.totalCoinsEarned ?? 0).toLocaleString()} VC
+              <div className="text-[10px] text-zinc-400">
+                {(creatorGiftDashboard?.totalGiftEvents ?? 0).toLocaleString()} transactions
               </div>
             </div>
             <div className="bg-card/80 border border-white/10 rounded-xl p-3">
-              <div className="text-[11px] text-zinc-400 font-sans">Pending Earnings</div>
-              <div className="text-lg font-extrabold text-vybeCyan mt-0.5">
+              <div className="text-[11px] text-zinc-400 font-sans">Total Gift Value</div>
+              <div className="text-lg font-extrabold text-amber-300 mt-0.5">
+                {formatUsdAmount(
+                  ((creatorGiftDashboard?.paidCoinsEarned ?? 0) +
+                    (creatorGiftDashboard?.bonusCoinsEarned ?? 0)) /
+                    Math.max(1, config.vcPerUsd ?? 100)
+                )}
+              </div>
+              <div className="text-[10px] text-zinc-400">
+                {(creatorGiftDashboard?.totalCoinsEarned ?? 0).toLocaleString()} VC received
+              </div>
+            </div>
+            <div className="bg-card/80 border border-white/10 rounded-xl p-3">
+              <div className="text-[11px] text-zinc-400 font-sans">
+                Creator Earnings ({config.creatorSharePercent}%)
+              </div>
+              <div className="text-lg font-extrabold text-emerald-400 mt-0.5">
+                {formatUsdAmount(
+                  creatorGiftDashboard?.totalEarningsUsd ??
+                    availableUsd + pendingUsd + paidUsd
+                )}
+              </div>
+              <div className="text-[10px] text-zinc-400">
+                Avail: {formatUsdAmount(creatorGiftDashboard?.availableEarningsUsd ?? availableUsd)} · Pending:{' '}
                 {formatUsdAmount(creatorGiftDashboard?.pendingEarningsUsd ?? pendingUsd)}
               </div>
-              <div className="text-[10px] text-zinc-400">
-                {formatKesCurrency(creatorGiftDashboard?.pendingEarningsKes ?? wallet.pendingEarningsKes)}
-              </div>
             </div>
             <div className="bg-card/80 border border-white/10 rounded-xl p-3">
-              <div className="text-[11px] text-zinc-400 font-sans">Available Earnings</div>
-              <div className="text-lg font-extrabold text-emerald-400 mt-0.5">
-                {formatUsdAmount(creatorGiftDashboard?.availableEarningsUsd ?? availableUsd)}
+              <div className="text-[11px] text-zinc-400 font-sans">
+                Platform Share ({config.platformSharePercent}%)
+              </div>
+              <div className="text-lg font-extrabold text-vybeCyan mt-0.5">
+                {formatUsdAmount(
+                  ((creatorGiftDashboard?.paidCoinsEarned ?? 0) /
+                    Math.max(1, config.vcPerUsd ?? 100)) *
+                    (config.platformSharePercent / 100)
+                )}
               </div>
               <div className="text-[10px] text-zinc-400">
-                {formatKesCurrency(creatorGiftDashboard?.availableEarningsKes ?? wallet.availableEarningsKes)}
+                {config.creatorSharePercent}/{config.platformSharePercent} revenue split
               </div>
             </div>
           </div>
@@ -3341,7 +3610,7 @@ export function LeaderboardView({ giftsVisible = false }: { giftsVisible?: boole
         <div>
           <h1 className="font-display font-extrabold text-xl lg:text-2xl text-white flex items-center gap-2">
             <Award className="w-5 h-5 text-amber-300" />
-            <span>Animal Kingdom Gifting &amp; Creator Leaderboard</span>
+            <span>Vybe Premium Gifting &amp; Creator Leaderboard</span>
           </h1>
           <p className="text-xs text-zinc-400 mt-0.5">
             Live, weekly, monthly verified rankings &amp; Top Supporter badges across VYBE CONNECT
@@ -3369,7 +3638,7 @@ export function LeaderboardView({ giftsVisible = false }: { giftsVisible?: boole
           <div className="bg-card border border-white/10 rounded-2xl divide-y divide-white/8">
             {giftLeaders.topSupporters.length === 0 ? (
               <p className="text-xs text-zinc-400 p-6 text-center">
-                Send your first Animal Kingdom gift to claim the #1 Top Supporter Crown!
+                Send your first virtual gift to claim the #1 Top Supporter Crown!
               </p>
             ) : (
               giftLeaders.topSupporters.map((sup) => (
@@ -3388,7 +3657,7 @@ export function LeaderboardView({ giftsVisible = false }: { giftsVisible?: boole
                         )}
                       </div>
                       <div className="text-xs text-zinc-400">
-                        {sup.giftsCount} gifts sent · Top: {sup.topGiftName || 'Animal Kingdom'}
+                        {sup.giftsCount} gifts sent · Top: {sup.topGiftName || 'Premium Gift'}
                       </div>
                     </div>
                   </div>
@@ -3423,7 +3692,7 @@ export function LeaderboardView({ giftsVisible = false }: { giftsVisible?: boole
                         )}
                       </div>
                       <div className="text-xs text-zinc-400">
-                        {cr.giftsCount} real-time Animal Kingdom gifts received
+                        {cr.giftsCount} real-time virtual gifts received
                       </div>
                     </div>
                   </div>
@@ -3460,8 +3729,18 @@ export function LeaderboardView({ giftsVisible = false }: { giftsVisible?: boole
                   </div>
                   <div className="min-w-0">
                     <div className="text-sm font-bold text-white truncate flex items-center gap-1.5">
-                      <span>{creator.name}</span>
-                      <ShieldCheck className="w-3.5 h-3.5 text-vybeCyan shrink-0" />
+                      <span className="truncate">{creator.name}</span>
+                      {(creator.verified ||
+                        creator.isOfficialAccount ||
+                        isOfficialVybeAccount({ uid: creator.uid })) && (
+                        <VerifiedBadge
+                          size="sm"
+                          isOfficial={Boolean(
+                            creator.isOfficialAccount ||
+                              isOfficialVybeAccount({ uid: creator.uid })
+                          )}
+                        />
+                      )}
                     </div>
                     <div className="text-xs text-zinc-400 truncate">
                       {creator.handle} · {creator.specialty}

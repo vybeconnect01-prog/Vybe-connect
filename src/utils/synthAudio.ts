@@ -3,18 +3,28 @@ import { GiftSoundEffect } from '../types/vybe';
 // Lightweight Web Audio API ambient beat synthesizer + virtual gift sound FX
 class VybeSoundEngine {
   private ctx: AudioContext | null = null;
+  private masterGain: GainNode | null = null;
   private timer: number | null = null;
   private step = 0;
   private active = false;
   private currentTheme = 0;
+  private currentVolume = 0.85;
 
   private ensureContext(): AudioContext | null {
     if (typeof window === 'undefined') return null;
     if (!this.ctx) {
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext })
+          .webkitAudioContext;
       if (AudioCtx) {
         this.ctx = new AudioCtx();
       }
+    }
+    if (this.ctx && !this.masterGain) {
+      this.masterGain = this.ctx.createGain();
+      this.masterGain.gain.setValueAtTime(this.currentVolume, this.ctx.currentTime);
+      this.masterGain.connect(this.ctx.destination);
     }
     if (this.ctx && this.ctx.state === 'suspended') {
       this.ctx.resume().catch(() => {});
@@ -22,11 +32,36 @@ class VybeSoundEngine {
     return this.ctx;
   }
 
-  public start(themeIndex: number) {
-    this.currentTheme = themeIndex;
-    if (this.active) return;
+  public isPlaying(): boolean {
+    return this.active;
+  }
+
+  public setVolume(volume: number) {
+    const clamped = Math.max(0, Math.min(1, Number.isFinite(volume) ? volume : 0.85));
+    this.currentVolume = clamped;
+    if (this.ctx && this.masterGain) {
+      try {
+        this.masterGain.gain.setTargetAtTime(clamped, this.ctx.currentTime, 0.02);
+      } catch {
+        this.masterGain.gain.value = clamped;
+      }
+    }
+  }
+
+  public start(themeIndex: number, volume?: number) {
+    this.currentTheme = Math.abs(Math.round(themeIndex)) || 0;
+    if (typeof volume === 'number') {
+      this.setVolume(volume);
+    }
+    if (this.active) {
+      const ctx = this.ensureContext();
+      if (ctx && this.masterGain) {
+        this.masterGain.gain.setValueAtTime(this.currentVolume, ctx.currentTime);
+      }
+      return;
+    }
     const ctx = this.ensureContext();
-    if (!ctx) return;
+    if (!ctx || !this.masterGain) return;
 
     this.active = true;
     this.step = 0;
@@ -40,7 +75,7 @@ class VybeSoundEngine {
     ];
 
     const playTick = () => {
-      if (!this.active || !this.ctx) return;
+      if (!this.active || !this.ctx || !this.masterGain) return;
       const now = this.ctx.currentTime;
       const scale = scales[this.currentTheme % scales.length];
 
@@ -51,10 +86,10 @@ class VybeSoundEngine {
         kick.type = 'sine';
         kick.frequency.setValueAtTime(110, now);
         kick.frequency.exponentialRampToValueAtTime(42, now + 0.16);
-        gain.gain.setValueAtTime(0.14, now);
+        gain.gain.setValueAtTime(0.16, now);
         gain.gain.exponentialRampToValueAtTime(0.001, now + 0.2);
         kick.connect(gain);
-        gain.connect(this.ctx.destination);
+        gain.connect(this.masterGain);
         kick.start(now);
         kick.stop(now + 0.21);
       }
@@ -66,10 +101,10 @@ class VybeSoundEngine {
         const freq = scale[(this.step + this.currentTheme) % scale.length];
         osc.type = 'triangle';
         osc.frequency.setValueAtTime(freq, now);
-        gain.gain.setValueAtTime(0.045, now);
+        gain.gain.setValueAtTime(0.06, now);
         gain.gain.exponentialRampToValueAtTime(0.001, now + 0.28);
         osc.connect(gain);
-        gain.connect(this.ctx.destination);
+        gain.connect(this.masterGain);
         osc.start(now);
         osc.stop(now + 0.3);
       }
@@ -82,7 +117,7 @@ class VybeSoundEngine {
   }
 
   public setTheme(themeIndex: number) {
-    this.currentTheme = themeIndex;
+    this.currentTheme = Math.abs(Math.round(themeIndex)) || 0;
   }
 
   public stop() {
@@ -99,7 +134,13 @@ class VybeSoundEngine {
     if (!ctx) return;
     const now = ctx.currentTime;
 
-    const playNote = (freq: number, delay: number, duration: number, type: OscillatorType, vol: number) => {
+    const playNote = (
+      freq: number,
+      delay: number,
+      duration: number,
+      type: OscillatorType,
+      vol: number
+    ) => {
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
       osc.type = type;
@@ -156,6 +197,15 @@ class VybeSoundEngine {
       );
     }
   }
+}
+
+export function resolveThemeIndexForSound(labelOrId?: string | null, fallback = 0): number {
+  if (!labelOrId) return fallback;
+  let hash = 0;
+  for (let i = 0; i < labelOrId.length; i += 1) {
+    hash = (hash * 31 + labelOrId.charCodeAt(i)) >>> 0;
+  }
+  return hash % 4;
 }
 
 export const vybeSoundEngine = new VybeSoundEngine();

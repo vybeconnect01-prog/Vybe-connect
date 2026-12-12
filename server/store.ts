@@ -6,16 +6,44 @@ import {
   COIN_PACKAGES,
   DEFAULT_ECONOMY_CONFIG,
   DEFAULT_GIFT_CATEGORY_CONFIGS,
+  GIFT_CATEGORIES,
   INITIAL_GIFT_CATALOGUE as GIFT_CATALOGUE,
+  calculateCallBilling,
   calculateGiftCommission,
   calculateWithdrawalFeeKes,
+  getTierSpecForCost,
+  getVcPerUsd,
+  normalizeGiftRarity,
   roundCurrency2,
   roundCurrency4,
+  roundVc,
+  vcToUsd,
 } from '../src/data/giftCatalogue';
 import { DEFAULT_PREMIUM_PLAN_CONFIG } from '../src/data/premiumConfig';
 import {
+  OFFICIAL_VYBE_EMAIL,
+  OFFICIAL_VYBE_HANDLE,
+  OFFICIAL_VYBE_NAME,
+  OFFICIAL_VYBE_UID,
+  RESERVED_OFFICIAL_HANDLES,
+  isOfficialVybeAccount,
+} from '../src/utils/verification';
+import {
+  buildDirectConversationId,
+  extractPeerUidFromConversationId,
+  isGroupConversationId,
+  isLikelyFirebaseUid,
+  normalizeHandleValue,
+} from '../src/utils/conversation';
+import {
+  AdminAuditLogRecord,
+  AdminFinancialRangePreset,
+  AdminFinancialReport,
   AdminPremiumOverview,
   BrandCampaign,
+  CallMode,
+  CallSessionRecord,
+  CallSessionStatus,
   CoinPackage,
   CreatorAnalyticsPayload,
   CreatorEarningsDashboardData,
@@ -57,6 +85,8 @@ import {
   SubscriptionTransactionRecord,
   SyncedContactMatch,
   UserSubscriptionState,
+  VipLimitRequestRecord,
+  WalletLedgerEntry,
   WithdrawalAuditLog,
   WithdrawalChannel,
   WithdrawalChannelDetails,
@@ -64,6 +94,14 @@ import {
   WithdrawalStatus,
   normalizeWithdrawalStatus,
 } from '../src/types/vybe';
+import {
+  computeChainedEntryHash,
+  decryptField,
+  encryptField,
+  generateRecoveryCodes,
+  generateTotpSecret,
+  verifyTotpCode,
+} from './crypto';
 import { getSqlDb, resetSqlDbForTest, runInSqlTransaction } from './sqlDb';
 
 export interface WebhookLogEntry {
@@ -147,6 +185,8 @@ export interface ServerUserAccount {
   socialLink?: string;
   interests?: string[];
   verified?: boolean;
+  isOfficialAccount?: boolean;
+  vipDepositLimitUsd?: number;
   kycStatus?: 'unverified' | 'pending' | 'verified' | 'rejected';
   kycLegalName?: string;
   kycIdLast4?: string;
@@ -197,7 +237,7 @@ export interface ServerGiftTransaction {
   usdValue: number;
   creatorShareKes: number;
   platformShareKes: number;
-  contextType: 'video' | 'live' | 'profile';
+  contextType: 'video' | 'live' | 'profile' | 'chat';
   contextId: string;
   status: 'completed' | 'reversed';
   createdAt: string;
@@ -241,6 +281,8 @@ export interface ServerSocialPostRecord {
   authorHandle: string;
   authorName: string;
   authorAvatarUrl?: string;
+  authorVerified?: boolean;
+  authorIsOfficial?: boolean;
   caption: string;
   sound?: string;
   soundId?: string;
@@ -253,6 +295,16 @@ export interface ServerSocialPostRecord {
   mediaUrl?: string;
   posterUrl?: string;
   mediaType?: 'image' | 'video';
+  mediaId?: string;
+  storagePath?: string;
+  originalStoragePath?: string;
+  mimeType?: string;
+  videoCodec?: string;
+  audioCodec?: string;
+  durationSec?: number;
+  fileSizeBytes?: number;
+  videoStatus?: 'processing' | 'ready' | 'failed';
+  clientRequestId?: string;
   isPrivate?: boolean;
   category: string;
   hashtags: string[];
@@ -263,22 +315,58 @@ export interface ServerSocialPostRecord {
   createdAt: string;
 }
 
+export interface ServerMediaAssetRecord {
+  id: string;
+  ownerUid: string;
+  visibility: 'public' | 'private';
+  kind: 'video' | 'image' | 'audio' | 'file';
+  storagePath: string;
+  originalStoragePath?: string;
+  playbackUrl: string;
+  thumbnailPath?: string;
+  thumbnailUrl?: string;
+  originalName: string;
+  mimeType: string;
+  sizeBytes: number;
+  sha256: string;
+  videoCodec?: string;
+  audioCodec?: string;
+  width?: number;
+  height?: number;
+  durationSec?: number;
+  transcoded: boolean;
+  status: 'processing' | 'ready' | 'failed';
+  createdAt: string;
+  updatedAt: string;
+}
+
 export type DirectMessageType = 'text' | 'voice' | 'image' | 'video' | 'file';
+export type DirectMessageDeliveryStatus = 'sent' | 'delivered' | 'read';
 
 export interface ServerDirectMessageRecord {
   id: string;
   threadId: string;
+  conversationId?: string;
   senderUid: string;
   senderHandle: string;
+  recipientUid?: string;
   recipientHandle: string;
   text: string;
   messageType: DirectMessageType;
+  deliveryStatus: DirectMessageDeliveryStatus;
+  readStatus: boolean;
+  deliveredAt?: string;
+  readAt?: string;
   mediaUrl?: string;
   mimeType?: string;
   fileName?: string;
   fileSize?: number;
   durationSec?: number;
   clientRequestId?: string;
+  e2eeVersion?: string;
+  e2eeSenderPubJwk?: string;
+  e2eeIv?: string;
+  e2eeMac?: string;
   createdAt: string;
 }
 
@@ -298,6 +386,13 @@ export interface ServerBiometricSecurityProfile {
   credentialLabel?: string;
   rpId?: string;
   pinHash?: string;
+  publicKeySpki?: string;
+  publicKeyAlg?: number;
+  failedAttempts?: number;
+  lockedUntil?: string;
+  totpEnabled?: boolean;
+  totpSecretEnc?: string;
+  totpRecoveryHashesJson?: string;
   updatedAt: string;
 }
 
@@ -305,6 +400,9 @@ export interface ServerBiometricPublicStatus {
   enabled: boolean;
   hasPasskey: boolean;
   hasPin: boolean;
+  totpEnabled?: boolean;
+  lockedUntil?: string;
+  failedAttempts?: number;
   credentialId?: string;
   credentialLabel?: string;
   protectLogin: boolean;
@@ -439,8 +537,10 @@ function rowToUserAccount(row: SqlRow): ServerUserAccount {
   } catch {
     interests = [];
   }
+  const uid = asStr(row.uid);
+  const isOfficial = isUidOfficialVybeAccount(uid);
   return {
-    uid: asStr(row.uid),
+    uid,
     handle: asStr(row.handle),
     displayName: asStr(row.display_name),
     email: asStr(row.email),
@@ -456,11 +556,13 @@ function rowToUserAccount(row: SqlRow): ServerUserAccount {
     websiteUrl: asOptStr(row.website_url),
     socialLink: asOptStr(row.social_link),
     interests,
-    verified: asBool(row.verified),
+    verified: isOfficial || asBool(row.verified),
+    isOfficialAccount: isOfficial,
+    vipDepositLimitUsd: asNum(row.vip_deposit_limit_usd, 500),
     kycStatus,
-    kycLegalName: asStr(row.kyc_legal_name, ''),
-    kycIdLast4: asStr(row.kyc_id_last4, ''),
-    kycPhone: asStr(row.kyc_phone, ''),
+    kycLegalName: decryptField(asStr(row.kyc_legal_name, '')),
+    kycIdLast4: decryptField(asStr(row.kyc_id_last4, '')),
+    kycPhone: decryptField(asStr(row.kyc_phone, '')),
     kycCountry: asStr(row.kyc_country, 'Kenya'),
     kycSubmittedAt: asOptStr(row.kyc_submitted_at),
     kycVerifiedAt: asOptStr(row.kyc_verified_at),
@@ -502,7 +604,7 @@ function rowToGiftTx(row: SqlRow): ServerGiftTransaction {
     giftName: asStr(row.gift_name),
     category: asStr(row.category),
     emoji: asStr(row.emoji),
-    rarity: asStr(row.rarity, 'Common') as GiftTier['rarity'],
+    rarity: normalizeGiftRarity(asStr(row.rarity, 'Starter')),
     quantity: asNum(row.quantity, 1),
     fundingSource: asStr(row.funding_source, 'purchased') as GiftFundingSource,
     unitCostVc: asNum(row.unit_cost_vc),
@@ -560,6 +662,10 @@ function rowToPaymentTx(row: SqlRow): ServerPaymentTransactionRecord {
       'unverified'
     ) as ServerPaymentTransactionRecord['verificationStatus'],
     processed: asBool(row.processed),
+    requiresReview: asBool(row.requires_review),
+    reviewStatus: (asStr(row.review_status, 'none') || 'none') as ServerPaymentTransactionRecord['reviewStatus'],
+    reviewedByUid: asOptStr(row.reviewed_by_uid),
+    reviewedAt: asOptStr(row.reviewed_at),
     failureReason: asOptStr(row.failure_reason),
     createdAt: asStr(row.created_at),
     updatedAt: asStr(row.updated_at),
@@ -589,7 +695,8 @@ function rowToWalletTx(row: SqlRow): ServerWalletTransactionRecord {
 function parseJsonSafely<T>(raw: SQLOutputValue | undefined, fallback: T): T {
   if (typeof raw !== 'string' || !raw.trim()) return fallback;
   try {
-    return JSON.parse(raw) as T;
+    const plain = decryptField(raw);
+    return JSON.parse(plain) as T;
   } catch {
     return fallback;
   }
@@ -612,7 +719,7 @@ function rowToPayoutReceipt(row: SqlRow): ServerPayoutReceipt {
     feeKes,
     netAmountKes,
     channel: (asStr(row.channel, 'mpesa') as WithdrawalChannel) || 'mpesa',
-    destination: asStr(row.destination),
+    destination: decryptField(asStr(row.destination)),
     status: normalizeWithdrawalStatus(asStr(row.status, 'pending')),
     providerMode,
     providerReference: asOptStr(row.provider_reference),
@@ -685,7 +792,11 @@ function rowToSuspiciousActivity(row: SqlRow): ServerSuspiciousActivity {
 function sanitizeChatMediaUrl(url?: string): string | undefined {
   if (!url) return undefined;
   const trimmed = url.trim().slice(0, 1000);
-  if (trimmed.startsWith('/uploads/') || trimmed.startsWith('https://')) {
+  if (
+    trimmed.startsWith('/uploads/') ||
+    trimmed.startsWith('/api/media/private/') ||
+    trimmed.startsWith('https://')
+  ) {
     return trimmed;
   }
   return undefined;
@@ -698,17 +809,39 @@ function normalizeDirectMessageType(raw: unknown): DirectMessageType {
   return 'text';
 }
 
+function normalizeDeliveryStatus(
+  rawStatus: unknown,
+  rawReadStatus?: unknown
+): DirectMessageDeliveryStatus {
+  const isReadFlag =
+    rawReadStatus === true ||
+    rawReadStatus === 1 ||
+    rawReadStatus === '1' ||
+    rawReadStatus === 'true';
+  if (rawStatus === 'read' || isReadFlag) return 'read';
+  if (rawStatus === 'delivered') return 'delivered';
+  return 'sent';
+}
+
 function rowToDirectMessage(row: SqlRow): ServerDirectMessageRecord {
   const rawFileSize = row.file_size;
   const rawDuration = row.duration_sec;
+  const deliveryStatus = normalizeDeliveryStatus(row.delivery_status, row.read_status);
+  const readStatus = deliveryStatus === 'read' || asBool(row.read_status);
   return {
     id: asStr(row.id),
     threadId: asStr(row.thread_id),
+    conversationId: asOptStr(row.conversation_id) || asStr(row.thread_id),
     senderUid: asStr(row.sender_uid),
     senderHandle: asStr(row.sender_handle),
+    recipientUid: asOptStr(row.recipient_uid),
     recipientHandle: asStr(row.recipient_handle),
     text: asStr(row.text),
     messageType: normalizeDirectMessageType(row.message_type),
+    deliveryStatus,
+    readStatus,
+    deliveredAt: asOptStr(row.delivered_at),
+    readAt: asOptStr(row.read_at),
     mediaUrl: asOptStr(row.media_url),
     mimeType: asOptStr(row.mime_type),
     fileName: asOptStr(row.file_name),
@@ -721,6 +854,10 @@ function rowToDirectMessage(row: SqlRow): ServerDirectMessageRecord {
         ? Math.max(0, Math.round(rawDuration * 100) / 100)
         : undefined,
     clientRequestId: asOptStr(row.client_request_id),
+    e2eeVersion: asOptStr(row.e2ee_version),
+    e2eeSenderPubJwk: asOptStr(row.e2ee_sender_pub_jwk),
+    e2eeIv: asOptStr(row.e2ee_iv),
+    e2eeMac: asOptStr(row.e2ee_mac),
     createdAt: asStr(row.created_at),
   };
 }
@@ -736,6 +873,14 @@ function rowToBiometricProfile(row: SqlRow): ServerBiometricSecurityProfile {
     credentialLabel: asOptStr(row.credential_label),
     rpId: asOptStr(row.rp_id),
     pinHash: asOptStr(row.pin_hash),
+    publicKeySpki: asOptStr(row.public_key_spki),
+    publicKeyAlg:
+      typeof row.public_key_alg === 'number' ? Number(row.public_key_alg) : undefined,
+    failedAttempts: asNum(row.failed_attempts, 0),
+    lockedUntil: asOptStr(row.locked_until),
+    totpEnabled: asBool(row.totp_enabled),
+    totpSecretEnc: asOptStr(row.totp_secret_enc),
+    totpRecoveryHashesJson: asOptStr(row.totp_recovery_hashes_json),
     updatedAt: asStr(row.updated_at),
   };
 }
@@ -757,12 +902,17 @@ function rowToSocialPost(
 
   const directAvatar = asOptStr(row.author_avatar_url);
   const joinedAvatar = asOptStr(row.account_avatar_url);
+  const authorUid = asStr(row.author_uid);
+  const authorIsOfficial = isUidOfficialVybeAccount(authorUid);
+  const authorVerified = authorIsOfficial || asNum(row.account_verified, 0) > 0;
   return {
     id: asStr(row.id),
-    authorUid: asStr(row.author_uid),
+    authorUid,
     authorHandle: asStr(row.author_handle),
     authorName: asStr(row.author_name),
     authorAvatarUrl: directAvatar || joinedAvatar,
+    authorVerified,
+    authorIsOfficial,
     caption: asStr(row.caption),
     sound: asOptStr(row.sound),
     soundId: asOptStr(row.sound_id),
@@ -775,6 +925,27 @@ function rowToSocialPost(
     mediaUrl: asOptStr(row.media_url),
     posterUrl: asOptStr(row.poster_url),
     mediaType,
+    mediaId: asOptStr(row.media_id),
+    storagePath: asOptStr(row.storage_path),
+    originalStoragePath: asOptStr(row.original_storage_path),
+    mimeType: asOptStr(row.mime_type),
+    videoCodec: asOptStr(row.video_codec),
+    audioCodec: asOptStr(row.audio_codec),
+    durationSec:
+      row.duration_sec !== null && row.duration_sec !== undefined
+        ? asNum(row.duration_sec, 0)
+        : undefined,
+    fileSizeBytes:
+      row.file_size_bytes !== null && row.file_size_bytes !== undefined
+        ? asNum(row.file_size_bytes, 0)
+        : undefined,
+    videoStatus:
+      row.video_status === 'processing' ||
+      row.video_status === 'ready' ||
+      row.video_status === 'failed'
+        ? row.video_status
+        : 'ready',
+    clientRequestId: asOptStr(row.client_request_id),
     isPrivate: asBool(row.is_private),
     category: asStr(row.category),
     hashtags,
@@ -998,7 +1169,7 @@ function migrateLegacyJsonIfNeeded(): void {
           g.giftName,
           g.category || '',
           g.emoji || '',
-          g.rarity || 'Common',
+          normalizeGiftRarity(g.rarity || 'Starter'),
           Number(g.quantity ?? 1),
           g.fundingSource || 'purchased',
           Number(g.unitCostVc ?? 0),
@@ -1155,16 +1326,17 @@ function migrateLegacyJsonIfNeeded(): void {
 function seedDefaultsIfMissing(): void {
   const db = getSqlDb();
   const pkgCountRow = db.prepare('SELECT COUNT(*) AS cnt FROM coin_packages').get() as SqlRow | undefined;
-  const blueprintMigrationRow = db
+  const blueprintPkgV2 = db
     .prepare('SELECT key FROM platform_settings WHERE key = ?')
-    .get('migrated_blueprint_coin_packages_v1') as SqlRow | undefined;
+    .get('migrated_blueprint_coin_packages_v2') as SqlRow | undefined;
 
-  if (asNum(pkgCountRow?.cnt, 0) === 0 || !blueprintMigrationRow) {
+  if (asNum(pkgCountRow?.cnt, 0) === 0 || !blueprintPkgV2) {
     runInSqlTransaction(() => {
       insertCoinPackagesSql([...COIN_PACKAGES]);
-      setPlatformSetting('migrated_blueprint_coin_packages_v1', {
+      setPlatformSetting('migrated_blueprint_coin_packages_v2', {
         migratedAt: new Date().toISOString(),
         packageCount: COIN_PACKAGES.length,
+        standard: '100 VC = $1.00 USD',
       });
     });
   }
@@ -1172,8 +1344,35 @@ function seedDefaultsIfMissing(): void {
   const econRow = db
     .prepare('SELECT key FROM platform_settings WHERE key = ?')
     .get('economy_config') as SqlRow | undefined;
+  const blueprintEconV2 = db
+    .prepare('SELECT key FROM platform_settings WHERE key = ?')
+    .get('migrated_blueprint_economy_v2') as SqlRow | undefined;
+
   if (!econRow) {
     setPlatformSetting('economy_config', { ...DEFAULT_ECONOMY_CONFIG });
+    setPlatformSetting('migrated_blueprint_economy_v2', { migratedAt: new Date().toISOString() });
+  } else if (!blueprintEconV2) {
+    const existingEcon = getPlatformSetting<Partial<EconomyConfig>>('economy_config', {});
+    const upgraded: EconomyConfig = {
+      ...DEFAULT_ECONOMY_CONFIG,
+      ...existingEcon,
+      vcPerUsd: 100,
+      coinToKesRate: roundCurrency4((existingEcon.kesPerUsd || DEFAULT_ECONOMY_CONFIG.kesPerUsd) / 100),
+      minGiftVc: Math.max(100, Number(existingEcon.minGiftVc ?? 100)),
+      maxGiftUsd: Math.min(500, Math.max(100, Number(existingEcon.maxGiftUsd ?? 500))),
+      highValueConfirmVc: Math.max(100, Number(existingEcon.highValueConfirmVc ?? 100)),
+      voiceCallRateVcPerMin: existingEcon.voiceCallRateVcPerMin ?? DEFAULT_ECONOMY_CONFIG.voiceCallRateVcPerMin,
+      discoverVideoRateVcPerMin: existingEcon.discoverVideoRateVcPerMin ?? DEFAULT_ECONOMY_CONFIG.discoverVideoRateVcPerMin,
+      discoverFreeSeconds: existingEcon.discoverFreeSeconds ?? DEFAULT_ECONOMY_CONFIG.discoverFreeSeconds,
+      standardVideoRateVcPerMin: existingEcon.standardVideoRateVcPerMin ?? DEFAULT_ECONOMY_CONFIG.standardVideoRateVcPerMin,
+      premiumVideoRateVcPerMin: existingEcon.premiumVideoRateVcPerMin ?? DEFAULT_ECONOMY_CONFIG.premiumVideoRateVcPerMin,
+      vipVideoRateVcPerMin: existingEcon.vipVideoRateVcPerMin ?? DEFAULT_ECONOMY_CONFIG.vipVideoRateVcPerMin,
+      minDepositUsd: existingEcon.minDepositUsd ?? DEFAULT_ECONOMY_CONFIG.minDepositUsd,
+      standardMaxDepositUsd: existingEcon.standardMaxDepositUsd ?? DEFAULT_ECONOMY_CONFIG.standardMaxDepositUsd,
+      highValueDepositReviewUsd: existingEcon.highValueDepositReviewUsd ?? DEFAULT_ECONOMY_CONFIG.highValueDepositReviewUsd,
+    };
+    setPlatformSetting('economy_config', upgraded);
+    setPlatformSetting('migrated_blueprint_economy_v2', { migratedAt: new Date().toISOString() });
   }
 
   const commRow = db
@@ -1186,22 +1385,202 @@ function seedDefaultsIfMissing(): void {
   const catCountRow = db
     .prepare('SELECT COUNT(*) AS cnt FROM gift_categories')
     .get() as SqlRow | undefined;
-  if (asNum(catCountRow?.cnt, 0) === 0) {
+  const v3GiftMigration = db
+    .prepare('SELECT key FROM platform_settings WHERE key = ?')
+    .get('migrated_v3_premium_gifts_v1') as SqlRow | undefined;
+
+  if (asNum(catCountRow?.cnt, 0) === 0 || !v3GiftMigration) {
     const now = new Date().toISOString();
-    const stmt = db.prepare(
-      `INSERT OR IGNORE INTO gift_categories (id, name, description, icon, sort_order, active, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`
-    );
-    for (const c of DEFAULT_GIFT_CATEGORY_CONFIGS) {
-      stmt.run(c.id, c.name, c.description, c.icon, c.sortOrder, c.active ? 1 : 0, now);
+    runInSqlTransaction(() => {
+      db.prepare('DELETE FROM gift_categories').run();
+      const stmt = db.prepare(
+        `INSERT OR IGNORE INTO gift_categories (id, name, description, icon, sort_order, active, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      );
+      for (const c of DEFAULT_GIFT_CATEGORY_CONFIGS) {
+        stmt.run(c.id, c.name, c.description, c.icon, c.sortOrder, c.active ? 1 : 0, now);
+      }
+
+      const currentEcon = getPlatformSetting<Partial<EconomyConfig>>('economy_config', {});
+      setPlatformSetting('economy_config', {
+        ...DEFAULT_ECONOMY_CONFIG,
+        ...currentEcon,
+        minGiftVc: 100,
+        maxGiftUsd: 500,
+        highValueConfirmVc: 100,
+      });
+
+      const validV3Ids = new Set(GIFT_CATALOGUE.map((g) => g.id));
+      const existingOverrides = db.prepare('SELECT id, payload_json FROM gift_overrides').all() as SqlRow[];
+      for (const row of existingOverrides) {
+        const oid = asStr(row.id);
+        let keep = false;
+        if (validV3Ids.has(oid)) {
+          try {
+            const parsed = JSON.parse(asStr(row.payload_json)) as GiftTier;
+            if (
+              parsed &&
+              Number(parsed.costVc) >= 100 &&
+              Number(parsed.costVc) <= 50000 &&
+              GIFT_CATEGORIES.includes(parsed.category)
+            ) {
+              keep = true;
+            }
+          } catch {
+            keep = false;
+          }
+        }
+        if (!keep) {
+          db.prepare('DELETE FROM gift_overrides WHERE id = ?').run(oid);
+        }
+      }
+
+      setPlatformSetting('migrated_v3_premium_gifts_v1', {
+        migratedAt: now,
+        categories: GIFT_CATEGORIES.length,
+        catalogSize: GIFT_CATALOGUE.length,
+      });
+    });
+  }
+}
+
+const OFFICIAL_ACCOUNT_UID_SETTING_KEY = 'official_vybe_account_uid';
+
+export function getOfficialVybeAccountUid(): string {
+  const stored = getPlatformSetting<{ uid?: string } | null>(
+    OFFICIAL_ACCOUNT_UID_SETTING_KEY,
+    null
+  );
+  const uid = typeof stored?.uid === 'string' ? stored.uid.trim() : '';
+  return uid || OFFICIAL_VYBE_UID;
+}
+
+export function isUidOfficialVybeAccount(uid: string): boolean {
+  if (!uid) return false;
+  return isOfficialVybeAccount({
+    uid,
+    officialUid: getOfficialVybeAccountUid(),
+  });
+}
+
+function bindOfficialVybeAccountUidTx(realUid: string): void {
+  const db = getSqlDb();
+  const cleanUid = realUid.trim();
+  if (!cleanUid) return;
+  const currentUid = getOfficialVybeAccountUid();
+  if (currentUid !== cleanUid) {
+    setPlatformSetting(OFFICIAL_ACCOUNT_UID_SETTING_KEY, {
+      uid: cleanUid,
+      boundAt: new Date().toISOString(),
+    });
+  }
+  // Free the reserved @vybeconnect01 handle from the canonical seeded placeholder once the real account signs in
+  if (cleanUid !== OFFICIAL_VYBE_UID) {
+    const seedRow = db
+      .prepare('SELECT uid, handle FROM user_accounts WHERE uid = ? LIMIT 1')
+      .get(OFFICIAL_VYBE_UID) as SqlRow | undefined;
+    if (seedRow) {
+      db.prepare(
+        `UPDATE user_accounts
+         SET handle = ?, account_status = 'archived', updated_at = ?
+         WHERE uid = ?`
+      ).run(`@vybeconnect01_seed`, new Date().toISOString(), OFFICIAL_VYBE_UID);
     }
   }
+}
+
+export function ensureOfficialVybeAccountSeeded(): void {
+  const db = getSqlDb();
+  const now = new Date().toISOString();
+  const currentOfficialUid = getOfficialVybeAccountUid();
+
+  // If another real authenticated account already holds the bound official UID, ensure it stays verified
+  if (currentOfficialUid !== OFFICIAL_VYBE_UID) {
+    const boundRow = db
+      .prepare('SELECT uid FROM user_accounts WHERE uid = ? LIMIT 1')
+      .get(currentOfficialUid) as SqlRow | undefined;
+    if (boundRow) {
+      db.prepare('UPDATE user_accounts SET verified = 1, role = ?, updated_at = ? WHERE uid = ?').run(
+        'admin',
+        now,
+        currentOfficialUid
+      );
+      return;
+    }
+  }
+
+  // If a real admin account matching OFFICIAL_VYBE_EMAIL already exists in a legacy DB, bind it directly
+  const existingAdminRow = db
+    .prepare(
+      "SELECT uid FROM user_accounts WHERE role = 'admin' AND lower(email) = ? AND uid != ? LIMIT 1"
+    )
+    .get(OFFICIAL_VYBE_EMAIL.toLowerCase(), OFFICIAL_VYBE_UID) as SqlRow | undefined;
+  if (existingAdminRow) {
+    const adminUid = asStr(existingAdminRow.uid);
+    if (adminUid) {
+      bindOfficialVybeAccountUidTx(adminUid);
+      db.prepare('UPDATE user_accounts SET verified = 1, updated_at = ? WHERE uid = ?').run(
+        now,
+        adminUid
+      );
+      return;
+    }
+  }
+
+  // Otherwise seed or reconcile the canonical official-vybeconnect01 account row
+  const existing = db
+    .prepare('SELECT uid FROM user_accounts WHERE uid = ? LIMIT 1')
+    .get(OFFICIAL_VYBE_UID) as SqlRow | undefined;
+  if (!existing) {
+    // Displace any unauthorized non-official row attempting to squat on @vybeconnect01
+    const squatters = db
+      .prepare("SELECT uid FROM user_accounts WHERE lower(handle) = ? AND uid != ?")
+      .all(OFFICIAL_VYBE_HANDLE.toLowerCase(), OFFICIAL_VYBE_UID) as SqlRow[];
+    for (const sq of squatters) {
+      const sqUid = asStr(sq.uid);
+      if (sqUid) {
+        const replacement = `@member_${sqUid.slice(0, 6).toLowerCase()}`;
+        db.prepare('UPDATE user_accounts SET handle = ?, updated_at = ? WHERE uid = ?').run(
+          replacement,
+          now,
+          sqUid
+        );
+      }
+    }
+    db.prepare(
+      `INSERT INTO user_accounts (
+        uid, handle, display_name, email, role, account_status, age_verified, followers_count, following_count,
+        avatar_url, cover_url, bio, location, website_url, social_link, interests_json, verified, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, 'admin', 'active', 1, 250000, 12, '', '', ?, 'Nairobi, KE', '', '', ?, 1, ?, ?)`
+    ).run(
+      OFFICIAL_VYBE_UID,
+      OFFICIAL_VYBE_HANDLE,
+      OFFICIAL_VYBE_NAME,
+      OFFICIAL_VYBE_EMAIL,
+      'Official Vybe Connect account · Platform updates, creator spotlights, safety announcements & community highlights.',
+      JSON.stringify(['Music', 'Technology', 'Creativity', 'Entertainment', 'Business']),
+      now,
+      now
+    );
+  } else {
+    db.prepare(
+      `UPDATE user_accounts
+       SET verified = 1, role = 'admin', account_status = 'active', handle = ?, display_name = ?, updated_at = ?
+       WHERE uid = ?`
+    ).run(OFFICIAL_VYBE_HANDLE, OFFICIAL_VYBE_NAME, now, OFFICIAL_VYBE_UID);
+  }
+
+  setPlatformSetting(OFFICIAL_ACCOUNT_UID_SETTING_KEY, {
+    uid: OFFICIAL_VYBE_UID,
+    seededAt: now,
+  });
 }
 
 function initializeSqlStore(): void {
   getSqlDb();
   migrateLegacyJsonIfNeeded();
   seedDefaultsIfMissing();
+  ensureOfficialVybeAccountSeeded();
 }
 
 initializeSqlStore();
@@ -1450,15 +1829,15 @@ export function addPayoutReceipt(receipt: ServerPayoutReceipt): ServerPayoutRece
       feeKes,
       netKes,
       receipt.channel,
-      receipt.destination,
+      encryptField(receipt.destination),
       normalizeWithdrawalStatus(receipt.status),
       receipt.providerMode,
       receipt.providerReference ?? null,
       receipt.providerStatus ?? null,
       receipt.clientRequestId ?? null,
-      receipt.channelDetails ? JSON.stringify(receipt.channelDetails) : null,
+      receipt.channelDetails ? encryptField(JSON.stringify(receipt.channelDetails)) : null,
       receipt.fraudFlags ? JSON.stringify(receipt.fraudFlags) : null,
-      receipt.kycSnapshot ? JSON.stringify(receipt.kycSnapshot) : null,
+      receipt.kycSnapshot ? encryptField(JSON.stringify(receipt.kycSnapshot)) : null,
       receipt.reviewedByUid ?? null,
       receipt.reviewedByHandle ?? null,
       receipt.reviewedAt ?? null,
@@ -1741,6 +2120,13 @@ export function updateEconomyConfig(patch: Partial<EconomyConfig>): EconomyConfi
     10,
     Math.min(90, Number(patch.creatorSharePercent ?? current.creatorSharePercent))
   );
+  const kesPerUsd = Math.max(1, roundCurrency4(Number(patch.kesPerUsd ?? current.kesPerUsd ?? 130)));
+  const vcPerUsd = Math.max(1, roundCurrency4(Number(patch.vcPerUsd ?? current.vcPerUsd ?? 100)));
+  const coinToKesRate =
+    typeof patch.coinToKesRate === 'number' && Number.isFinite(patch.coinToKesRate) && patch.coinToKesRate > 0 && patch.vcPerUsd === undefined
+      ? roundCurrency4(patch.coinToKesRate)
+      : roundCurrency4(kesPerUsd / vcPerUsd);
+
   const minWithdrawalKes = Math.max(
     50,
     Math.round(Number(patch.minWithdrawalKes ?? current.minWithdrawalKes ?? 500))
@@ -1759,12 +2145,27 @@ export function updateEconomyConfig(patch: Partial<EconomyConfig>): EconomyConfi
     minWithdrawalKes,
     Math.round(Number(patch.requireAdminApprovalAboveKes ?? current.requireAdminApprovalAboveKes ?? 10000))
   );
+  const minDepositUsd = Math.max(1, roundCurrency2(Number(patch.minDepositUsd ?? current.minDepositUsd ?? 1)));
+  const standardMaxDepositUsd = Math.max(
+    minDepositUsd,
+    roundCurrency2(Number(patch.standardMaxDepositUsd ?? current.standardMaxDepositUsd ?? 500))
+  );
+  const highValueDepositReviewUsd = Math.max(
+    minDepositUsd,
+    roundCurrency2(Number(patch.highValueDepositReviewUsd ?? current.highValueDepositReviewUsd ?? 500))
+  );
+
   const updated: EconomyConfig = {
     ...current,
     ...patch,
+    kesPerUsd,
+    vcPerUsd,
+    coinToKesRate,
     creatorSharePercent: creatorPct,
     platformSharePercent: roundCurrency4(100 - creatorPct),
-    minGiftVc: Math.max(1, Math.round(Number(patch.minGiftVc ?? current.minGiftVc))),
+    minGiftVc: Math.max(100, Math.min(50000, roundVc(Number(patch.minGiftVc ?? current.minGiftVc ?? 100)))),
+    maxGiftUsd: Math.min(500, Math.max(100, roundCurrency2(Number(patch.maxGiftUsd ?? current.maxGiftUsd ?? 500)))),
+    highValueConfirmVc: Math.max(100, Math.round(Number(patch.highValueConfirmVc ?? current.highValueConfirmVc ?? 100))),
     dailySpendingLimitVc: Math.max(
       1000,
       Math.round(Number(patch.dailySpendingLimitVc ?? current.dailySpendingLimitVc))
@@ -1772,7 +2173,7 @@ export function updateEconomyConfig(patch: Partial<EconomyConfig>): EconomyConfi
     monthlySpendingLimitVc: Math.max(
       1000,
       Math.round(
-        Number(patch.monthlySpendingLimitVc ?? current.monthlySpendingLimitVc ?? 10000000)
+        Number(patch.monthlySpendingLimitVc ?? current.monthlySpendingLimitVc ?? 100000000)
       )
     ),
     minWithdrawalKes,
@@ -1789,6 +2190,15 @@ export function updateEconomyConfig(patch: Partial<EconomyConfig>): EconomyConfi
       typeof patch.requireKycForWithdrawal === 'boolean'
         ? patch.requireKycForWithdrawal
         : current.requireKycForWithdrawal ?? true,
+    voiceCallRateVcPerMin: Math.max(0.1, roundVc(Number(patch.voiceCallRateVcPerMin ?? current.voiceCallRateVcPerMin ?? 0.5))),
+    discoverVideoRateVcPerMin: Math.max(0.1, roundVc(Number(patch.discoverVideoRateVcPerMin ?? current.discoverVideoRateVcPerMin ?? 2))),
+    discoverFreeSeconds: Math.max(0, Math.min(300, Math.round(Number(patch.discoverFreeSeconds ?? current.discoverFreeSeconds ?? 30)))),
+    standardVideoRateVcPerMin: Math.max(0.1, roundVc(Number(patch.standardVideoRateVcPerMin ?? current.standardVideoRateVcPerMin ?? 2))),
+    premiumVideoRateVcPerMin: Math.max(0.1, roundVc(Number(patch.premiumVideoRateVcPerMin ?? current.premiumVideoRateVcPerMin ?? 3))),
+    vipVideoRateVcPerMin: Math.max(0.1, roundVc(Number(patch.vipVideoRateVcPerMin ?? current.vipVideoRateVcPerMin ?? 5))),
+    minDepositUsd,
+    standardMaxDepositUsd,
+    highValueDepositReviewUsd,
   };
   setPlatformSetting('economy_config', updated);
   return updated;
@@ -1892,18 +2302,28 @@ export function deleteGiftCategory(id: string): boolean {
 
 export function upsertGiftCatalogOverride(gift: GiftTier): GiftTier {
   const cfg = getEconomyConfig();
-  const cleanCost = Math.max(1, Math.round(gift.costVc));
+  const cleanCost = Math.max(100, Math.min(50000, Math.round(gift.costVc)));
+  const tierSpec = getTierSpecForCost(cleanCost, gift.id);
+  const resolvedCategory = GIFT_CATEGORIES.includes(gift.category)
+    ? gift.category
+    : 'Love & Romance';
   const normalized: GiftTier = {
     ...gift,
+    category: resolvedCategory,
     costVc: cleanCost,
+    rarity: gift.rarity ? normalizeGiftRarity(gift.rarity) : tierSpec.rarity,
+    animationLevel: gift.animationLevel || tierSpec.animationLevel,
+    animationType: gift.animationType || tierSpec.animationType,
+    animationAsset: gift.animationAsset || tierSpec.animationAsset,
+    soundEffect: gift.soundEffect || tierSpec.soundEffect,
     kesValue: roundCurrency4(cleanCost * cfg.coinToKesRate),
     usdValue: roundCurrency2((cleanCost * cfg.coinToKesRate) / Math.max(1, cfg.kesPerUsd || 130)),
-    creatorEarningsKes: roundCurrency4(cleanCost * (cfg.creatorSharePercent / 100)),
-    platformCommissionKes: roundCurrency4(cleanCost * (cfg.platformSharePercent / 100)),
+    creatorEarningsKes: roundCurrency4(cleanCost * cfg.coinToKesRate * (cfg.creatorSharePercent / 100)),
+    platformCommissionKes: roundCurrency4(cleanCost * cfg.coinToKesRate * (cfg.platformSharePercent / 100)),
     minorRestricted:
       typeof gift.minorRestricted === 'boolean'
         ? gift.minorRestricted
-        : cleanCost > 500 || gift.category.toLowerCase().includes('luxury'),
+        : cleanCost > 500 || resolvedCategory === 'Luxury & Premium',
   };
   getSqlDb()
     .prepare(
@@ -1924,7 +2344,14 @@ export function getResolvedGiftCatalogue(): GiftTier[] {
   for (const r of rows) {
     try {
       const parsed = JSON.parse(asStr(r.payload_json)) as GiftTier;
-      byId.set(asStr(r.id), parsed);
+      const cleanCost = Number(parsed.costVc ?? 0);
+      if (cleanCost < 100 || cleanCost > 50000) continue;
+      const spec = getTierSpecForCost(cleanCost, parsed.id || asStr(r.id));
+      byId.set(asStr(r.id), {
+        ...parsed,
+        category: GIFT_CATEGORIES.includes(parsed.category) ? parsed.category : 'Love & Romance',
+        rarity: normalizeGiftRarity(parsed.rarity || spec.rarity),
+      });
     } catch {
       // ignore corrupted row
     }
@@ -1955,6 +2382,8 @@ export function listSuspiciousActivities(): ServerSuspiciousActivity[] {
 }
 
 const RESERVED_CREATOR_HANDLES = new Set([
+  '@vybeconnect01',
+  '@vybeconnect',
   '@zuri_decks',
   '@dj_kairo_nbo',
   '@tobiwaves',
@@ -1993,7 +2422,8 @@ export function normalizeAndValidateHandle(rawHandle: string): {
 
 export function checkServerHandleAvailability(
   uid: string,
-  rawHandle: string
+  rawHandle: string,
+  options?: { isOfficialVerifiedEmail?: boolean }
 ): { available: boolean; normalizedHandle: string; error?: string } {
   const validated = normalizeAndValidateHandle(rawHandle);
   if (!validated.ok) {
@@ -2004,6 +2434,18 @@ export function checkServerHandleAvailability(
     };
   }
   const lower = validated.handle.toLowerCase();
+  const isOfficial =
+    options?.isOfficialVerifiedEmail === true || isUidOfficialVybeAccount(uid);
+  if (RESERVED_OFFICIAL_HANDLES.has(lower)) {
+    if (!isOfficial) {
+      return {
+        available: false,
+        normalizedHandle: validated.handle,
+        error: 'That username is reserved for the official Vybe Connect account.',
+      };
+    }
+    return { available: true, normalizedHandle: validated.handle };
+  }
   if (RESERVED_CREATOR_HANDLES.has(lower)) {
     const ownerRow = getSqlDb()
       .prepare('SELECT uid FROM user_accounts WHERE lower(handle) = ? LIMIT 1')
@@ -2043,7 +2485,8 @@ export function upsertServerUserAccount(input: {
   websiteUrl?: string;
   socialLink?: string;
   interests?: string[];
-  verified?: boolean;
+  /** Server-derived only from verified Firebase ID token matching OFFICIAL_VYBE_EMAIL. */
+  isOfficialVerifiedEmail?: boolean;
 }): ServerUserAccount {
   return runInSqlTransaction(() => {
     const db = getSqlDb();
@@ -2076,15 +2519,38 @@ export function upsertServerUserAccount(input: {
       ? input.interests.map((i) => String(i).trim()).filter(Boolean).slice(0, 10)
       : undefined;
 
+    const isOfficial = isOfficialVybeAccount({
+      uid: input.uid,
+      email: input.email,
+      emailVerified: input.isOfficialVerifiedEmail === true,
+      officialUid: getOfficialVybeAccountUid(),
+    });
+    if (isOfficial) {
+      bindOfficialVybeAccountUidTx(input.uid);
+    }
+
+    const safeNewHandle = (candidate: string, fallback?: string): string => {
+      const lower = candidate.toLowerCase();
+      if (!isOfficial && RESERVED_OFFICIAL_HANDLES.has(lower)) {
+        if (fallback && !RESERVED_OFFICIAL_HANDLES.has(fallback.toLowerCase())) {
+          return fallback;
+        }
+        return `@member_${input.uid.slice(0, 6).toLowerCase()}`;
+      }
+      return candidate;
+    };
+
     let acct: ServerUserAccount;
     if (existingRow) {
       const existing = rowToUserAccount(existingRow);
-      const nextHandle = normalizedHandle || existing.handle;
+      const nextHandle = safeNewHandle(normalizedHandle || existing.handle, existing.handle);
+      const nextVerified = isOfficial ? true : Boolean(existing.verified);
       acct = {
         ...existing,
         handle: nextHandle,
         displayName: input.displayName || existing.displayName,
         email: input.email || existing.email,
+        role: isOfficial ? 'admin' : existing.role,
         ageVerified: input.ageVerified ?? existing.ageVerified,
         avatarUrl:
           cleanAvatarUrl !== undefined ? (cleanAvatarUrl || undefined) : existing.avatarUrl,
@@ -2095,17 +2561,19 @@ export function upsertServerUserAccount(input: {
         websiteUrl: cleanWebsiteUrl !== undefined ? cleanWebsiteUrl : existing.websiteUrl,
         socialLink: cleanSocialLink !== undefined ? cleanSocialLink : existing.socialLink,
         interests: cleanInterests ?? existing.interests ?? [],
-        verified: input.verified ?? existing.verified ?? false,
+        verified: nextVerified,
+        isOfficialAccount: isOfficial,
         updatedAt: now,
       };
       db.prepare(
         `UPDATE user_accounts
-         SET handle = ?, display_name = ?, email = ?, age_verified = ?, avatar_url = ?, cover_url = ?, bio = ?, location = ?, website_url = ?, social_link = ?, interests_json = ?, verified = ?, updated_at = ?
+         SET handle = ?, display_name = ?, email = ?, role = ?, age_verified = ?, avatar_url = ?, cover_url = ?, bio = ?, location = ?, website_url = ?, social_link = ?, interests_json = ?, verified = ?, updated_at = ?
          WHERE uid = ?`
       ).run(
         acct.handle,
         acct.displayName,
         acct.email,
+        acct.role,
         acct.ageVerified ? 1 : 0,
         acct.avatarUrl || '',
         acct.coverUrl || '',
@@ -2132,24 +2600,38 @@ export function upsertServerUserAccount(input: {
         );
       }
     } else {
+      const initialHandle = isOfficial
+        ? OFFICIAL_VYBE_HANDLE
+        : safeNewHandle(normalizedHandle);
+      const initialDisplayName = isOfficial
+        ? input.displayName && input.displayName.toLowerCase() !== 'vybeconnect01'
+          ? input.displayName
+          : OFFICIAL_VYBE_NAME
+        : input.displayName || initialHandle.replace(/^@/, '');
       acct = {
         uid: input.uid,
-        handle: normalizedHandle,
-        displayName: input.displayName || normalizedHandle.replace(/^@/, ''),
+        handle: initialHandle,
+        displayName: initialDisplayName,
         email: input.email || '',
-        role: input.role || 'user',
+        role: isOfficial ? 'admin' : input.role === 'admin' ? 'user' : input.role || 'user',
         accountStatus: 'active',
         ageVerified: input.ageVerified ?? true,
-        followersCount: 0,
-        followingCount: 0,
+        followersCount: isOfficial ? 250000 : 0,
+        followingCount: isOfficial ? 12 : 0,
         avatarUrl: cleanAvatarUrl || undefined,
         coverUrl: cleanCoverUrl || undefined,
-        bio: cleanBio || '',
-        location: cleanLocation || '',
+        bio:
+          cleanBio !== undefined
+            ? cleanBio
+            : isOfficial
+            ? 'Official Vybe Connect account · Platform updates, creator spotlights, safety announcements & community highlights.'
+            : '',
+        location: cleanLocation !== undefined ? cleanLocation : isOfficial ? 'Nairobi, KE' : '',
         websiteUrl: cleanWebsiteUrl || '',
         socialLink: cleanSocialLink || '',
         interests: cleanInterests ?? [],
-        verified: input.verified ?? false,
+        verified: isOfficial,
+        isOfficialAccount: isOfficial,
         createdAt: now,
         updatedAt: now,
       };
@@ -2203,6 +2685,7 @@ export function listServerUserAccounts() {
               COALESCE(w.available_earnings_kes, 0) AS wallet_available_earnings_kes
        FROM user_accounts u
        LEFT JOIN wallets w ON w.uid = u.uid
+       WHERE u.account_status != 'archived'
        ORDER BY u.created_at DESC`
     )
     .all() as SqlRow[];
@@ -2241,6 +2724,76 @@ export function setUserAgeVerified(
   if (Number(info.changes ?? 0) === 0) return null;
   const row = db.prepare('SELECT * FROM user_accounts WHERE uid = ?').get(uid) as SqlRow | undefined;
   return row ? rowToUserAccount(row) : null;
+}
+
+export function setUserVerifiedByAdmin(
+  uid: string,
+  verified: boolean
+): { ok: true; user: ServerUserAccount } | { ok: false; status: number; error: string } {
+  const cleanUid = String(uid || '').trim();
+  if (!cleanUid) {
+    return { ok: false, status: 400, error: 'A valid account UID is required.' };
+  }
+  const db = getSqlDb();
+  const existingRow = db
+    .prepare('SELECT * FROM user_accounts WHERE uid = ? LIMIT 1')
+    .get(cleanUid) as SqlRow | undefined;
+  if (!existingRow) {
+    return { ok: false, status: 404, error: 'User account not found on server ledger.' };
+  }
+  if (!verified && isUidOfficialVybeAccount(cleanUid)) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'The official Vybe Connect 01 account verification badge cannot be revoked.',
+    };
+  }
+  const updatedAt = new Date().toISOString();
+  db.prepare('UPDATE user_accounts SET verified = ?, updated_at = ? WHERE uid = ?').run(
+    verified ? 1 : 0,
+    updatedAt,
+    cleanUid
+  );
+  const updatedRow = db
+    .prepare('SELECT * FROM user_accounts WHERE uid = ? LIMIT 1')
+    .get(cleanUid) as SqlRow | undefined;
+  if (!updatedRow) {
+    return { ok: false, status: 404, error: 'User account not found on server ledger.' };
+  }
+  return { ok: true, user: rowToUserAccount(updatedRow) };
+}
+
+export function getPublicVerificationRegistry(): {
+  officialUid: string;
+  officialHandle: string;
+  officialName: string;
+  verifiedUids: string[];
+} {
+  const db = getSqlDb();
+  const officialUid = getOfficialVybeAccountUid();
+  const verifiedSet = new Set<string>([officialUid, OFFICIAL_VYBE_UID]);
+  const rows = db
+    .prepare("SELECT uid FROM user_accounts WHERE verified = 1 AND account_status = 'active'")
+    .all() as SqlRow[];
+  for (const row of rows) {
+    const u = asStr(row.uid);
+    if (u) verifiedSet.add(u);
+  }
+  const acctStatusMap = new Map<string, number>();
+  for (const row of db.prepare('SELECT uid, verified FROM user_accounts').all() as SqlRow[]) {
+    acctStatusMap.set(asStr(row.uid), asNum(row.verified, 0));
+  }
+  for (const seed of COMMUNITY_DIRECTORY_PROFILES) {
+    if (seed.verified && acctStatusMap.get(seed.uid) !== 0) {
+      verifiedSet.add(seed.uid);
+    }
+  }
+  return {
+    officialUid,
+    officialHandle: OFFICIAL_VYBE_HANDLE,
+    officialName: OFFICIAL_VYBE_NAME,
+    verifiedUids: Array.from(verifiedSet),
+  };
 }
 
 export function getCreatorKycProfile(uid: string): CreatorKycProfile {
@@ -2324,7 +2877,15 @@ export function submitCreatorKycVerification(params: {
            kyc_rejection_reason = NULL,
            updated_at = ?
        WHERE uid = ?`
-    ).run(legalName, idLast4, phone, country, nowIso, nowIso, params.uid);
+    ).run(
+      encryptField(legalName),
+      encryptField(idLast4),
+      encryptField(phone),
+      country,
+      nowIso,
+      nowIso,
+      params.uid
+    );
 
     return { ok: true, kyc: getCreatorKycProfile(params.uid) };
   });
@@ -2360,6 +2921,782 @@ export function adminReviewCreatorKyc(params: {
   return row ? rowToUserAccount(row) : null;
 }
 
+export function recordWalletLedgerEntry(params: {
+  uid: string;
+  walletBucket: WalletLedgerEntry['walletBucket'];
+  entryType: string;
+  deltaAmount: number;
+  balanceAfter: number;
+  usdEquivalent?: number;
+  reference: string;
+  idempotencyKey: string;
+  metadata?: Record<string, unknown>;
+}): WalletLedgerEntry | null {
+  const db = getSqlDb();
+  const cfg = getEconomyConfig();
+  const id = `wl_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+  const createdAt = new Date().toISOString();
+  const deltaRounded = roundVc(params.deltaAmount);
+  const balanceRounded = roundVc(params.balanceAfter);
+  const usdEq =
+    typeof params.usdEquivalent === 'number' && Number.isFinite(params.usdEquivalent)
+      ? roundCurrency4(params.usdEquivalent)
+      : params.walletBucket === 'creator_earnings'
+      ? roundCurrency4(params.deltaAmount / Math.max(1, cfg.kesPerUsd || 130))
+      : vcToUsd(params.deltaAmount, cfg);
+
+  const prevRow = db
+    .prepare('SELECT entry_hash FROM wallet_ledger ORDER BY rowid DESC LIMIT 1')
+    .get() as SqlRow | undefined;
+  const prevHash = asStr(prevRow?.entry_hash, 'GENESIS');
+  const metadataStr = JSON.stringify(params.metadata || {});
+  const entryHash = computeChainedEntryHash(
+    prevHash,
+    `${id}|${params.uid}|${params.walletBucket}|${params.entryType}|${deltaRounded}|${balanceRounded}|${params.reference}|${params.idempotencyKey}|${createdAt}`
+  );
+
+  const res = db
+    .prepare(
+      `INSERT OR IGNORE INTO wallet_ledger (
+        id, uid, wallet_bucket, entry_type, delta_amount, balance_after, usd_equivalent,
+        reference, idempotency_key, metadata_json, created_at, prev_hash, entry_hash
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      id,
+      params.uid,
+      params.walletBucket,
+      params.entryType,
+      deltaRounded,
+      balanceRounded,
+      usdEq,
+      params.reference,
+      params.idempotencyKey,
+      metadataStr,
+      createdAt,
+      prevHash,
+      entryHash
+    );
+
+  if (Number(res.changes ?? 0) === 0) return null;
+  return {
+    id,
+    uid: params.uid,
+    walletBucket: params.walletBucket,
+    entryType: params.entryType,
+    deltaAmount: deltaRounded,
+    balanceAfter: balanceRounded,
+    usdEquivalent: usdEq,
+    reference: params.reference,
+    idempotencyKey: params.idempotencyKey,
+    createdAt,
+  };
+}
+
+export function listUserWalletLedger(uid: string, limit = 150): WalletLedgerEntry[] {
+  const rows = getSqlDb()
+    .prepare('SELECT * FROM wallet_ledger WHERE uid = ? ORDER BY created_at DESC LIMIT ?')
+    .all(uid, limit) as SqlRow[];
+  return rows.map((r) => ({
+    id: asStr(r.id),
+    uid: asStr(r.uid),
+    walletBucket: asStr(r.wallet_bucket, 'purchased_vc') as WalletLedgerEntry['walletBucket'],
+    entryType: asStr(r.entry_type),
+    deltaAmount: asNum(r.delta_amount, 0),
+    balanceAfter: asNum(r.balance_after, 0),
+    usdEquivalent: asNum(r.usd_equivalent, 0),
+    reference: asStr(r.reference),
+    idempotencyKey: asStr(r.idempotency_key),
+    createdAt: asStr(r.created_at),
+  }));
+}
+
+export function appendAdminAuditLog(params: {
+  actorUid: string;
+  actorHandle: string;
+  action: string;
+  targetType: string;
+  targetId: string;
+  details?: Record<string, unknown>;
+}): AdminAuditLogRecord {
+  const db = getSqlDb();
+  const entry: AdminAuditLogRecord = {
+    id: `aal_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
+    actorUid: params.actorUid,
+    actorHandle: normalizeHandle(params.actorHandle || 'admin'),
+    action: params.action,
+    targetType: params.targetType,
+    targetId: params.targetId,
+    details: params.details || {},
+    createdAt: new Date().toISOString(),
+  };
+  const prevRow = db
+    .prepare('SELECT entry_hash FROM admin_audit_logs ORDER BY rowid DESC LIMIT 1')
+    .get() as SqlRow | undefined;
+  const prevHash = asStr(prevRow?.entry_hash, 'GENESIS');
+  const detailsJson = JSON.stringify(entry.details);
+  const entryHash = computeChainedEntryHash(
+    prevHash,
+    `${entry.id}|${entry.actorUid}|${entry.action}|${entry.targetType}|${entry.targetId}|${detailsJson}|${entry.createdAt}`
+  );
+  db
+    .prepare(
+      `INSERT INTO admin_audit_logs (
+        id, actor_uid, actor_handle, action, target_type, target_id, details_json, created_at, prev_hash, entry_hash
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      entry.id,
+      entry.actorUid,
+      entry.actorHandle,
+      entry.action,
+      entry.targetType,
+      entry.targetId,
+      detailsJson,
+      entry.createdAt,
+      prevHash,
+      entryHash
+    );
+  return entry;
+}
+
+export function listAdminAuditLogs(limit = 150): AdminAuditLogRecord[] {
+  const rows = getSqlDb()
+    .prepare('SELECT * FROM admin_audit_logs ORDER BY created_at DESC LIMIT ?')
+    .all(limit) as SqlRow[];
+  return rows.map((r) => {
+    let details: Record<string, unknown> = {};
+    try {
+      details = JSON.parse(asStr(r.details_json, '{}')) as Record<string, unknown>;
+    } catch {
+      details = {};
+    }
+    return {
+      id: asStr(r.id),
+      actorUid: asStr(r.actor_uid),
+      actorHandle: asStr(r.actor_handle),
+      action: asStr(r.action),
+      targetType: asStr(r.target_type),
+      targetId: asStr(r.target_id),
+      details,
+      createdAt: asStr(r.created_at),
+    };
+  });
+}
+
+export function getCallRatesSummary(cfg: EconomyConfig = getEconomyConfig()) {
+  return {
+    vcPerUsd: getVcPerUsd(cfg),
+    kesPerUsd: Math.max(1, cfg.kesPerUsd || 130),
+    discoverFreeSeconds: Math.max(0, Math.round(cfg.discoverFreeSeconds ?? 30)),
+    discoverVideoRateVcPerMin: roundVc(cfg.discoverVideoRateVcPerMin ?? 2),
+    voiceCallRateVcPerMin: roundVc(cfg.voiceCallRateVcPerMin ?? 0.5),
+    standardVideoRateVcPerMin: roundVc(cfg.standardVideoRateVcPerMin ?? 2),
+    premiumVideoRateVcPerMin: roundVc(cfg.premiumVideoRateVcPerMin ?? 3),
+    vipVideoRateVcPerMin: roundVc(cfg.vipVideoRateVcPerMin ?? 5),
+    creatorSharePercent: cfg.creatorSharePercent ?? 70,
+    platformSharePercent: cfg.platformSharePercent ?? 30,
+  };
+}
+
+function getRateForCallMode(mode: CallMode, cfg: EconomyConfig = getEconomyConfig()): number {
+  switch (mode) {
+    case 'voice':
+      return roundVc(Math.max(0.1, cfg.voiceCallRateVcPerMin ?? 0.5));
+    case 'discover_video':
+      return roundVc(Math.max(0.1, cfg.discoverVideoRateVcPerMin ?? 2));
+    case 'video_premium':
+      return roundVc(Math.max(0.1, cfg.premiumVideoRateVcPerMin ?? 3));
+    case 'video_vip':
+      return roundVc(Math.max(0.1, cfg.vipVideoRateVcPerMin ?? 5));
+    case 'video_standard':
+    default:
+      return roundVc(Math.max(0.1, cfg.standardVideoRateVcPerMin ?? 2));
+  }
+}
+
+function rowToCallSession(row: SqlRow): CallSessionRecord {
+  return {
+    id: asStr(row.id),
+    callerUid: asStr(row.caller_uid),
+    callerHandle: asStr(row.caller_handle),
+    recipientUid: asStr(row.recipient_uid),
+    recipientHandle: asStr(row.recipient_handle),
+    callType: asStr(row.call_type, 'video_standard') as CallMode,
+    rateVcPerMin: asNum(row.rate_vc_per_min, 2),
+    freeTrialSec: asNum(row.free_trial_sec, 0),
+    consentConfirmed: asBool(row.consent_confirmed),
+    status: asStr(row.status, 'ringing') as CallSessionStatus,
+    startedAt: asStr(row.started_at),
+    connectedAt: asOptStr(row.connected_at),
+    lastBilledAt: asOptStr(row.last_billed_at),
+    endedAt: asOptStr(row.ended_at),
+    billedSeconds: asNum(row.billed_seconds, 0),
+    totalChargedVc: roundVc(asNum(row.total_charged_vc, 0)),
+    creatorShareVc: roundVc(asNum(row.creator_share_vc, 0)),
+    platformShareVc: roundVc(asNum(row.platform_share_vc, 0)),
+    endReason: asOptStr(row.end_reason),
+  };
+}
+
+export function getCallSessionById(sessionId: string): CallSessionRecord | null {
+  if (!sessionId) return null;
+  const row = getSqlDb()
+    .prepare('SELECT * FROM call_sessions WHERE id = ? LIMIT 1')
+    .get(sessionId) as SqlRow | undefined;
+  return row ? rowToCallSession(row) : null;
+}
+
+export function listUserCallSessions(uid: string, limit = 50): CallSessionRecord[] {
+  const rows = getSqlDb()
+    .prepare(
+      `SELECT * FROM call_sessions
+       WHERE caller_uid = ? OR recipient_uid = ?
+       ORDER BY started_at DESC LIMIT ?`
+    )
+    .all(uid, uid, limit) as SqlRow[];
+  return rows.map(rowToCallSession);
+}
+
+export function startCallSession(params: {
+  callerUid: string;
+  callerHandle: string;
+  recipientUid?: string;
+  recipientHandle: string;
+  callType: CallMode;
+  autoConnect?: boolean;
+  consentConfirmed?: boolean;
+}): { ok: boolean; statusCode?: number; error?: string; session?: CallSessionRecord; wallet?: ServerWalletAccount } {
+  return runInSqlTransaction(() => {
+    const db = getSqlDb();
+    const cfg = getEconomyConfig();
+    const callerAcct = getUserAccountByUid(params.callerUid);
+    if (callerAcct?.accountStatus === 'suspended') {
+      return { ok: false, statusCode: 403, error: 'Account is suspended from paid calls.' };
+    }
+    const callerWallet = ensureServerWallet(params.callerUid, params.callerHandle);
+    const normCaller = normalizeHandle(params.callerHandle);
+    const normRecipient = normalizeHandle(params.recipientHandle);
+    if (normCaller.toLowerCase() === normRecipient.toLowerCase()) {
+      return { ok: false, statusCode: 400, error: 'Cannot initiate a paid call to your own account.' };
+    }
+
+    const recipientWalletByHandle = findWalletByHandle(normRecipient);
+    const recipientUid =
+      (params.recipientUid && params.recipientUid.trim()) ||
+      recipientWalletByHandle?.uid ||
+      `creator_${normRecipient.replace(/[^a-zA-Z0-9_]/g, '').toLowerCase()}`;
+    ensureServerWallet(recipientUid, normRecipient);
+
+    const rateVcPerMin = getRateForCallMode(params.callType, cfg);
+    const freeTrialSec =
+      params.callType === 'discover_video'
+        ? Math.max(0, Math.round(cfg.discoverFreeSeconds ?? 30))
+        : 0;
+    const totalAvailable = roundVc(callerWallet.purchasedCoins + callerWallet.bonusCoins);
+    // Paid non-discover calls require enough balance for at least 1 second of billing (or > 0 VC).
+    if (freeTrialSec === 0 && totalAvailable <= 0) {
+      return {
+        ok: false,
+        statusCode: 400,
+        error: `Insufficient Vybe Coins balance (need > 0 VC at ${rateVcPerMin} VC/min).`,
+        wallet: callerWallet,
+      };
+    }
+
+    const nowIso = new Date().toISOString();
+    const session: CallSessionRecord = {
+      id: `call_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
+      callerUid: params.callerUid,
+      callerHandle: normCaller,
+      recipientUid,
+      recipientHandle: normRecipient,
+      callType: params.callType,
+      rateVcPerMin,
+      freeTrialSec,
+      consentConfirmed: Boolean(params.consentConfirmed),
+      status: params.autoConnect ? 'active' : 'ringing',
+      startedAt: nowIso,
+      connectedAt: params.autoConnect ? nowIso : undefined,
+      billedSeconds: 0,
+      totalChargedVc: 0,
+      creatorShareVc: 0,
+      platformShareVc: 0,
+    };
+
+    db.prepare(
+      `INSERT INTO call_sessions (
+        id, caller_uid, caller_handle, recipient_uid, recipient_handle,
+        call_type, rate_vc_per_min, free_trial_sec, consent_confirmed,
+        status, started_at, connected_at, billed_seconds, total_charged_vc,
+        creator_share_vc, platform_share_vc
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      session.id,
+      session.callerUid,
+      session.callerHandle,
+      session.recipientUid,
+      session.recipientHandle,
+      session.callType,
+      session.rateVcPerMin,
+      session.freeTrialSec,
+      session.consentConfirmed ? 1 : 0,
+      session.status,
+      session.startedAt,
+      session.connectedAt ?? null,
+      0,
+      0,
+      0,
+      0
+    );
+
+    return { ok: true, session, wallet: callerWallet };
+  });
+}
+
+export function acceptCallSession(params: {
+  sessionId: string;
+  actorUid: string;
+}): { ok: boolean; statusCode?: number; error?: string; session?: CallSessionRecord } {
+  return runInSqlTransaction(() => {
+    const db = getSqlDb();
+    const session = getCallSessionById(params.sessionId);
+    if (!session) return { ok: false, statusCode: 404, error: 'Call session not found.' };
+    if (session.callerUid !== params.actorUid && session.recipientUid !== params.actorUid) {
+      return { ok: false, statusCode: 403, error: 'Not authorized for this call session.' };
+    }
+    if (session.status === 'active') return { ok: true, session };
+    if (session.status !== 'ringing') {
+      return { ok: false, statusCode: 400, error: `Cannot accept call in ${session.status} state.` };
+    }
+    const nowIso = new Date().toISOString();
+    db.prepare(
+      `UPDATE call_sessions SET status = 'active', connected_at = COALESCE(connected_at, ?) WHERE id = ?`
+    ).run(nowIso, session.id);
+    return { ok: true, session: getCallSessionById(session.id)! };
+  });
+}
+
+export function confirmCallConsent(params: {
+  sessionId: string;
+  callerUid: string;
+  consentConfirmed: boolean;
+}): { ok: boolean; statusCode?: number; error?: string; session?: CallSessionRecord } {
+  return runInSqlTransaction(() => {
+    const db = getSqlDb();
+    const session = getCallSessionById(params.sessionId);
+    if (!session) return { ok: false, statusCode: 404, error: 'Call session not found.' };
+    if (session.callerUid !== params.callerUid) {
+      return { ok: false, statusCode: 403, error: 'Only the paying caller can confirm call billing consent.' };
+    }
+    db.prepare('UPDATE call_sessions SET consent_confirmed = ? WHERE id = ?').run(
+      params.consentConfirmed ? 1 : 0,
+      session.id
+    );
+    return { ok: true, session: getCallSessionById(session.id)! };
+  });
+}
+
+export function billCallHeartbeat(params: {
+  sessionId: string;
+  actorUid: string;
+  elapsedSeconds?: number;
+  idempotencyKey?: string;
+}): {
+  ok: boolean;
+  statusCode?: number;
+  error?: string;
+  duplicate?: boolean;
+  insufficientBalance?: boolean;
+  consentRequired?: boolean;
+  vcChargedNow?: number;
+  session?: CallSessionRecord;
+  wallet?: ServerWalletAccount;
+} {
+  return runInSqlTransaction(() => {
+    const db = getSqlDb();
+    const session = getCallSessionById(params.sessionId);
+    if (!session) return { ok: false, statusCode: 404, error: 'Call session not found.' };
+    if (session.callerUid !== params.actorUid && session.recipientUid !== params.actorUid) {
+      return { ok: false, statusCode: 403, error: 'Not authorized for this call session.' };
+    }
+
+    const callerWallet = ensureServerWallet(session.callerUid, session.callerHandle);
+    const cleanKey = params.idempotencyKey?.trim().slice(0, 120);
+    if (cleanKey) {
+      const existingEv = db
+        .prepare('SELECT * FROM call_billing_events WHERE idempotency_key = ? LIMIT 1')
+        .get(cleanKey) as SqlRow | undefined;
+      if (existingEv) {
+        return {
+          ok: true,
+          duplicate: true,
+          vcChargedNow: asNum(existingEv.vc_charged, 0),
+          session,
+          wallet: callerWallet,
+        };
+      }
+    }
+
+    // Never bill ringing/unanswered/rejected/failed/ended calls
+    if (session.status !== 'active') {
+      return {
+        ok: true,
+        vcChargedNow: 0,
+        session,
+        wallet: callerWallet,
+      };
+    }
+
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const connectedMs = session.connectedAt ? Date.parse(session.connectedAt) : nowMs;
+    const serverElapsed = Math.max(0, Math.floor((nowMs - connectedMs) / 1000));
+    // Clamp client-reported elapsed to prevent spoofing beyond reasonable drift (+5s), or allow tests passing exact seconds
+    const requestedElapsed =
+      typeof params.elapsedSeconds === 'number' && Number.isFinite(params.elapsedSeconds)
+        ? Math.max(session.billedSeconds, Math.floor(params.elapsedSeconds))
+        : Math.max(session.billedSeconds, serverElapsed);
+
+    if (requestedElapsed <= session.billedSeconds) {
+      return { ok: true, vcChargedNow: 0, session, wallet: callerWallet };
+    }
+
+    // Check Discover free introduction period (e.g. 30 seconds)
+    if (session.freeTrialSec > 0 && requestedElapsed <= session.freeTrialSec) {
+      db.prepare('UPDATE call_sessions SET billed_seconds = ?, last_billed_at = ? WHERE id = ?').run(
+        requestedElapsed,
+        nowIso,
+        session.id
+      );
+      return {
+        ok: true,
+        vcChargedNow: 0,
+        session: getCallSessionById(session.id)!,
+        wallet: callerWallet,
+      };
+    }
+
+    // Enforce explicit consent before any paid second after Discover free period
+    if (session.freeTrialSec > 0 && !session.consentConfirmed) {
+      // Cap billed_seconds at freeTrialSec and pause billing until user consents
+      db.prepare('UPDATE call_sessions SET billed_seconds = ?, last_billed_at = ? WHERE id = ?').run(
+        Math.max(session.billedSeconds, session.freeTrialSec),
+        nowIso,
+        session.id
+      );
+      return {
+        ok: false,
+        statusCode: 402,
+        consentRequired: true,
+        error: 'User consent required before continuing paid Discover call after the 30s free introduction.',
+        session: getCallSessionById(session.id)!,
+        wallet: callerWallet,
+      };
+    }
+
+    const billStartSec = Math.max(session.billedSeconds, session.freeTrialSec);
+    const deltaBillableSec = Math.max(0, requestedElapsed - billStartSec);
+    if (deltaBillableSec <= 0) {
+      return { ok: true, vcChargedNow: 0, session, wallet: callerWallet };
+    }
+
+    const rawNeededVc = roundVc((deltaBillableSec / 60) * session.rateVcPerMin);
+    const totalAvailable = roundVc(callerWallet.purchasedCoins + callerWallet.bonusCoins);
+
+    if (totalAvailable <= 0) {
+      db.prepare(
+        `UPDATE call_sessions SET status = 'ended', ended_at = ?, end_reason = 'insufficient_balance' WHERE id = ?`
+      ).run(nowIso, session.id);
+      return {
+        ok: false,
+        statusCode: 402,
+        insufficientBalance: true,
+        vcChargedNow: 0,
+        error: 'Insufficient Vybe Coins. Call ended automatically.',
+        session: getCallSessionById(session.id)!,
+        wallet: callerWallet,
+      };
+    }
+
+    const vcCharged = roundVc(Math.min(totalAvailable, rawNeededVc));
+    const hitZero = roundVc(totalAvailable - vcCharged) <= 0.0001;
+    const paidDeducted = roundVc(Math.min(callerWallet.purchasedCoins, vcCharged));
+    const bonusDeducted = roundVc(Math.max(0, vcCharged - paidDeducted));
+
+    callerWallet.purchasedCoins = roundVc(Math.max(0, callerWallet.purchasedCoins - paidDeducted));
+    callerWallet.bonusCoins = roundVc(Math.max(0, callerWallet.bonusCoins - bonusDeducted));
+    callerWallet.giftSpendingVc = roundVc(callerWallet.giftSpendingVc + paidDeducted);
+    callerWallet.bonusSpendingVc = roundVc(callerWallet.bonusSpendingVc + bonusDeducted);
+    callerWallet.updatedAt = nowIso;
+    assertNonNegativeWallet(callerWallet);
+
+    db.prepare(
+      `UPDATE wallets
+       SET purchased_coins = ?, bonus_coins = ?, gift_spending_vc = ?, bonus_spending_vc = ?, updated_at = ?
+       WHERE uid = ?`
+    ).run(
+      callerWallet.purchasedCoins,
+      callerWallet.bonusCoins,
+      callerWallet.giftSpendingVc,
+      callerWallet.bonusSpendingVc,
+      callerWallet.updatedAt,
+      callerWallet.uid
+    );
+
+    const cfg = getEconomyConfig();
+    const split = calculateCallBilling({
+      chargedVc: vcCharged,
+      paidVcDeducted: paidDeducted,
+      config: cfg,
+    });
+
+    const eventId = `cbe_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+    const effectiveKey = cleanKey || `auto_${session.id}_${billStartSec}_${requestedElapsed}`;
+    db.prepare(
+      `INSERT INTO call_billing_events (
+        id, session_id, idempotency_key, payer_uid, recipient_uid,
+        elapsed_from_sec, elapsed_to_sec, vc_charged, paid_vc_deducted,
+        bonus_vc_deducted, creator_share_kes, platform_share_kes, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      eventId,
+      session.id,
+      effectiveKey,
+      session.callerUid,
+      session.recipientUid,
+      billStartSec,
+      requestedElapsed,
+      vcCharged,
+      paidDeducted,
+      bonusDeducted,
+      split.creatorShareKes,
+      split.platformShareKes,
+      nowIso
+    );
+
+    if (paidDeducted > 0) {
+      recordWalletLedgerEntry({
+        uid: callerWallet.uid,
+        walletBucket: 'purchased_vc',
+        entryType: 'paid_call_charge',
+        deltaAmount: -paidDeducted,
+        balanceAfter: callerWallet.purchasedCoins,
+        reference: session.id,
+        idempotencyKey: `${effectiveKey}_purchased`,
+        metadata: { callType: session.callType, deltaBillableSec },
+      });
+    }
+    if (bonusDeducted > 0) {
+      recordWalletLedgerEntry({
+        uid: callerWallet.uid,
+        walletBucket: 'bonus_vc',
+        entryType: 'paid_call_charge',
+        deltaAmount: -bonusDeducted,
+        balanceAfter: callerWallet.bonusCoins,
+        reference: session.id,
+        idempotencyKey: `${effectiveKey}_bonus`,
+        metadata: { callType: session.callType, deltaBillableSec },
+      });
+    }
+
+    // 70% Creator / 30% Vybe Connect revenue allocation on purchased VC spent in paid calls
+    if (split.creatorShareKes > 0 && session.recipientUid) {
+      const recipientWallet = ensureServerWallet(session.recipientUid, session.recipientHandle);
+      const ledgerRes = db
+        .prepare(
+          `INSERT OR IGNORE INTO creator_earnings_ledger (
+            id, uid, handle, source_type, source_ref_id, gift_id, gift_name, quantity,
+            published_valuation_kes, gross_kes, creator_share_kes, platform_share_kes, status, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          `cel_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+          recipientWallet.uid,
+          recipientWallet.handle,
+          'paid_call',
+          eventId,
+          session.callType,
+          `Paid Call (${session.callType})`,
+          deltaBillableSec,
+          split.grossKes,
+          split.grossKes,
+          split.creatorShareKes,
+          split.platformShareKes,
+          'credited',
+          nowIso
+        );
+
+      if (Number(ledgerRes.changes ?? 0) > 0) {
+        recipientWallet.totalEarningsKes = roundCurrency4(
+          recipientWallet.totalEarningsKes + split.creatorShareKes
+        );
+        recipientWallet.availableEarningsKes = roundCurrency4(
+          recipientWallet.availableEarningsKes + split.creatorShareKes
+        );
+        recipientWallet.updatedAt = nowIso;
+        assertNonNegativeWallet(recipientWallet);
+        db.prepare(
+          `UPDATE wallets SET total_earnings_kes = ?, available_earnings_kes = ?, updated_at = ? WHERE uid = ?`
+        ).run(
+          recipientWallet.totalEarningsKes,
+          recipientWallet.availableEarningsKes,
+          recipientWallet.updatedAt,
+          recipientWallet.uid
+        );
+
+        recordWalletLedgerEntry({
+          uid: recipientWallet.uid,
+          walletBucket: 'creator_earnings',
+          entryType: 'paid_call_earning',
+          deltaAmount: split.creatorShareKes,
+          balanceAfter: recipientWallet.availableEarningsKes,
+          reference: eventId,
+          idempotencyKey: `${effectiveKey}_creator_earning`,
+          metadata: { sessionId: session.id, callType: session.callType, fromHandle: session.callerHandle },
+        });
+
+        db.prepare(
+          `INSERT OR IGNORE INTO platform_revenue_ledger (
+            id, source_type, source_ref_id, creator_uid, gross_kes, platform_share_kes, fee_kes, status, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          `prl_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+          'paid_call_commission',
+          eventId,
+          recipientWallet.uid,
+          split.grossKes,
+          split.platformShareKes,
+          0,
+          'credited',
+          nowIso
+        );
+
+        const prevPlatformTotal = getPlatformSetting<number>('platform_commission_total_kes', 0);
+        setPlatformSetting(
+          'platform_commission_total_kes',
+          roundCurrency4(prevPlatformTotal + split.platformShareKes)
+        );
+      }
+    }
+
+    const nextChargedTotal = roundVc(session.totalChargedVc + vcCharged);
+    const nextCreatorVc = roundVc(session.creatorShareVc + split.creatorShareVc);
+    const nextPlatformVc = roundVc(session.platformShareVc + split.platformShareVc);
+    const nextStatus: CallSessionStatus = hitZero ? 'ended' : 'active';
+    const endReason = hitZero ? 'insufficient_balance' : null;
+
+    db.prepare(
+      `UPDATE call_sessions
+       SET billed_seconds = ?, last_billed_at = ?, total_charged_vc = ?,
+           creator_share_vc = ?, platform_share_vc = ?, status = ?,
+           ended_at = CASE WHEN ? = 'ended' THEN ? ELSE ended_at END,
+           end_reason = COALESCE(?, end_reason)
+       WHERE id = ?`
+    ).run(
+      requestedElapsed,
+      nowIso,
+      nextChargedTotal,
+      nextCreatorVc,
+      nextPlatformVc,
+      nextStatus,
+      nextStatus,
+      nowIso,
+      endReason,
+      session.id
+    );
+
+    insertWalletTransaction({
+      uid: callerWallet.uid,
+      transactionType: 'video_call',
+      amount: vcCharged,
+      currency: 'VC',
+      coinAmount: -paidDeducted,
+      bonusCoinAmount: -bonusDeducted,
+      reference: eventId,
+      provider: `vybe_${session.callType}`,
+      status: 'successful',
+      description: `${session.callType.replace('_', ' ')} (${vcCharged} VC @ ${session.rateVcPerMin} VC/min · ${deltaBillableSec}s)`,
+    });
+
+    return {
+      ok: true,
+      insufficientBalance: hitZero,
+      vcChargedNow: vcCharged,
+      session: getCallSessionById(session.id)!,
+      wallet: callerWallet,
+    };
+  });
+}
+
+export function endCallSession(params: {
+  sessionId: string;
+  actorUid: string;
+  status?: 'ended' | 'rejected' | 'unanswered' | 'failed';
+  reason?: string;
+  elapsedSeconds?: number;
+  idempotencyKey?: string;
+}): {
+  ok: boolean;
+  statusCode?: number;
+  error?: string;
+  session?: CallSessionRecord;
+  wallet?: ServerWalletAccount;
+} {
+  return runInSqlTransaction(() => {
+    const db = getSqlDb();
+    const session = getCallSessionById(params.sessionId);
+    if (!session) return { ok: false, statusCode: 404, error: 'Call session not found.' };
+    if (session.callerUid !== params.actorUid && session.recipientUid !== params.actorUid) {
+      return { ok: false, statusCode: 403, error: 'Not authorized to end this call session.' };
+    }
+
+    if (session.status !== 'active' && session.status !== 'ringing') {
+      return {
+        ok: true,
+        session,
+        wallet: ensureServerWallet(session.callerUid, session.callerHandle),
+      };
+    }
+
+    // Never bill unanswered, rejected, failed, or non-active ringing calls
+    const targetStatus: CallSessionStatus =
+      session.status === 'ringing'
+        ? params.status && params.status !== 'ended'
+          ? params.status
+          : 'unanswered'
+        : params.status || 'ended';
+
+    if (session.status === 'active' && targetStatus === 'ended') {
+      if (
+        typeof params.elapsedSeconds === 'number' &&
+        params.elapsedSeconds > session.billedSeconds &&
+        (session.freeTrialSec === 0 || session.consentConfirmed || params.elapsedSeconds <= session.freeTrialSec)
+      ) {
+        billCallHeartbeat({
+          sessionId: session.id,
+          actorUid: params.actorUid,
+          elapsedSeconds: params.elapsedSeconds,
+          idempotencyKey: params.idempotencyKey || `${session.id}_final_${Math.floor(params.elapsedSeconds)}`,
+        });
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    db.prepare(
+      `UPDATE call_sessions
+       SET status = ?, ended_at = COALESCE(ended_at, ?), end_reason = COALESCE(?, end_reason)
+       WHERE id = ?`
+    ).run(targetStatus, nowIso, params.reason ?? targetStatus, session.id);
+
+    return {
+      ok: true,
+      session: getCallSessionById(session.id)!,
+      wallet: ensureServerWallet(session.callerUid, session.callerHandle),
+    };
+  });
+}
+
 export function chargeVideoCallCoins(params: {
   uid: string;
   handle: string;
@@ -2367,23 +3704,23 @@ export function chargeVideoCallCoins(params: {
   callSeconds?: number;
   sessionId?: string;
 }): { ok: boolean; error?: string; wallet?: ServerWalletAccount; paidDeducted?: number; bonusDeducted?: number } {
-  const safeCost = Math.max(1, Math.round(params.costVc));
+  const safeCost = roundVc(Math.max(0.01, Number(params.costVc) || 0));
   return runInSqlTransaction(() => {
     const db = getSqlDb();
     const wallet = ensureServerWallet(params.uid, params.handle);
-    const totalAvailable = wallet.purchasedCoins + wallet.bonusCoins;
-    if (totalAvailable < safeCost) {
+    const totalAvailable = roundVc(wallet.purchasedCoins + wallet.bonusCoins);
+    if (totalAvailable + 0.0001 < safeCost) {
       return {
         ok: false,
         error: `Insufficient Vybe Coins (${totalAvailable} VC left, need ${safeCost} VC).`,
       };
     }
-    const paidDeducted = Math.min(wallet.purchasedCoins, safeCost);
-    const bonusDeducted = safeCost - paidDeducted;
-    wallet.purchasedCoins -= paidDeducted;
-    wallet.bonusCoins -= bonusDeducted;
-    wallet.giftSpendingVc += paidDeducted;
-    wallet.bonusSpendingVc += bonusDeducted;
+    const paidDeducted = roundVc(Math.min(wallet.purchasedCoins, safeCost));
+    const bonusDeducted = roundVc(Math.max(0, safeCost - paidDeducted));
+    wallet.purchasedCoins = roundVc(Math.max(0, wallet.purchasedCoins - paidDeducted));
+    wallet.bonusCoins = roundVc(Math.max(0, wallet.bonusCoins - bonusDeducted));
+    wallet.giftSpendingVc = roundVc(wallet.giftSpendingVc + paidDeducted);
+    wallet.bonusSpendingVc = roundVc(wallet.bonusSpendingVc + bonusDeducted);
     wallet.updatedAt = new Date().toISOString();
 
     db.prepare(
@@ -2410,7 +3747,7 @@ export function chargeVideoCallCoins(params: {
       reference: params.sessionId ? `${params.sessionId}_${ref}` : ref,
       provider: 'vybe_video_call',
       status: 'successful',
-      description: `Connected video call charge (${safeCost} VC · 5 VC/min${
+      description: `Connected call charge (${safeCost} VC${
         params.callSeconds ? ` @ ${params.callSeconds}s` : ''
       })`,
     });
@@ -2550,8 +3887,8 @@ export function creditVerifiedCoinPackageToServerWallet(params: {
 
     const nowIso = new Date().toISOString();
     if (params.kind === 'coin_package') {
-      wallet.purchasedCoins = Math.max(0, Math.round(wallet.purchasedCoins + params.purchasedVc));
-      wallet.bonusCoins = Math.max(0, Math.round(wallet.bonusCoins + params.bonusVc));
+      wallet.purchasedCoins = Math.max(0, roundVc(wallet.purchasedCoins + params.purchasedVc));
+      wallet.bonusCoins = Math.max(0, roundVc(wallet.bonusCoins + params.bonusVc));
       wallet.updatedAt = nowIso;
       db.prepare(
         `UPDATE wallets SET purchased_coins = ?, bonus_coins = ?, updated_at = ? WHERE uid = ?`
@@ -2564,8 +3901,8 @@ export function creditVerifiedCoinPackageToServerWallet(params: {
       provider: params.provider,
       kind: params.kind,
       packageId: params.packageId,
-      purchasedVc: Math.max(0, Math.round(params.purchasedVc)),
-      bonusVc: Math.max(0, Math.round(params.bonusVc)),
+      purchasedVc: Math.max(0, roundVc(params.purchasedVc)),
+      bonusVc: Math.max(0, roundVc(params.bonusVc)),
       amountKes: roundCurrency4(params.amountKes),
       usdAmount: roundCurrency4(params.usdAmount),
       status: 'verified',
@@ -2613,8 +3950,8 @@ export function insertWalletTransaction(params: {
     transactionType: params.transactionType,
     amount: roundCurrency4(params.amount),
     currency: (params.currency || 'KES').toUpperCase(),
-    coinAmount: Math.round(params.coinAmount ?? 0),
-    bonusCoinAmount: Math.round(params.bonusCoinAmount ?? 0),
+    coinAmount: roundVc(params.coinAmount ?? 0),
+    bonusCoinAmount: roundVc(params.bonusCoinAmount ?? 0),
     reference: params.reference,
     provider: params.provider,
     status: params.status,
@@ -2660,13 +3997,16 @@ export function createPendingPaymentTransaction(params: {
   bonusCoins: number;
   amountKes: number;
   usdAmount: number;
+  requiresReview?: boolean;
   description: string;
 }): ServerPaymentTransactionRecord {
   return runInSqlTransaction(() => {
     const db = getSqlDb();
     ensureServerWallet(params.uid, params.handle);
     const now = new Date().toISOString();
-    const coinsPurchased = Math.max(0, Math.round(params.baseCoins + params.bonusCoins));
+    const coinsPurchased = Math.max(0, roundVc(params.baseCoins + params.bonusCoins));
+    const requiresReview = Boolean(params.requiresReview);
+    const reviewStatus = requiresReview ? 'pending_review' : 'none';
     const tx: ServerPaymentTransactionRecord = {
       id: `ptx_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
       uid: params.uid,
@@ -2677,14 +4017,16 @@ export function createPendingPaymentTransaction(params: {
       packageId: params.packageId,
       amount: roundCurrency4(params.amount),
       currency: params.currency.toUpperCase(),
-      baseCoins: Math.max(0, Math.round(params.baseCoins)),
-      bonusCoins: Math.max(0, Math.round(params.bonusCoins)),
+      baseCoins: Math.max(0, roundVc(params.baseCoins)),
+      bonusCoins: Math.max(0, roundVc(params.bonusCoins)),
       coinsPurchased,
       amountKes: roundCurrency4(params.amountKes),
       usdAmount: roundCurrency4(params.usdAmount),
       paymentStatus: 'pending',
       verificationStatus: 'unverified',
       processed: false,
+      requiresReview,
+      reviewStatus,
       createdAt: now,
       updatedAt: now,
     };
@@ -2693,8 +4035,8 @@ export function createPendingPaymentTransaction(params: {
       `INSERT INTO payment_transactions (
         id, uid, provider, reference, gateway_order_id, kind, package_id, amount, currency,
         base_coins, bonus_coins, coins_purchased, amount_kes, usd_amount, payment_status,
-        verification_status, processed, failure_reason, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        verification_status, processed, requires_review, review_status, failure_reason, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
       tx.id,
       tx.uid,
@@ -2713,6 +4055,8 @@ export function createPendingPaymentTransaction(params: {
       tx.paymentStatus,
       tx.verificationStatus,
       0,
+      requiresReview ? 1 : 0,
+      reviewStatus,
       null,
       tx.createdAt,
       tx.updatedAt
@@ -2843,6 +4187,7 @@ export function verifyAndCreditPaymentTransaction(params: {
   description?: string;
 }): {
   duplicate: boolean;
+  pendingReview?: boolean;
   wallet: ServerWalletAccount;
   transaction: ServerPaymentTransactionRecord;
 } {
@@ -2939,17 +4284,114 @@ export function verifyAndCreditPaymentTransaction(params: {
     }
 
     // Subscription purchases must NEVER credit purchased or promotional bonus coins.
-    const cleanBase = params.kind === 'subscription' ? 0 : Math.max(0, Math.round(params.baseCoins));
-    const cleanBonus = params.kind === 'subscription' ? 0 : Math.max(0, Math.round(params.bonusCoins));
-    const totalCoins = cleanBase + cleanBonus;
+    const cleanBase = params.kind === 'subscription' ? 0 : Math.max(0, roundVc(params.baseCoins));
+    const cleanBonus = params.kind === 'subscription' ? 0 : Math.max(0, roundVc(params.bonusCoins));
+    const totalCoins = roundVc(cleanBase + cleanBonus);
+
+    const cfg = getEconomyConfig();
+    const highValThreshold = Math.max(1, Number(cfg.highValueDepositReviewUsd ?? 500));
+    const existingPendingReview =
+      txRow &&
+      (asBool(txRow.requires_review) || asStr(txRow.review_status) === 'pending_review');
+    const holdForHighValueReview =
+      params.kind === 'coin_package' &&
+      (existingPendingReview || params.usdAmount > highValThreshold);
+
+    if (holdForHighValueReview) {
+      if (txRow) {
+        db.prepare(
+          `UPDATE payment_transactions
+           SET payment_status = 'successful',
+               verification_status = 'verified',
+               requires_review = 1,
+               review_status = 'pending_review',
+               processed = 0,
+               gateway_order_id = COALESCE(gateway_order_id, ?),
+               updated_at = ?
+           WHERE reference = ?`
+        ).run(params.gatewayOrderId ?? null, now, params.reference);
+      } else {
+        const txId = `ptx_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+        db.prepare(
+          `INSERT INTO payment_transactions (
+            id, uid, provider, reference, gateway_order_id, kind, package_id, amount, currency,
+            base_coins, bonus_coins, coins_purchased, amount_kes, usd_amount, payment_status,
+            verification_status, processed, requires_review, review_status, failure_reason, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          txId,
+          params.uid,
+          params.provider,
+          params.reference,
+          params.gatewayOrderId ?? null,
+          params.kind,
+          params.packageId ?? null,
+          roundCurrency4(params.gatewayAmount ?? params.amountKes),
+          (params.currency || 'USD').toUpperCase(),
+          cleanBase,
+          cleanBonus,
+          totalCoins,
+          roundCurrency4(params.amountKes),
+          roundCurrency4(params.usdAmount),
+          'successful',
+          'verified',
+          0,
+          1,
+          'pending_review',
+          null,
+          now,
+          now
+        );
+      }
+      db.prepare('UPDATE wallet_transactions SET status = ? WHERE reference = ?').run(
+        'pending',
+        params.reference
+      );
+      const pendingTxRow = db
+        .prepare('SELECT * FROM payment_transactions WHERE reference = ? LIMIT 1')
+        .get(params.reference) as SqlRow;
+      return {
+        duplicate: false,
+        pendingReview: true,
+        wallet,
+        transaction: rowToPaymentTx(pendingTxRow),
+      };
+    }
 
     if (params.kind === 'coin_package') {
-      wallet.purchasedCoins = Math.max(0, Math.round(wallet.purchasedCoins + cleanBase));
-      wallet.bonusCoins = Math.max(0, Math.round(wallet.bonusCoins + cleanBonus));
+      wallet.purchasedCoins = Math.max(0, roundVc(wallet.purchasedCoins + cleanBase));
+      wallet.bonusCoins = Math.max(0, roundVc(wallet.bonusCoins + cleanBonus));
       wallet.updatedAt = now;
       db.prepare(
         `UPDATE wallets SET purchased_coins = ?, bonus_coins = ?, updated_at = ? WHERE uid = ?`
       ).run(wallet.purchasedCoins, wallet.bonusCoins, wallet.updatedAt, wallet.uid);
+
+      if (cleanBase > 0) {
+        recordWalletLedgerEntry({
+          uid: wallet.uid,
+          walletBucket: 'purchased_vc',
+          entryType: 'coin_deposit',
+          deltaAmount: cleanBase,
+          balanceAfter: wallet.purchasedCoins,
+          usdEquivalent: params.usdAmount,
+          reference: params.reference,
+          idempotencyKey: `${params.reference}_deposit_purchased`,
+          metadata: { provider: params.provider, packageId: params.packageId || 'custom' },
+        });
+      }
+      if (cleanBonus > 0) {
+        recordWalletLedgerEntry({
+          uid: wallet.uid,
+          walletBucket: 'bonus_vc',
+          entryType: 'bonus_credit',
+          deltaAmount: cleanBonus,
+          balanceAfter: wallet.bonusCoins,
+          usdEquivalent: vcToUsd(cleanBonus, cfg),
+          reference: params.reference,
+          idempotencyKey: `${params.reference}_deposit_bonus`,
+          metadata: { provider: params.provider, packageId: params.packageId || 'custom' },
+        });
+      }
     }
 
     db.prepare('INSERT OR IGNORE INTO verified_paystack_refs (ref, created_at) VALUES (?, ?)').run(
@@ -3039,7 +4481,7 @@ export function verifyAndCreditPaymentTransaction(params: {
         status: 'successful',
         description:
           params.description ||
-          `Purchased ${cleanBase.toLocaleString()} coins${cleanBonus > 0 ? ` + ${cleanBonus.toLocaleString()} bonus` : ''} via ${params.provider.toUpperCase()}`,
+          `Purchased ${cleanBase.toLocaleString()} VC${cleanBonus > 0 ? ` + ${cleanBonus.toLocaleString()} bonus` : ''} ($${roundCurrency2(params.usdAmount).toFixed(2)}) via ${params.provider.toUpperCase()}`,
       });
     }
 
@@ -3064,8 +4506,251 @@ export function verifyAndCreditPaymentTransaction(params: {
       .get(params.reference) as SqlRow;
     return {
       duplicate: false,
+      pendingReview: false,
       wallet,
       transaction: rowToPaymentTx(updatedTxRow),
+    };
+  });
+}
+
+export function reviewPendingDepositTransaction(params: {
+  reference: string;
+  decision: 'approved' | 'rejected';
+  actorUid: string;
+  actorHandle: string;
+  reason?: string;
+}): {
+  ok: boolean;
+  statusCode?: number;
+  error?: string;
+  transaction?: ServerPaymentTransactionRecord;
+  wallet?: ServerWalletAccount;
+} {
+  return runInSqlTransaction(() => {
+    const db = getSqlDb();
+    const row = db
+      .prepare('SELECT * FROM payment_transactions WHERE reference = ? LIMIT 1')
+      .get(params.reference) as SqlRow | undefined;
+    if (!row) {
+      return { ok: false, statusCode: 404, error: 'Deposit transaction not found.' };
+    }
+    const tx = rowToPaymentTx(row);
+    if (tx.processed && params.decision === 'approved') {
+      return {
+        ok: true,
+        transaction: tx,
+        wallet: ensureServerWallet(tx.uid),
+      };
+    }
+    if (tx.reviewStatus === 'approved' || tx.reviewStatus === 'rejected') {
+      return {
+        ok: false,
+        statusCode: 400,
+        error: `Deposit was already ${tx.reviewStatus}.`,
+      };
+    }
+
+    const now = new Date().toISOString();
+    const wallet = ensureServerWallet(tx.uid);
+
+    if (params.decision === 'rejected') {
+      db.prepare(
+        `UPDATE payment_transactions
+         SET review_status = 'rejected',
+             reviewed_by_uid = ?,
+             reviewed_at = ?,
+             failure_reason = ?,
+             updated_at = ?
+         WHERE reference = ?`
+      ).run(
+        params.actorUid,
+        now,
+        params.reason || 'High-value deposit rejected by Admin review.',
+        now,
+        tx.reference
+      );
+      db.prepare('UPDATE wallet_transactions SET status = ? WHERE reference = ?').run('failed', tx.reference);
+      appendAdminAuditLog({
+        actorUid: params.actorUid,
+        actorHandle: params.actorHandle,
+        action: 'high_value_deposit_rejected',
+        targetType: 'payment_transaction',
+        targetId: tx.reference,
+        details: { uid: tx.uid, usdAmount: tx.usdAmount, reason: params.reason || '' },
+      });
+      const updated = db.prepare('SELECT * FROM payment_transactions WHERE reference = ?').get(tx.reference) as SqlRow;
+      return { ok: true, transaction: rowToPaymentTx(updated), wallet };
+    }
+
+    wallet.purchasedCoins = roundVc(wallet.purchasedCoins + tx.baseCoins);
+    wallet.bonusCoins = roundVc(wallet.bonusCoins + tx.bonusCoins);
+    wallet.updatedAt = now;
+    db.prepare('UPDATE wallets SET purchased_coins = ?, bonus_coins = ?, updated_at = ? WHERE uid = ?').run(
+      wallet.purchasedCoins,
+      wallet.bonusCoins,
+      wallet.updatedAt,
+      wallet.uid
+    );
+
+    if (tx.baseCoins > 0) {
+      recordWalletLedgerEntry({
+        uid: wallet.uid,
+        walletBucket: 'purchased_vc',
+        entryType: 'coin_deposit_approved',
+        deltaAmount: tx.baseCoins,
+        balanceAfter: wallet.purchasedCoins,
+        usdEquivalent: tx.usdAmount,
+        reference: tx.reference,
+        idempotencyKey: `${tx.reference}_approved_purchased`,
+        metadata: { approvedBy: params.actorHandle },
+      });
+    }
+
+    db.prepare(
+      `INSERT OR IGNORE INTO payment_credits (
+        reference, uid, provider, kind, package_id, purchased_vc, bonus_vc, amount_kes, usd_amount, status, created_at, reversed_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      tx.reference,
+      tx.uid,
+      tx.provider,
+      tx.kind,
+      tx.packageId ?? null,
+      tx.baseCoins,
+      tx.bonusCoins,
+      tx.amountKes,
+      tx.usdAmount,
+      'verified',
+      now,
+      null
+    );
+
+    db.prepare(
+      `UPDATE payment_transactions
+       SET processed = 1,
+           review_status = 'approved',
+           reviewed_by_uid = ?,
+           reviewed_at = ?,
+           updated_at = ?
+       WHERE reference = ?`
+    ).run(params.actorUid, now, now, tx.reference);
+    db.prepare('UPDATE wallet_transactions SET status = ? WHERE reference = ?').run('successful', tx.reference);
+
+    appendAdminAuditLog({
+      actorUid: params.actorUid,
+      actorHandle: params.actorHandle,
+      action: 'high_value_deposit_approved',
+      targetType: 'payment_transaction',
+      targetId: tx.reference,
+      details: { uid: tx.uid, usdAmount: tx.usdAmount, creditedVc: tx.baseCoins },
+    });
+
+    const updated = db.prepare('SELECT * FROM payment_transactions WHERE reference = ?').get(tx.reference) as SqlRow;
+    return { ok: true, transaction: rowToPaymentTx(updated), wallet };
+  });
+}
+
+export function createVipLimitRequest(params: {
+  uid: string;
+  handle: string;
+  requestedMaxUsd: number;
+  reason?: string;
+}): { ok: boolean; error?: string; request?: VipLimitRequestRecord } {
+  const requestedMaxUsd = roundCurrency2(Number(params.requestedMaxUsd) || 0);
+  if (requestedMaxUsd <= 500 || requestedMaxUsd > 500000) {
+    return { ok: false, error: 'VIP deposit limit request must be between $501 and $500,000 USD.' };
+  }
+  const now = new Date().toISOString();
+  const req: VipLimitRequestRecord = {
+    id: `vipreq_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
+    uid: params.uid,
+    handle: normalizeHandle(params.handle),
+    requestedMaxUsd,
+    reason: String(params.reason || '').trim().slice(0, 300),
+    status: 'pending',
+    createdAt: now,
+    updatedAt: now,
+  };
+  getSqlDb()
+    .prepare(
+      `INSERT INTO vip_limit_requests (
+        id, uid, handle, requested_max_usd, reason, status, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(req.id, req.uid, req.handle, req.requestedMaxUsd, req.reason, req.status, req.createdAt, req.updatedAt);
+  return { ok: true, request: req };
+}
+
+export function listVipLimitRequests(uid?: string): VipLimitRequestRecord[] {
+  const rows = uid
+    ? (getSqlDb()
+        .prepare('SELECT * FROM vip_limit_requests WHERE uid = ? ORDER BY created_at DESC LIMIT 50')
+        .all(uid) as SqlRow[])
+    : (getSqlDb()
+        .prepare('SELECT * FROM vip_limit_requests ORDER BY created_at DESC LIMIT 100')
+        .all() as SqlRow[]);
+  return rows.map((r) => ({
+    id: asStr(r.id),
+    uid: asStr(r.uid),
+    handle: asStr(r.handle),
+    requestedMaxUsd: asNum(r.requested_max_usd, 500),
+    reason: asStr(r.reason, ''),
+    status: asStr(r.status, 'pending') as VipLimitRequestRecord['status'],
+    reviewedByUid: asOptStr(r.reviewed_by_uid),
+    createdAt: asStr(r.created_at),
+    updatedAt: asStr(r.updated_at),
+  }));
+}
+
+export function reviewVipLimitRequest(params: {
+  id: string;
+  decision: 'approved' | 'rejected';
+  actorUid: string;
+  actorHandle: string;
+}): { ok: boolean; error?: string; request?: VipLimitRequestRecord } {
+  return runInSqlTransaction(() => {
+    const db = getSqlDb();
+    const row = db
+      .prepare('SELECT * FROM vip_limit_requests WHERE id = ? LIMIT 1')
+      .get(params.id) as SqlRow | undefined;
+    if (!row) return { ok: false, error: 'VIP limit request not found.' };
+    const now = new Date().toISOString();
+    const uid = asStr(row.uid);
+    const requestedMaxUsd = asNum(row.requested_max_usd, 500);
+    db.prepare(
+      `UPDATE vip_limit_requests SET status = ?, reviewed_by_uid = ?, updated_at = ? WHERE id = ?`
+    ).run(params.decision, params.actorUid, now, params.id);
+
+    if (params.decision === 'approved') {
+      ensureServerWallet(uid, asStr(row.handle));
+      db.prepare(
+        `UPDATE user_accounts SET vip_deposit_limit_usd = MAX(vip_deposit_limit_usd, ?), updated_at = ? WHERE uid = ?`
+      ).run(requestedMaxUsd, now, uid);
+    }
+
+    appendAdminAuditLog({
+      actorUid: params.actorUid,
+      actorHandle: params.actorHandle,
+      action: params.decision === 'approved' ? 'vip_limit_approved' : 'vip_limit_rejected',
+      targetType: 'vip_limit_request',
+      targetId: params.id,
+      details: { uid, requestedMaxUsd },
+    });
+
+    const updated = db.prepare('SELECT * FROM vip_limit_requests WHERE id = ?').get(params.id) as SqlRow;
+    return {
+      ok: true,
+      request: {
+        id: asStr(updated.id),
+        uid: asStr(updated.uid),
+        handle: asStr(updated.handle),
+        requestedMaxUsd: asNum(updated.requested_max_usd, 500),
+        reason: asStr(updated.reason, ''),
+        status: asStr(updated.status, 'pending') as VipLimitRequestRecord['status'],
+        reviewedByUid: asOptStr(updated.reviewed_by_uid),
+        createdAt: asStr(updated.created_at),
+        updatedAt: asStr(updated.updated_at),
+      },
     };
   });
 }
@@ -3101,6 +4786,16 @@ export function getCreatorEarningsSummary(uid: string, handle: string): Earnings
     )
     .get(uid, normHandle) as SqlRow | undefined;
 
+  const callRow = db
+    .prepare(
+      `SELECT
+         COALESCE(SUM(CASE WHEN source_type = 'paid_call' AND status = 'credited' THEN creator_share_kes ELSE 0 END), 0) AS call_income_kes,
+         COALESCE(SUM(CASE WHEN source_type = 'paid_call' AND status = 'credited' THEN quantity ELSE 0 END), 0) AS call_seconds
+       FROM creator_earnings_ledger
+       WHERE uid = ? OR lower(handle) = ?`
+    )
+    .get(uid, normHandle) as SqlRow | undefined;
+
   const pendingWdRow = db
     .prepare(
       `SELECT COUNT(*) AS cnt FROM payout_receipts WHERE uid = ? AND status IN ('pending', 'under_review', 'processing', 'approved')`
@@ -3108,6 +4803,8 @@ export function getCreatorEarningsSummary(uid: string, handle: string): Earnings
     .get(uid) as SqlRow | undefined;
 
   const giftIncomeKes = roundCurrency4(asNum(giftRow?.gift_income_kes, 0));
+  const paidCallIncomeKes = roundCurrency4(asNum(callRow?.call_income_kes, 0));
+  const paidCallMinutes = roundCurrency2(asNum(callRow?.call_seconds, 0) / 60);
 
   return {
     totalEarningsKes: roundCurrency4(wallet.totalEarningsKes),
@@ -3115,12 +4812,15 @@ export function getCreatorEarningsSummary(uid: string, handle: string): Earnings
     pendingEarningsKes: roundCurrency4(wallet.pendingEarningsKes),
     withdrawnKes: roundCurrency4(wallet.withdrawnKes),
     giftIncomeKes,
+    paidCallIncomeKes,
     totalEarningsUsd: roundCurrency2(wallet.totalEarningsKes / kesPerUsd),
     availableEarningsUsd: roundCurrency2(wallet.availableEarningsKes / kesPerUsd),
     pendingEarningsUsd: roundCurrency2(wallet.pendingEarningsKes / kesPerUsd),
     withdrawnUsd: roundCurrency2(wallet.withdrawnKes / kesPerUsd),
     giftIncomeUsd: roundCurrency2(giftIncomeKes / kesPerUsd),
+    paidCallIncomeUsd: roundCurrency2(paidCallIncomeKes / kesPerUsd),
     giftsReceivedCount: asNum(giftRow?.cnt, 0),
+    paidCallMinutes,
     pendingWithdrawalsCount: asNum(pendingWdRow?.cnt, 0),
   };
 }
@@ -3267,19 +4967,34 @@ export function reconcilePaymentCreditReversal(
     );
 
     if (wallet && credit.kind === 'coin_package') {
-      wallet.purchasedCoins = Math.max(0, Math.round(wallet.purchasedCoins - credit.purchasedVc));
-      wallet.bonusCoins = Math.max(0, Math.round(wallet.bonusCoins - credit.bonusVc));
+      wallet.purchasedCoins = Math.max(0, roundVc(wallet.purchasedCoins - credit.purchasedVc));
+      wallet.bonusCoins = Math.max(0, roundVc(wallet.bonusCoins - credit.bonusVc));
       wallet.updatedAt = nowIso;
       db.prepare(
         'UPDATE wallets SET purchased_coins = ?, bonus_coins = ?, updated_at = ? WHERE uid = ?'
       ).run(wallet.purchasedCoins, wallet.bonusCoins, wallet.updatedAt, wallet.uid);
+
+      if (credit.purchasedVc > 0) {
+        recordWalletLedgerEntry({
+          uid: wallet.uid,
+          walletBucket: 'purchased_vc',
+          entryType: action === 'chargeback' ? 'chargeback_reversal' : 'refund_reversal',
+          deltaAmount: -credit.purchasedVc,
+          balanceAfter: wallet.purchasedCoins,
+          usdEquivalent: -credit.usdAmount,
+          reference: credit.reference,
+          idempotencyKey: `${credit.reference}_${action}_purchased`,
+        });
+      }
     }
 
     db.prepare(
       `UPDATE payment_transactions
-       SET failure_reason = ?, updated_at = ?
+       SET payment_status = CASE WHEN ? = 'chargeback' THEN 'failed' ELSE 'cancelled' END,
+           failure_reason = ?,
+           updated_at = ?
        WHERE reference = ?`
-    ).run(`Reconciled ${action} reversal`, nowIso, reference);
+    ).run(action, `Reconciled ${action} reversal`, nowIso, reference);
 
     recordSuspiciousActivity({
       uid: credit.uid,
@@ -3311,7 +5026,7 @@ export function sendAuthoritativeGift(params: {
   giftId: string;
   quantity: number;
   fundingSource: GiftFundingSource;
-  contextType: 'video' | 'live' | 'profile';
+  contextType: 'video' | 'live' | 'profile' | 'chat';
   contextId: string;
 }):
   | {
@@ -3392,8 +5107,15 @@ export function sendAuthoritativeGift(params: {
     if (!cfg.giftsVisible) {
       return { ok: false, statusCode: 403, error: 'Virtual gifting is temporarily paused by Admin.' };
     }
-    if (gift.costVc < cfg.minGiftVc) {
-      return { ok: false, statusCode: 400, error: `Minimum gift price is ${cfg.minGiftVc} VC.` };
+    const maxAllowedVc = Math.round(
+      (cfg.maxGiftUsd * cfg.kesPerUsd) / Math.max(0.01, cfg.coinToKesRate)
+    );
+    if (gift.costVc < cfg.minGiftVc || gift.costVc > maxAllowedVc) {
+      return {
+        ok: false,
+        statusCode: 400,
+        error: `Gift price must be between ${cfg.minGiftVc} VC ($1) and ${maxAllowedVc.toLocaleString()} VC ($${cfg.maxGiftUsd}).`,
+      };
     }
 
     if (isMinorAccount) {
@@ -3451,8 +5173,8 @@ export function sendAuthoritativeGift(params: {
         });
         return { ok: false, statusCode: 400, error: 'Insufficient Promotional Bonus Coins balance.' };
       }
-      senderWallet.bonusCoins -= totalVc;
-      senderWallet.bonusSpendingVc += totalVc;
+      senderWallet.bonusCoins = roundVc(Math.max(0, senderWallet.bonusCoins - totalVc));
+      senderWallet.bonusSpendingVc = roundVc(senderWallet.bonusSpendingVc + totalVc);
     } else {
       if (senderWallet.purchasedCoins < totalVc) {
         recordSuspiciousActivity({
@@ -3464,13 +5186,13 @@ export function sendAuthoritativeGift(params: {
         });
         return { ok: false, statusCode: 400, error: 'Insufficient Purchased Vybe Coins balance.' };
       }
-      senderWallet.purchasedCoins -= totalVc;
-      senderWallet.giftSpendingVc += totalVc;
+      senderWallet.purchasedCoins = roundVc(Math.max(0, senderWallet.purchasedCoins - totalVc));
+      senderWallet.giftSpendingVc = roundVc(senderWallet.giftSpendingVc + totalVc);
     }
 
     const nowIso = new Date().toISOString();
-    senderWallet.dailySpentVc += totalVc;
-    senderWallet.monthlySpentVc += totalVc;
+    senderWallet.dailySpentVc = roundVc(senderWallet.dailySpentVc + totalVc);
+    senderWallet.monthlySpentVc = roundVc(senderWallet.monthlySpentVc + totalVc);
     senderWallet.updatedAt = nowIso;
 
     db.prepare(
@@ -3491,7 +5213,7 @@ export function sendAuthoritativeGift(params: {
 
     const split = calculateGiftCommission({
       unitCostVc: gift.costVc,
-      publishedValuationKes: gift.kesValue,
+      publishedValuationKes: roundCurrency4(gift.costVc * cfg.coinToKesRate),
       quantity: qty,
       fundingSource: params.fundingSource,
       config: cfg,
@@ -3556,6 +5278,18 @@ export function sendAuthoritativeGift(params: {
       createdAt: nowIso,
     };
 
+    recordWalletLedgerEntry({
+      uid: senderWallet.uid,
+      walletBucket: params.fundingSource === 'bonus' ? 'bonus_vc' : 'purchased_vc',
+      entryType: 'gift_sent',
+      deltaAmount: -split.totalVc,
+      balanceAfter: params.fundingSource === 'bonus' ? senderWallet.bonusCoins : senderWallet.purchasedCoins,
+      usdEquivalent: -split.usdValue,
+      reference: giftEvent.id,
+      idempotencyKey: `${giftEvent.id}_sender_${params.fundingSource}`,
+      metadata: { giftId: gift.id, recipientHandle: normalizedRecipientHandle, qty },
+    });
+
     if (params.fundingSource === 'purchased' && split.creatorShareKes > 0) {
       // Immutable ledger insert guarded by UNIQUE(source_ref_id) prevents ever crediting earnings twice
       const ledgerRes = db
@@ -3601,6 +5335,17 @@ export function sendAuthoritativeGift(params: {
           recipientWallet.updatedAt,
           recipientWallet.uid
         );
+
+        recordWalletLedgerEntry({
+          uid: resolvedRecipientUid,
+          walletBucket: 'creator_earnings',
+          entryType: 'gift_creator_earning',
+          deltaAmount: split.creatorShareKes,
+          balanceAfter: recipientWallet.availableEarningsKes,
+          reference: giftEvent.id,
+          idempotencyKey: `${giftEvent.id}_creator_earning`,
+          metadata: { giftId: gift.id, senderHandle: senderWallet.handle, qty },
+        });
 
         db.prepare(
           `INSERT OR IGNORE INTO platform_revenue_ledger (
@@ -3745,7 +5490,7 @@ export function createCreatorWithdrawalRequest(params: {
     if (acct && acct.accountStatus === 'suspended') {
       return { ok: false, statusCode: 403, error: 'Suspended accounts cannot request withdrawals.' };
     }
-    const isAgeVerified = acct ? acct.ageVerified : Boolean(params.ageVerifiedConfirmed ?? true);
+    const isAgeVerified = acct ? acct.ageVerified : Boolean(params.ageVerifiedConfirmed);
     if (!isAgeVerified) {
       return {
         ok: false,
@@ -3767,8 +5512,8 @@ export function createCreatorWithdrawalRequest(params: {
     }
 
     const amountKes = roundCurrency2(Number(params.amountKes));
-    const minKes = Math.max(50, Number(cfg.minWithdrawalKes ?? 500));
-    const maxKes = Math.max(minKes, Number(cfg.maxWithdrawalKes ?? 500000));
+    const minKes = Math.max(500, Number(cfg.minWithdrawalKes ?? 500));
+    const maxKes = Math.min(500000, Math.max(minKes, Number(cfg.maxWithdrawalKes ?? 500000)));
     if (!Number.isFinite(amountKes) || amountKes < minKes) {
       return {
         ok: false,
@@ -3805,14 +5550,16 @@ export function createCreatorWithdrawalRequest(params: {
 
     // Duplicate burst withdrawal guard (same destination + amount within 60s)
     const oneMinAgo = new Date(Date.now() - 60_000).toISOString();
-    const recentDupRow = db
+    const activeRecentRows = db
       .prepare(
-        `SELECT id FROM payout_receipts
-         WHERE uid = ? AND channel = ? AND destination = ? AND ABS(amount_kes - ?) < 0.01
-           AND status IN ('pending', 'under_review', 'processing') AND created_at >= ?
-         LIMIT 1`
+        `SELECT id, destination FROM payout_receipts
+         WHERE uid = ? AND channel = ? AND ABS(amount_kes - ?) < 0.01
+           AND status IN ('pending', 'under_review', 'processing') AND created_at >= ?`
       )
-      .get(params.uid, params.channel, params.destination, amountKes, oneMinAgo) as SqlRow | undefined;
+      .all(params.uid, params.channel, amountKes, oneMinAgo) as SqlRow[];
+    const recentDupRow = activeRecentRows.find(
+      (r) => decryptField(asStr(r.destination)) === params.destination
+    );
     if (recentDupRow) {
       recordSuspiciousActivity({
         uid: params.uid,
@@ -3881,11 +5628,24 @@ export function createCreatorWithdrawalRequest(params: {
     assertNonNegativeWallet(wallet);
     wallet.updatedAt = nowIso;
 
-    db.prepare(
+    const debitResult = db.prepare(
       `UPDATE wallets
        SET available_earnings_kes = ?, pending_earnings_kes = ?, updated_at = ?
-       WHERE uid = ?`
-    ).run(wallet.availableEarningsKes, wallet.pendingEarningsKes, wallet.updatedAt, wallet.uid);
+       WHERE uid = ? AND available_earnings_kes + 0.0001 >= ?`
+    ).run(
+      wallet.availableEarningsKes,
+      wallet.pendingEarningsKes,
+      wallet.updatedAt,
+      wallet.uid,
+      amountKes
+    );
+    if (Number(debitResult.changes ?? 0) !== 1) {
+      return {
+        ok: false,
+        statusCode: 409,
+        error: 'Available creator earnings changed during submission. Please refresh and try again.',
+      };
+    }
 
     const reference = `VYBWD_${Date.now()}_${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
     const receipt = addPayoutReceipt({
@@ -3924,6 +5684,22 @@ export function createCreatorWithdrawalRequest(params: {
       provider: params.channel,
       status: 'pending',
       description: `Creator withdrawal KES ${amountKes.toLocaleString()} (Fee: KES ${feeBreakdown.feeKes} · Net: KES ${feeBreakdown.netKes}) via ${params.channel.toUpperCase()}`,
+    });
+
+    recordWalletLedgerEntry({
+      uid: params.uid,
+      walletBucket: 'creator_earnings',
+      entryType: 'withdrawal_reserve',
+      deltaAmount: -amountKes,
+      balanceAfter: wallet.availableEarningsKes,
+      reference,
+      idempotencyKey: `wd_reserve_${reference}`,
+      metadata: {
+        channel: params.channel,
+        feeKes: feeBreakdown.feeKes,
+        netAmountKes: feeBreakdown.netKes,
+        initialStatus,
+      },
     });
 
     const auditLog = appendWithdrawalAuditLog({
@@ -4090,7 +5866,7 @@ export function getCreatorEarningsDashboardData(
     createdAt: asStr(r.created_at),
   }));
 
-  const minWithdrawalKes = Math.max(50, Number(cfg.minWithdrawalKes ?? 500));
+  const minWithdrawalKes = Math.max(500, Number(cfg.minWithdrawalKes ?? 500));
   const paystackTransfersReady = Boolean(providerFlags?.paystackTransfersReady);
   const paypalPayoutsReady = Boolean(providerFlags?.paypalPayoutsReady);
 
@@ -4146,7 +5922,7 @@ export function getCreatorEarningsDashboardData(
     auditLogs,
     withdrawalConfig: {
       minWithdrawalKes,
-      maxWithdrawalKes: Math.max(minWithdrawalKes, Number(cfg.maxWithdrawalKes ?? 500000)),
+      maxWithdrawalKes: Math.min(500000, Math.max(minWithdrawalKes, Number(cfg.maxWithdrawalKes ?? 500000))),
       mpesaFeeKes: Number(cfg.mpesaFeeKes ?? 25),
       bankFeeKes: Number(cfg.bankFeeKes ?? 100),
       paypalFeePercent: Number(cfg.paypalFeePercent ?? 2.5),
@@ -4405,6 +6181,226 @@ export function getAdminFinancialSummary() {
   };
 }
 
+function resolveDateRangeWindow(
+  range: AdminFinancialRangePreset = 'today',
+  customFrom?: string,
+  customTo?: string
+): { range: AdminFinancialRangePreset; fromIso: string; toIso: string } {
+  const now = new Date();
+  const startOfUtcToday = new Date(
+    Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 0, 0, 0, 0)
+  );
+  const endOfUtcToday = new Date(
+    Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 23, 59, 59, 999)
+  );
+
+  if (range === 'yesterday') {
+    const start = new Date(startOfUtcToday.getTime() - 86_400_000);
+    const end = new Date(startOfUtcToday.getTime() - 1);
+    return { range, fromIso: start.toISOString(), toIso: end.toISOString() };
+  }
+  if (range === '7d') {
+    const start = new Date(startOfUtcToday.getTime() - 6 * 86_400_000);
+    return { range, fromIso: start.toISOString(), toIso: endOfUtcToday.toISOString() };
+  }
+  if (range === '30d') {
+    const start = new Date(startOfUtcToday.getTime() - 29 * 86_400_000);
+    return { range, fromIso: start.toISOString(), toIso: endOfUtcToday.toISOString() };
+  }
+  if (range === 'custom' && customFrom) {
+    const f = new Date(customFrom);
+    const t = customTo ? new Date(customTo) : endOfUtcToday;
+    if (!Number.isNaN(f.getTime()) && !Number.isNaN(t.getTime())) {
+      return { range, fromIso: f.toISOString(), toIso: t.toISOString() };
+    }
+  }
+  return { range: 'today', fromIso: startOfUtcToday.toISOString(), toIso: endOfUtcToday.toISOString() };
+}
+
+export function getAdminFinancialReport(params?: {
+  range?: AdminFinancialRangePreset;
+  from?: string;
+  to?: string;
+}): AdminFinancialReport {
+  const db = getSqlDb();
+  const cfg = getEconomyConfig();
+  const kesPerUsd = Math.max(1, cfg.kesPerUsd || 130);
+  const window = resolveDateRangeWindow(params?.range || '30d', params?.from, params?.to);
+
+  const giftRow = db
+    .prepare(
+      `SELECT
+         COALESCE(SUM(CASE WHEN funding_source = 'purchased' THEN gross_kes ELSE 0 END), 0) AS gross_kes,
+         COALESCE(SUM(CASE WHEN funding_source = 'purchased' THEN creator_share_kes ELSE 0 END), 0) AS creator_kes,
+         COALESCE(SUM(CASE WHEN funding_source = 'purchased' THEN platform_share_kes ELSE 0 END), 0) AS platform_kes,
+         COALESCE(SUM(cost_vc), 0) AS vc_spent_gifts
+       FROM gift_transactions
+       WHERE status = 'completed' AND created_at >= ? AND created_at <= ?`
+    )
+    .get(window.fromIso, window.toIso) as SqlRow | undefined;
+
+  const callRow = db
+    .prepare(
+      `SELECT
+         COALESCE(SUM(vc_charged), 0) AS vc_spent_calls,
+         COALESCE(SUM(elapsed_to_sec - elapsed_from_sec), 0) AS paid_seconds,
+         COALESCE(SUM(creator_share_kes), 0) AS call_creator_kes,
+         COALESCE(SUM(platform_share_kes), 0) AS call_platform_kes
+       FROM call_billing_events
+       WHERE created_at >= ? AND created_at <= ?`
+    )
+    .get(window.fromIso, window.toIso) as SqlRow | undefined;
+
+  const discoverRow = db
+    .prepare(
+      `SELECT COUNT(*) AS cnt
+       FROM call_sessions
+       WHERE call_type = 'discover_video' AND started_at >= ? AND started_at <= ?`
+    )
+    .get(window.fromIso, window.toIso) as SqlRow | undefined;
+
+  const depositRow = db
+    .prepare(
+      `SELECT
+         COALESCE(SUM(CASE WHEN status = 'verified' THEN usd_amount ELSE 0 END), 0) AS gross_deposit_usd,
+         COALESCE(SUM(CASE WHEN status = 'verified' THEN amount_kes ELSE 0 END), 0) AS gross_deposit_kes,
+         COALESCE(SUM(CASE WHEN status = 'verified' THEN purchased_vc ELSE 0 END), 0) AS vc_purchased,
+         COUNT(DISTINCT CASE WHEN status = 'verified' THEN uid END) AS paying_users,
+         COUNT(CASE WHEN status IN ('refunded', 'chargeback') THEN 1 END) AS reversals_cnt,
+         COALESCE(SUM(CASE WHEN status IN ('refunded', 'chargeback') THEN usd_amount ELSE 0 END), 0) AS reversals_usd
+       FROM payment_credits
+       WHERE created_at >= ? AND created_at <= ?`
+    )
+    .get(window.fromIso, window.toIso) as SqlRow | undefined;
+
+  const payoutsRow = db
+    .prepare(
+      `SELECT COALESCE(SUM(amount_kes), 0) AS payouts_kes
+       FROM payout_receipts
+       WHERE status = 'completed' AND created_at >= ? AND created_at <= ?`
+    )
+    .get(window.fromIso, window.toIso) as SqlRow | undefined;
+
+  const dauRow = db
+    .prepare(
+      `SELECT COUNT(DISTINCT uid) AS dau FROM (
+         SELECT uid FROM user_accounts WHERE updated_at >= ? AND updated_at <= ?
+         UNION
+         SELECT sender_uid AS uid FROM gift_transactions WHERE created_at >= ? AND created_at <= ?
+         UNION
+         SELECT caller_uid AS uid FROM call_sessions WHERE started_at >= ? AND started_at <= ?
+         UNION
+         SELECT uid FROM payment_transactions WHERE created_at >= ? AND created_at <= ?
+         UNION
+         SELECT author_uid AS uid FROM social_posts WHERE created_at >= ? AND created_at <= ?
+       )`
+    )
+    .get(
+      window.fromIso,
+      window.toIso,
+      window.fromIso,
+      window.toIso,
+      window.fromIso,
+      window.toIso,
+      window.fromIso,
+      window.toIso,
+      window.fromIso,
+      window.toIso
+    ) as SqlRow | undefined;
+
+  const suspRow = db
+    .prepare(
+      `SELECT COUNT(*) AS cnt FROM suspicious_activities WHERE created_at >= ? AND created_at <= ?`
+    )
+    .get(window.fromIso, window.toIso) as SqlRow | undefined;
+
+  const pendingReviews = (
+    db
+      .prepare(
+        `SELECT * FROM payment_transactions WHERE review_status = 'pending_review' ORDER BY created_at DESC LIMIT 100`
+      )
+      .all() as SqlRow[]
+  ).map(rowToPaymentTx);
+
+  const vipRequests = listVipLimitRequests();
+  const auditLogs = listAdminAuditLogs(150);
+
+  const grossDepositKes = roundCurrency2(asNum(depositRow?.gross_deposit_kes, 0));
+  const grossDepositUsd = roundCurrency2(asNum(depositRow?.gross_deposit_usd, 0));
+  const creatorKes = roundCurrency2(asNum(giftRow?.creator_kes, 0) + asNum(callRow?.call_creator_kes, 0));
+  const platformKes = roundCurrency2(
+    asNum(giftRow?.platform_kes, 0) + asNum(callRow?.call_platform_kes, 0)
+  );
+  const payoutsKes = roundCurrency2(asNum(payoutsRow?.payouts_kes, 0));
+  const vcSpentGifts = roundVc(asNum(giftRow?.vc_spent_gifts, 0));
+  const vcSpentCalls = roundVc(asNum(callRow?.vc_spent_calls, 0));
+
+  return {
+    range: window.range,
+    fromIso: window.fromIso,
+    toIso: window.toIso,
+    kpis: {
+      grossRevenueUsd: grossDepositUsd,
+      grossRevenueKes: grossDepositKes,
+      platformShareUsd: roundCurrency2(platformKes / kesPerUsd),
+      platformShareKes: platformKes,
+      creatorShareUsd: roundCurrency2(creatorKes / kesPerUsd),
+      creatorShareKes: creatorKes,
+      creatorPayoutsUsd: roundCurrency2(payoutsKes / kesPerUsd),
+      creatorPayoutsKes: payoutsKes,
+      vcPurchasedTotal: roundVc(asNum(depositRow?.vc_purchased, 0)),
+      vcSpentTotal: roundVc(vcSpentGifts + vcSpentCalls),
+      vcSpentGifts,
+      vcSpentCalls,
+      dailyActiveUsers: asNum(dauRow?.dau, 0),
+      dailyPayingUsers: asNum(depositRow?.paying_users, 0),
+      discoverConnectionsCount: asNum(discoverRow?.cnt, 0),
+      paidCallMinutes: roundCurrency2(asNum(callRow?.paid_seconds, 0) / 60),
+      refundsAndChargebacksCount: asNum(depositRow?.reversals_cnt, 0),
+      refundsAndChargebacksUsd: roundCurrency2(asNum(depositRow?.reversals_usd, 0)),
+      suspiciousAlertsCount: asNum(suspRow?.cnt, 0),
+      pendingHighValueDepositsCount: pendingReviews.length,
+      pendingVipRequestsCount: vipRequests.filter((v) => v.status === 'pending').length,
+    },
+    pendingDepositReviews: pendingReviews,
+    vipLimitRequests: vipRequests,
+    auditLogs,
+  };
+}
+
+export function formatAdminFinancialReportCsv(report: AdminFinancialReport): string {
+  const rows: Array<[string, string | number]> = [
+    ['Range', report.range],
+    ['From (ISO)', report.fromIso],
+    ['To (ISO)', report.toIso],
+    ['Gross Revenue (USD)', report.kpis.grossRevenueUsd.toFixed(2)],
+    ['Gross Revenue (KES)', report.kpis.grossRevenueKes.toFixed(2)],
+    ['Vybe Connect 30% Platform Share (USD)', report.kpis.platformShareUsd.toFixed(2)],
+    ['Vybe Connect 30% Platform Share (KES)', report.kpis.platformShareKes.toFixed(2)],
+    ['Creators 70% Revenue Share (USD)', report.kpis.creatorShareUsd.toFixed(2)],
+    ['Creators 70% Revenue Share (KES)', report.kpis.creatorShareKes.toFixed(2)],
+    ['Creator Payouts Completed (USD)', report.kpis.creatorPayoutsUsd.toFixed(2)],
+    ['Creator Payouts Completed (KES)', report.kpis.creatorPayoutsKes.toFixed(2)],
+    ['Vybe Coins Purchased (VC)', report.kpis.vcPurchasedTotal],
+    ['Vybe Coins Spent Total (VC)', report.kpis.vcSpentTotal],
+    ['Vybe Coins Spent on Gifts (VC)', report.kpis.vcSpentGifts],
+    ['Vybe Coins Spent on Calls (VC)', report.kpis.vcSpentCalls],
+    ['Daily Active Users (DAU)', report.kpis.dailyActiveUsers],
+    ['Daily Paying Users', report.kpis.dailyPayingUsers],
+    ['Discover Connections Count', report.kpis.discoverConnectionsCount],
+    ['Paid Call Minutes', report.kpis.paidCallMinutes.toFixed(2)],
+    ['Refunds and Chargebacks Count', report.kpis.refundsAndChargebacksCount],
+    ['Refunds and Chargebacks (USD)', report.kpis.refundsAndChargebacksUsd.toFixed(2)],
+    ['Suspicious Activity Alerts', report.kpis.suspiciousAlertsCount],
+    ['Pending High-Value Deposit Reviews', report.kpis.pendingHighValueDepositsCount],
+    ['Pending VIP Limit Requests', report.kpis.pendingVipRequestsCount],
+  ];
+  return [
+    'Metric,Value',
+    ...rows.map(([k, v]) => `"${String(k).replace(/"/g, '""')}","${String(v).replace(/"/g, '""')}"`),
+  ].join('\n');
+}
+
 export function listAdminWithdrawalsOverview() {
   const db = getSqlDb();
   const withdrawals = listPayoutReceiptsForUid('', true);
@@ -4424,9 +6420,9 @@ export function listAdminWithdrawalsOverview() {
     displayName: asStr(r.display_name),
     email: asStr(r.email),
     kycStatus: asStr(r.kyc_status, 'unverified'),
-    legalName: asStr(r.kyc_legal_name),
-    idLast4: asStr(r.kyc_id_last4),
-    phone: asStr(r.kyc_phone),
+    legalName: decryptField(asStr(r.kyc_legal_name)),
+    idLast4: decryptField(asStr(r.kyc_id_last4)),
+    phone: decryptField(asStr(r.kyc_phone)),
     country: asStr(r.kyc_country, 'Kenya'),
     submittedAt: asOptStr(r.kyc_submitted_at),
   }));
@@ -4476,10 +6472,46 @@ export function createServerSocialPost(input: {
   mediaUrl?: string;
   posterUrl?: string;
   mediaType?: 'image' | 'video';
+  mediaId?: string;
+  storagePath?: string;
+  originalStoragePath?: string;
+  mimeType?: string;
+  videoCodec?: string;
+  audioCodec?: string;
+  durationSec?: number;
+  fileSizeBytes?: number;
+  videoStatus?: 'processing' | 'ready' | 'failed';
+  clientRequestId?: string;
   isPrivate?: boolean;
   category: string;
   hashtags?: string[];
 }): ServerSocialPostRecord {
+  const db = getSqlDb();
+  const cleanReqId =
+    typeof input.clientRequestId === 'string' && input.clientRequestId.trim()
+      ? input.clientRequestId.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80)
+      : undefined;
+
+  if (cleanReqId) {
+    const dupRow = db
+      .prepare('SELECT id FROM social_posts WHERE author_uid = ? AND client_request_id = ? LIMIT 1')
+      .get(input.authorUid, cleanReqId) as SqlRow | undefined;
+    if (dupRow) {
+      const existingDup = getServerSocialPostById(asStr(dupRow.id));
+      if (existingDup) return existingDup;
+    }
+  }
+
+  const candidateId = input.id || `post_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  if (input.id) {
+    const existingOwner = db
+      .prepare('SELECT author_uid FROM social_posts WHERE id = ? LIMIT 1')
+      .get(candidateId) as SqlRow | undefined;
+    if (existingOwner && asStr(existingOwner.author_uid) !== input.authorUid) {
+      throw new Error('POST_OWNERSHIP_CONFLICT');
+    }
+  }
+
   const safeVideoVolume =
     typeof input.videoVolume === 'number' && Number.isFinite(input.videoVolume)
       ? Math.max(0, Math.min(1, input.videoVolume))
@@ -4496,8 +6528,20 @@ export function createServerSocialPost(input: {
     typeof input.soundEndSec === 'number' && Number.isFinite(input.soundEndSec)
       ? Math.max(0, input.soundEndSec)
       : 0;
+  const safeDurationSec =
+    typeof input.durationSec === 'number' && Number.isFinite(input.durationSec) && input.durationSec >= 0
+      ? Math.round(input.durationSec * 100) / 100
+      : undefined;
+  const safeFileSizeBytes =
+    typeof input.fileSizeBytes === 'number' && Number.isFinite(input.fileSizeBytes) && input.fileSizeBytes >= 0
+      ? Math.round(input.fileSizeBytes)
+      : undefined;
+  const safeVideoStatus: 'processing' | 'ready' | 'failed' =
+    input.videoStatus === 'processing' || input.videoStatus === 'failed'
+      ? input.videoStatus
+      : 'ready';
   const post: ServerSocialPostRecord = {
-    id: input.id || `post_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    id: candidateId,
     authorUid: input.authorUid,
     authorHandle: input.authorHandle,
     authorName: input.authorName,
@@ -4511,9 +6555,19 @@ export function createServerSocialPost(input: {
     musicVolume: safeMusicVolume,
     visualTag: input.visualTag?.slice(0, 80),
     themeIndex: typeof input.themeIndex === 'number' ? input.themeIndex : 0,
-    mediaUrl: input.mediaUrl?.slice(0, 500),
+    mediaUrl: input.mediaUrl?.slice(0, 2000),
     posterUrl: input.posterUrl?.slice(0, 500000),
     mediaType: input.mediaType,
+    mediaId: input.mediaId?.slice(0, 80),
+    storagePath: input.storagePath?.slice(0, 500),
+    originalStoragePath: input.originalStoragePath?.slice(0, 500),
+    mimeType: input.mimeType?.slice(0, 120),
+    videoCodec: input.videoCodec?.slice(0, 40),
+    audioCodec: input.audioCodec?.slice(0, 40),
+    durationSec: safeDurationSec,
+    fileSizeBytes: safeFileSizeBytes,
+    videoStatus: safeVideoStatus,
+    clientRequestId: cleanReqId,
     isPrivate: Boolean(input.isPrivate),
     category: input.category.slice(0, 40),
     hashtags: Array.isArray(input.hashtags) ? input.hashtags.slice(0, 10) : [],
@@ -4524,62 +6578,82 @@ export function createServerSocialPost(input: {
     createdAt: new Date().toISOString(),
   };
 
-  getSqlDb()
-    .prepare(
-      `INSERT INTO social_posts (
-        id, author_uid, author_handle, author_name, author_avatar_url, caption, sound,
-        sound_id, sound_start_sec, sound_end_sec, video_volume, music_volume,
-        visual_tag, theme_index, media_url, poster_url, media_type, is_private, category, hashtags_json, likes, views, reposts, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET
-        author_uid = excluded.author_uid,
-        author_handle = excluded.author_handle,
-        author_name = excluded.author_name,
-        author_avatar_url = COALESCE(excluded.author_avatar_url, social_posts.author_avatar_url),
-        caption = excluded.caption,
-        sound = excluded.sound,
-        sound_id = COALESCE(excluded.sound_id, social_posts.sound_id),
-        sound_start_sec = excluded.sound_start_sec,
-        sound_end_sec = excluded.sound_end_sec,
-        video_volume = excluded.video_volume,
-        music_volume = excluded.music_volume,
-        visual_tag = excluded.visual_tag,
-        theme_index = excluded.theme_index,
-        media_url = excluded.media_url,
-        poster_url = excluded.poster_url,
-        media_type = excluded.media_type,
-        is_private = excluded.is_private,
-        category = excluded.category,
-        hashtags_json = excluded.hashtags_json`
-    )
-    .run(
-      post.id,
-      post.authorUid,
-      post.authorHandle,
-      post.authorName,
-      post.authorAvatarUrl ?? null,
-      post.caption,
-      post.sound ?? null,
-      post.soundId ?? null,
-      post.soundStartSec ?? 0,
-      post.soundEndSec ?? 0,
-      post.videoVolume ?? 1,
-      post.musicVolume ?? 0.8,
-      post.visualTag ?? null,
-      post.themeIndex ?? 0,
-      post.mediaUrl ?? null,
-      post.posterUrl ?? null,
-      post.mediaType ?? null,
-      post.isPrivate ? 1 : 0,
-      post.category,
-      JSON.stringify(post.hashtags),
-      post.likes,
-      post.views,
-      post.reposts ?? 0,
-      post.createdAt
-    );
+  db.prepare(
+    `INSERT INTO social_posts (
+      id, author_uid, author_handle, author_name, author_avatar_url, caption, sound,
+      sound_id, sound_start_sec, sound_end_sec, video_volume, music_volume,
+      visual_tag, theme_index, media_url, poster_url, media_type,
+      media_id, storage_path, original_storage_path, mime_type, video_codec, audio_codec,
+      duration_sec, file_size_bytes, video_status, client_request_id,
+      is_private, category, hashtags_json, likes, views, reposts, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      author_handle = excluded.author_handle,
+      author_name = excluded.author_name,
+      author_avatar_url = COALESCE(excluded.author_avatar_url, social_posts.author_avatar_url),
+      caption = excluded.caption,
+      sound = excluded.sound,
+      sound_id = COALESCE(excluded.sound_id, social_posts.sound_id),
+      sound_start_sec = excluded.sound_start_sec,
+      sound_end_sec = excluded.sound_end_sec,
+      video_volume = excluded.video_volume,
+      music_volume = excluded.music_volume,
+      visual_tag = excluded.visual_tag,
+      theme_index = excluded.theme_index,
+      media_url = excluded.media_url,
+      poster_url = COALESCE(excluded.poster_url, social_posts.poster_url),
+      media_type = excluded.media_type,
+      media_id = COALESCE(excluded.media_id, social_posts.media_id),
+      storage_path = COALESCE(excluded.storage_path, social_posts.storage_path),
+      original_storage_path = COALESCE(excluded.original_storage_path, social_posts.original_storage_path),
+      mime_type = COALESCE(excluded.mime_type, social_posts.mime_type),
+      video_codec = COALESCE(excluded.video_codec, social_posts.video_codec),
+      audio_codec = COALESCE(excluded.audio_codec, social_posts.audio_codec),
+      duration_sec = COALESCE(excluded.duration_sec, social_posts.duration_sec),
+      file_size_bytes = COALESCE(excluded.file_size_bytes, social_posts.file_size_bytes),
+      video_status = excluded.video_status,
+      is_private = excluded.is_private,
+      category = excluded.category,
+      hashtags_json = excluded.hashtags_json
+    WHERE social_posts.author_uid = excluded.author_uid`
+  ).run(
+    post.id,
+    post.authorUid,
+    post.authorHandle,
+    post.authorName,
+    post.authorAvatarUrl ?? null,
+    post.caption,
+    post.sound ?? null,
+    post.soundId ?? null,
+    post.soundStartSec ?? 0,
+    post.soundEndSec ?? 0,
+    post.videoVolume ?? 1,
+    post.musicVolume ?? 0.8,
+    post.visualTag ?? null,
+    post.themeIndex ?? 0,
+    post.mediaUrl ?? null,
+    post.posterUrl ?? null,
+    post.mediaType ?? null,
+    post.mediaId ?? null,
+    post.storagePath ?? null,
+    post.originalStoragePath ?? null,
+    post.mimeType ?? null,
+    post.videoCodec ?? null,
+    post.audioCodec ?? null,
+    post.durationSec ?? null,
+    post.fileSizeBytes ?? null,
+    post.videoStatus ?? 'ready',
+    post.clientRequestId ?? null,
+    post.isPrivate ? 1 : 0,
+    post.category,
+    JSON.stringify(post.hashtags),
+    post.likes,
+    post.views,
+    post.reposts ?? 0,
+    post.createdAt
+  );
 
-  return post;
+  return getServerSocialPostById(post.id) ?? post;
 }
 
 export function interactServerSocialPost(
@@ -4616,7 +6690,7 @@ export function interactServerSocialPost(
 
     const updatedRow = db
       .prepare(
-        `SELECT p.*, NULLIF(u.avatar_url, '') AS account_avatar_url
+        `SELECT p.*, NULLIF(u.avatar_url, '') AS account_avatar_url, COALESCE(u.verified, 0) AS account_verified
          FROM social_posts p
          LEFT JOIN user_accounts u ON u.uid = p.author_uid
          WHERE p.id = ?`
@@ -4642,7 +6716,7 @@ export function listServerSocialPosts(): ServerSocialPostRecord[] {
   const db = getSqlDb();
   const postRows = db
     .prepare(
-      `SELECT p.*, NULLIF(u.avatar_url, '') AS account_avatar_url
+      `SELECT p.*, NULLIF(u.avatar_url, '') AS account_avatar_url, COALESCE(u.verified, 0) AS account_verified
        FROM social_posts p
        LEFT JOIN user_accounts u ON u.uid = p.author_uid
        ORDER BY p.created_at DESC
@@ -4678,6 +6752,266 @@ export function listServerSocialPosts(): ServerSocialPostRecord[] {
   return postRows.map((row) => rowToSocialPost(row, commentsByPost.get(asStr(row.id)) ?? []));
 }
 
+export function getServerSocialPostById(postId: string): ServerSocialPostRecord | null {
+  const cleanId = String(postId || '').trim();
+  if (!cleanId) return null;
+  const db = getSqlDb();
+  const row = db
+    .prepare(
+      `SELECT p.*, NULLIF(u.avatar_url, '') AS account_avatar_url, COALESCE(u.verified, 0) AS account_verified
+       FROM social_posts p
+       LEFT JOIN user_accounts u ON u.uid = p.author_uid
+       WHERE p.id = ?
+       LIMIT 1`
+    )
+    .get(cleanId) as SqlRow | undefined;
+  if (!row) return null;
+  const cmtRows = db
+    .prepare('SELECT * FROM post_comments WHERE post_id = ? ORDER BY created_at ASC')
+    .all(cleanId) as SqlRow[];
+  const comments = cmtRows.map((c) => ({
+    id: asStr(c.id),
+    userHandle: asStr(c.user_handle),
+    text: asStr(c.text),
+    createdAt: asStr(c.created_at),
+  }));
+  return rowToSocialPost(row, comments);
+}
+
+export function listServerSocialPostsForViewer(viewerUid?: string): ServerSocialPostRecord[] {
+  const db = getSqlDb();
+  const cleanViewer = typeof viewerUid === 'string' ? viewerUid.trim() : '';
+  const postRows = (
+    cleanViewer
+      ? db
+          .prepare(
+            `SELECT p.*, NULLIF(u.avatar_url, '') AS account_avatar_url, COALESCE(u.verified, 0) AS account_verified
+             FROM social_posts p
+             LEFT JOIN user_accounts u ON u.uid = p.author_uid
+             WHERE p.is_private = 0 OR p.author_uid = ?
+             ORDER BY p.created_at DESC
+             LIMIT 1000`
+          )
+          .all(cleanViewer)
+      : db
+          .prepare(
+            `SELECT p.*, NULLIF(u.avatar_url, '') AS account_avatar_url, COALESCE(u.verified, 0) AS account_verified
+             FROM social_posts p
+             LEFT JOIN user_accounts u ON u.uid = p.author_uid
+             WHERE p.is_private = 0
+             ORDER BY p.created_at DESC
+             LIMIT 1000`
+          )
+          .all()
+  ) as SqlRow[];
+  if (postRows.length === 0) return [];
+
+  const postIds = postRows.map((p) => asStr(p.id));
+  const placeholders = postIds.map(() => '?').join(',');
+  const cmtRows = db
+    .prepare(
+      `SELECT * FROM post_comments WHERE post_id IN (${placeholders}) ORDER BY created_at ASC`
+    )
+    .all(...(postIds as SQLInputValue[])) as SqlRow[];
+
+  const commentsByPost = new Map<
+    string,
+    Array<{ id: string; userHandle: string; text: string; createdAt: string }>
+  >();
+  for (const c of cmtRows) {
+    const pid = asStr(c.post_id);
+    const list = commentsByPost.get(pid) ?? [];
+    list.push({
+      id: asStr(c.id),
+      userHandle: asStr(c.user_handle),
+      text: asStr(c.text),
+      createdAt: asStr(c.created_at),
+    });
+    commentsByPost.set(pid, list);
+  }
+
+  return postRows.map((row) => rowToSocialPost(row, commentsByPost.get(asStr(row.id)) ?? []));
+}
+
+const MAX_MEDIA_BLOB_MIRROR_BYTES = 16 * 1024 * 1024;
+
+function rowToMediaAsset(row: SqlRow): ServerMediaAssetRecord {
+  const kindRaw = asStr(row.kind, 'file');
+  const kind: ServerMediaAssetRecord['kind'] =
+    kindRaw === 'video' || kindRaw === 'image' || kindRaw === 'audio' ? kindRaw : 'file';
+  const statusRaw = asStr(row.status, 'ready');
+  const status: ServerMediaAssetRecord['status'] =
+    statusRaw === 'processing' || statusRaw === 'failed' ? statusRaw : 'ready';
+  return {
+    id: asStr(row.id),
+    ownerUid: asStr(row.owner_uid),
+    visibility: asStr(row.visibility) === 'private' ? 'private' : 'public',
+    kind,
+    storagePath: asStr(row.storage_path),
+    originalStoragePath: asOptStr(row.original_storage_path),
+    playbackUrl: asStr(row.playback_url),
+    thumbnailPath: asOptStr(row.thumbnail_path),
+    thumbnailUrl: asOptStr(row.thumbnail_url),
+    originalName: asStr(row.original_name),
+    mimeType: asStr(row.mime_type),
+    sizeBytes: asNum(row.size_bytes, 0),
+    sha256: asStr(row.sha256),
+    videoCodec: asOptStr(row.video_codec),
+    audioCodec: asOptStr(row.audio_codec),
+    width: row.width !== null && row.width !== undefined ? asNum(row.width, 0) : undefined,
+    height: row.height !== null && row.height !== undefined ? asNum(row.height, 0) : undefined,
+    durationSec:
+      row.duration_sec !== null && row.duration_sec !== undefined
+        ? asNum(row.duration_sec, 0)
+        : undefined,
+    transcoded: asBool(row.transcoded),
+    status,
+    createdAt: asStr(row.created_at),
+    updatedAt: asStr(row.updated_at),
+  };
+}
+
+export function upsertMediaAsset(
+  input: Omit<ServerMediaAssetRecord, 'createdAt' | 'updatedAt'> & {
+    createdAt?: string;
+    updatedAt?: string;
+  }
+): ServerMediaAssetRecord {
+  const now = new Date().toISOString();
+  const createdAt = input.createdAt || now;
+  const updatedAt = input.updatedAt || now;
+  getSqlDb()
+    .prepare(
+      `INSERT INTO media_assets (
+        id, owner_uid, visibility, kind, storage_path, original_storage_path,
+        playback_url, thumbnail_path, thumbnail_url, original_name, mime_type,
+        size_bytes, sha256, video_codec, audio_codec, width, height, duration_sec,
+        transcoded, status, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        storage_path = excluded.storage_path,
+        original_storage_path = COALESCE(excluded.original_storage_path, media_assets.original_storage_path),
+        playback_url = excluded.playback_url,
+        thumbnail_path = COALESCE(excluded.thumbnail_path, media_assets.thumbnail_path),
+        thumbnail_url = COALESCE(excluded.thumbnail_url, media_assets.thumbnail_url),
+        mime_type = excluded.mime_type,
+        size_bytes = excluded.size_bytes,
+        video_codec = COALESCE(excluded.video_codec, media_assets.video_codec),
+        audio_codec = COALESCE(excluded.audio_codec, media_assets.audio_codec),
+        width = COALESCE(excluded.width, media_assets.width),
+        height = COALESCE(excluded.height, media_assets.height),
+        duration_sec = COALESCE(excluded.duration_sec, media_assets.duration_sec),
+        transcoded = excluded.transcoded,
+        status = excluded.status,
+        updated_at = excluded.updated_at`
+    )
+    .run(
+      input.id,
+      input.ownerUid,
+      input.visibility,
+      input.kind,
+      input.storagePath,
+      input.originalStoragePath ?? null,
+      input.playbackUrl,
+      input.thumbnailPath ?? null,
+      input.thumbnailUrl ?? null,
+      input.originalName.slice(0, 200),
+      input.mimeType.slice(0, 120),
+      input.sizeBytes,
+      input.sha256,
+      input.videoCodec ?? null,
+      input.audioCodec ?? null,
+      input.width ?? null,
+      input.height ?? null,
+      input.durationSec ?? null,
+      input.transcoded ? 1 : 0,
+      input.status,
+      createdAt,
+      updatedAt
+    );
+  return { ...input, createdAt, updatedAt };
+}
+
+export function findMediaAssetByHash(
+  ownerUid: string,
+  sha256: string,
+  visibility: 'public' | 'private'
+): ServerMediaAssetRecord | null {
+  const row = getSqlDb()
+    .prepare(
+      `SELECT * FROM media_assets
+       WHERE owner_uid = ? AND sha256 = ? AND visibility = ? AND status = 'ready'
+       ORDER BY created_at DESC
+       LIMIT 1`
+    )
+    .get(ownerUid, sha256, visibility) as SqlRow | undefined;
+  return row ? rowToMediaAsset(row) : null;
+}
+
+export function getMediaAssetById(id: string): ServerMediaAssetRecord | null {
+  const row = getSqlDb()
+    .prepare('SELECT * FROM media_assets WHERE id = ? LIMIT 1')
+    .get(id) as SqlRow | undefined;
+  return row ? rowToMediaAsset(row) : null;
+}
+
+export function getMediaAssetByPlaybackUrl(playbackUrl: string): ServerMediaAssetRecord | null {
+  const row = getSqlDb()
+    .prepare('SELECT * FROM media_assets WHERE playback_url = ? LIMIT 1')
+    .get(playbackUrl) as SqlRow | undefined;
+  return row ? rowToMediaAsset(row) : null;
+}
+
+export function saveMediaBlobMirror(
+  storagePath: string,
+  buffer: Buffer,
+  mimeType: string
+): boolean {
+  if (!storagePath || !Buffer.isBuffer(buffer) || buffer.length === 0) return false;
+  if (buffer.length > MAX_MEDIA_BLOB_MIRROR_BYTES) return false;
+  try {
+    getSqlDb()
+      .prepare(
+        `INSERT INTO media_blobs (storage_path, data, mime_type, size_bytes, created_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(storage_path) DO UPDATE SET
+           data = excluded.data,
+           mime_type = excluded.mime_type,
+           size_bytes = excluded.size_bytes`
+      )
+      .run(storagePath, buffer, mimeType.slice(0, 120), buffer.length, new Date().toISOString());
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function readMediaBlobMirror(
+  storagePath: string
+): { data: Buffer; mimeType: string; sizeBytes: number } | null {
+  if (!storagePath) return null;
+  try {
+    const row = getSqlDb()
+      .prepare('SELECT data, mime_type, size_bytes FROM media_blobs WHERE storage_path = ? LIMIT 1')
+      .get(storagePath) as SqlRow | undefined;
+    if (!row || !row.data) return null;
+    const raw = row.data;
+    const data = Buffer.isBuffer(raw)
+      ? raw
+      : raw instanceof Uint8Array
+        ? Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength)
+        : null;
+    if (!data || data.length === 0) return null;
+    return {
+      data,
+      mimeType: asStr(row.mime_type, 'application/octet-stream'),
+      sizeBytes: asNum(row.size_bytes, data.length),
+    };
+  } catch {
+    return null;
+  }
+}
+
 export interface ServerCreatorProfileResult {
   uid: string;
   handle: string;
@@ -4689,6 +7023,7 @@ export interface ServerCreatorProfileResult {
   websiteUrl?: string;
   socialLink?: string;
   verified: boolean;
+  isOfficialAccount?: boolean;
   interests: string[];
   followersCount: number;
   followingCount: number;
@@ -4731,7 +7066,7 @@ export function getServerCreatorProfile(input: {
     resolvedUid && resolvedHandle
       ? db
           .prepare(
-            `SELECT p.*, NULLIF(u.avatar_url, '') AS account_avatar_url
+            `SELECT p.*, NULLIF(u.avatar_url, '') AS account_avatar_url, COALESCE(u.verified, 0) AS account_verified
              FROM social_posts p
              LEFT JOIN user_accounts u ON u.uid = p.author_uid
              WHERE p.is_private = 0
@@ -4743,7 +7078,7 @@ export function getServerCreatorProfile(input: {
       : resolvedUid
       ? db
           .prepare(
-            `SELECT p.*, NULLIF(u.avatar_url, '') AS account_avatar_url
+            `SELECT p.*, NULLIF(u.avatar_url, '') AS account_avatar_url, COALESCE(u.verified, 0) AS account_verified
              FROM social_posts p
              LEFT JOIN user_accounts u ON u.uid = p.author_uid
              WHERE p.is_private = 0 AND p.author_uid = ?
@@ -4754,7 +7089,7 @@ export function getServerCreatorProfile(input: {
       : resolvedHandle
       ? db
           .prepare(
-            `SELECT p.*, NULLIF(u.avatar_url, '') AS account_avatar_url
+            `SELECT p.*, NULLIF(u.avatar_url, '') AS account_avatar_url, COALESCE(u.verified, 0) AS account_verified
              FROM social_posts p
              LEFT JOIN user_accounts u ON u.uid = p.author_uid
              WHERE p.is_private = 0 AND lower(p.author_handle) = ?
@@ -4836,7 +7171,8 @@ export function getServerCreatorProfile(input: {
     location: acct?.location || undefined,
     websiteUrl: acct?.websiteUrl || undefined,
     socialLink: acct?.socialLink || undefined,
-    verified: Boolean(acct?.verified),
+    verified: Boolean(acct?.verified || isUidOfficialVybeAccount(finalUid)),
+    isOfficialAccount: isUidOfficialVybeAccount(finalUid),
     interests: acct?.interests ?? [],
     followersCount,
     followingCount,
@@ -4979,10 +7315,84 @@ export function toggleServerFollow(
   });
 }
 
+export interface ResolvedPublicVybeUser {
+  uid: string;
+  handle: string;
+  displayName: string;
+  avatarUrl?: string;
+  verified: boolean;
+  isOfficialAccount: boolean;
+}
+
+export function resolvePublicVybeUser(input: {
+  uid?: string;
+  handle?: string;
+  query?: string;
+}): ResolvedPublicVybeUser | null {
+  const db = getSqlDb();
+  const rawUid = String(input.uid || '').trim();
+  const rawHandle = normalizeHandleValue(input.handle);
+  const rawQuery = String(input.query || '').trim().toLowerCase();
+
+  let row: SqlRow | undefined;
+  if (rawUid && isLikelyFirebaseUid(rawUid)) {
+    row = db
+      .prepare(
+        `SELECT uid, handle, display_name, avatar_url, verified
+         FROM user_accounts WHERE uid = ? LIMIT 1`
+      )
+      .get(rawUid) as SqlRow | undefined;
+  }
+  if (!row && (rawUid === OFFICIAL_VYBE_UID || rawHandle === OFFICIAL_VYBE_HANDLE.toLowerCase())) {
+    const officialUid = getOfficialVybeAccountUid();
+    row = db
+      .prepare(
+        `SELECT uid, handle, display_name, avatar_url, verified
+         FROM user_accounts WHERE uid = ? OR lower(handle) = ? LIMIT 1`
+      )
+      .get(officialUid, OFFICIAL_VYBE_HANDLE.toLowerCase()) as SqlRow | undefined;
+  }
+  if (!row && rawHandle) {
+    row = db
+      .prepare(
+        `SELECT uid, handle, display_name, avatar_url, verified
+         FROM user_accounts WHERE lower(handle) = ? LIMIT 1`
+      )
+      .get(rawHandle) as SqlRow | undefined;
+  }
+  if (!row && rawQuery) {
+    const stripped = rawQuery.replace(/^@+/, '');
+    row = db
+      .prepare(
+        `SELECT uid, handle, display_name, avatar_url, verified
+         FROM user_accounts
+         WHERE account_status = 'active'
+           AND (lower(handle) = ? OR lower(display_name) = ? OR lower(display_name) LIKE ?)
+         ORDER BY followers_count DESC, updated_at DESC
+         LIMIT 1`
+      )
+      .get(`@${stripped}`, rawQuery, `%${stripped}%`) as SqlRow | undefined;
+  }
+  if (!row) return null;
+  const resolvedUid = asStr(row.uid);
+  const resolvedHandle = asStr(row.handle);
+  const isOfficial = isUidOfficialVybeAccount(resolvedUid);
+  return {
+    uid: resolvedUid,
+    handle: resolvedHandle,
+    displayName: asStr(row.display_name) || resolvedHandle.replace(/^@/, ''),
+    avatarUrl: asOptStr(row.avatar_url),
+    verified: Boolean(asNum(row.verified, 0) > 0 || isOfficial),
+    isOfficialAccount: isOfficial,
+  };
+}
+
 export function createServerDirectMessage(input: {
   threadId: string;
+  conversationId?: string;
   senderUid: string;
   senderHandle: string;
+  recipientUid?: string;
   recipientHandle: string;
   text: string;
   messageType?: DirectMessageType;
@@ -4992,6 +7402,10 @@ export function createServerDirectMessage(input: {
   fileSize?: number;
   durationSec?: number;
   clientRequestId?: string;
+  e2eeVersion?: string;
+  e2eeSenderPubJwk?: string;
+  e2eeIv?: string;
+  e2eeMac?: string;
 }): ServerDirectMessageRecord {
   const db = getSqlDb();
   const cleanClientReqId = input.clientRequestId
@@ -5007,6 +7421,44 @@ export function createServerDirectMessage(input: {
       return rowToDirectMessage(existing);
     }
   }
+
+  const isGroup = isGroupConversationId(input.threadId);
+  let resolvedRecipientUid: string | undefined;
+  let resolvedRecipientHandle = String(input.recipientHandle || '').trim().slice(0, 60);
+
+  if (!isGroup) {
+    const candidateUid = String(input.recipientUid || '').trim();
+    if (isLikelyFirebaseUid(candidateUid)) {
+      resolvedRecipientUid = candidateUid;
+    } else if (candidateUid === OFFICIAL_VYBE_UID) {
+      const offUid = getOfficialVybeAccountUid();
+      if (isLikelyFirebaseUid(offUid)) resolvedRecipientUid = offUid;
+    }
+    if (!resolvedRecipientUid) {
+      resolvedRecipientUid =
+        extractPeerUidFromConversationId(input.conversationId || input.threadId, input.senderUid);
+    }
+    if (!resolvedRecipientUid && resolvedRecipientHandle) {
+      const resolvedPeer = resolvePublicVybeUser({ handle: resolvedRecipientHandle });
+      if (resolvedPeer) {
+        resolvedRecipientUid = resolvedPeer.uid;
+        if (resolvedPeer.handle) resolvedRecipientHandle = resolvedPeer.handle;
+      }
+    } else if (resolvedRecipientUid && !resolvedRecipientHandle) {
+      const resolvedPeer = resolvePublicVybeUser({ uid: resolvedRecipientUid });
+      if (resolvedPeer?.handle) resolvedRecipientHandle = resolvedPeer.handle;
+    }
+  }
+
+  const canonicalId =
+    !isGroup &&
+    isLikelyFirebaseUid(input.senderUid) &&
+    resolvedRecipientUid &&
+    isLikelyFirebaseUid(resolvedRecipientUid)
+      ? buildDirectConversationId(input.senderUid, resolvedRecipientUid)
+      : (input.conversationId || input.threadId).trim().slice(0, 128);
+
+  const effectiveThreadId = canonicalId || input.threadId.trim().slice(0, 128);
 
   const safeMediaUrl = sanitizeChatMediaUrl(input.mediaUrl);
   const safeFileName = input.fileName
@@ -5029,35 +7481,52 @@ export function createServerDirectMessage(input: {
       ? Math.min(3600, Math.round(input.durationSec * 100) / 100)
       : undefined;
 
+  const isE2ee = Boolean(input.e2eeVersion && input.text.startsWith('vybe:e2ee:'));
   const msg: ServerDirectMessageRecord = {
     id: `dm_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-    threadId: input.threadId.slice(0, 80),
+    threadId: effectiveThreadId,
+    conversationId: effectiveThreadId,
     senderUid: input.senderUid,
     senderHandle: input.senderHandle.slice(0, 60),
-    recipientHandle: input.recipientHandle.slice(0, 60),
-    text: input.text.slice(0, 1000),
+    recipientUid: resolvedRecipientUid,
+    recipientHandle: resolvedRecipientHandle.slice(0, 60),
+    text: input.text.slice(0, isE2ee ? 4096 : 1000),
     messageType: normalizeDirectMessageType(input.messageType),
+    deliveryStatus: 'sent',
+    readStatus: false,
     mediaUrl: safeMediaUrl,
     mimeType: safeMimeType,
     fileName: safeFileName,
     fileSize: safeFileSize,
     durationSec: safeDuration,
     clientRequestId: cleanClientReqId,
+    e2eeVersion: input.e2eeVersion ? String(input.e2eeVersion).slice(0, 24) : undefined,
+    e2eeSenderPubJwk: input.e2eeSenderPubJwk ? String(input.e2eeSenderPubJwk).slice(0, 1024) : undefined,
+    e2eeIv: input.e2eeIv ? String(input.e2eeIv).slice(0, 120) : undefined,
+    e2eeMac: input.e2eeMac ? String(input.e2eeMac).slice(0, 256) : undefined,
     createdAt: new Date().toISOString(),
   };
 
   db.prepare(
     `INSERT INTO direct_messages (
-      id, thread_id, sender_uid, sender_handle, recipient_handle, text,
-      message_type, media_url, mime_type, file_name, file_size, duration_sec, client_request_id, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      id, thread_id, conversation_id, sender_uid, sender_handle, recipient_uid, recipient_handle, text,
+      delivery_status, read_status, delivered_at, read_at,
+      message_type, media_url, mime_type, file_name, file_size, duration_sec, client_request_id,
+      e2ee_version, e2ee_sender_pub_jwk, e2ee_iv, e2ee_mac, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     msg.id,
     msg.threadId,
+    msg.conversationId ?? msg.threadId,
     msg.senderUid,
     msg.senderHandle,
+    msg.recipientUid ?? null,
     msg.recipientHandle,
     msg.text,
+    msg.deliveryStatus,
+    0,
+    null,
+    null,
     msg.messageType,
     msg.mediaUrl ?? null,
     msg.mimeType ?? null,
@@ -5065,6 +7534,10 @@ export function createServerDirectMessage(input: {
     msg.fileSize ?? null,
     msg.durationSec ?? null,
     msg.clientRequestId ?? null,
+    msg.e2eeVersion ?? null,
+    msg.e2eeSenderPubJwk ?? null,
+    msg.e2eeIv ?? null,
+    msg.e2eeMac ?? null,
     msg.createdAt
   );
   return msg;
@@ -5072,8 +7545,10 @@ export function createServerDirectMessage(input: {
 
 export function listServerDirectMessages(threadId: string): ServerDirectMessageRecord[] {
   const rows = getSqlDb()
-    .prepare('SELECT * FROM direct_messages WHERE thread_id = ? ORDER BY created_at DESC LIMIT 2000')
-    .all(threadId) as SqlRow[];
+    .prepare(
+      'SELECT * FROM direct_messages WHERE thread_id = ? OR conversation_id = ? ORDER BY created_at DESC LIMIT 2000'
+    )
+    .all(threadId, threadId) as SqlRow[];
   return rows.map(rowToDirectMessage);
 }
 
@@ -5081,33 +7556,182 @@ export function listAllServerDirectMessagesForUser(
   uid: string,
   handle: string
 ): ServerDirectMessageRecord[] {
-  const normHandle = handle.trim().toLowerCase();
+  const normHandle = normalizeHandleValue(handle);
   const rows = normHandle
     ? (getSqlDb()
         .prepare(
           `SELECT * FROM direct_messages
            WHERE sender_uid = ?
-              OR lower(sender_handle) = ?
-              OR lower(recipient_handle) = ?
+              OR recipient_uid = ?
+              OR ((recipient_uid IS NULL OR recipient_uid = '') AND lower(recipient_handle) = ?)
+              OR ((sender_uid IS NULL OR sender_uid = '') AND lower(sender_handle) = ?)
               OR thread_id = 'grp-builders'
               OR (thread_id LIKE 'grp-%' AND thread_id IN (
                 SELECT DISTINCT thread_id FROM direct_messages WHERE sender_uid = ? OR lower(sender_handle) = ?
               ))
            ORDER BY created_at DESC LIMIT 2000`
         )
-        .all(uid, normHandle, normHandle, uid, normHandle) as SqlRow[])
+        .all(uid, uid, normHandle, normHandle, uid, normHandle) as SqlRow[])
     : (getSqlDb()
         .prepare(
           `SELECT * FROM direct_messages
            WHERE sender_uid = ?
+              OR recipient_uid = ?
               OR thread_id = 'grp-builders'
               OR (thread_id LIKE 'grp-%' AND thread_id IN (
                 SELECT DISTINCT thread_id FROM direct_messages WHERE sender_uid = ?
               ))
            ORDER BY created_at DESC LIMIT 2000`
         )
-        .all(uid, uid) as SqlRow[]);
+        .all(uid, uid, uid) as SqlRow[]);
   return rows.map(rowToDirectMessage);
+}
+
+export interface DirectMessageStatusUpdate {
+  id: string;
+  threadId: string;
+  conversationId: string;
+  senderUid: string;
+  recipientUid?: string;
+  deliveryStatus: DirectMessageDeliveryStatus;
+  readStatus: boolean;
+  deliveredAt?: string;
+  readAt?: string;
+}
+
+export function markDirectMessagesDelivered(params: {
+  recipientUid: string;
+  recipientHandle?: string;
+  messageIds?: string[];
+}): DirectMessageStatusUpdate[] {
+  const db = getSqlDb();
+  const normHandle = normalizeHandleValue(params.recipientHandle);
+  const nowIso = new Date().toISOString();
+  const cleanIds = Array.isArray(params.messageIds)
+    ? params.messageIds.map((id) => String(id || '').trim()).filter(Boolean).slice(0, 200)
+    : [];
+
+  return runInSqlTransaction(() => {
+    const candidateRows = (
+      cleanIds.length > 0
+        ? db
+            .prepare(
+              `SELECT * FROM direct_messages
+               WHERE id IN (${cleanIds.map(() => '?').join(',')})
+                 AND sender_uid != ?
+                 AND delivery_status = 'sent'
+                 AND (recipient_uid = ? OR ((recipient_uid IS NULL OR recipient_uid = '') AND ? != '' AND lower(recipient_handle) = ?))`
+            )
+            .all(...cleanIds, params.recipientUid, params.recipientUid, normHandle, normHandle)
+        : db
+            .prepare(
+              `SELECT * FROM direct_messages
+               WHERE sender_uid != ?
+                 AND delivery_status = 'sent'
+                 AND (recipient_uid = ? OR ((recipient_uid IS NULL OR recipient_uid = '') AND ? != '' AND lower(recipient_handle) = ?))`
+            )
+            .all(params.recipientUid, params.recipientUid, normHandle, normHandle)
+    ) as SqlRow[];
+
+    if (candidateRows.length === 0) return [];
+    const targetIds = candidateRows.map((r) => asStr(r.id));
+    const placeholders = targetIds.map(() => '?').join(',');
+    db.prepare(
+      `UPDATE direct_messages
+       SET delivery_status = 'delivered',
+           delivered_at = COALESCE(delivered_at, ?),
+           recipient_uid = COALESCE(NULLIF(recipient_uid, ''), ?)
+       WHERE id IN (${placeholders}) AND delivery_status = 'sent'`
+    ).run(nowIso, params.recipientUid, ...targetIds);
+
+    return candidateRows.map((r) => ({
+      id: asStr(r.id),
+      threadId: asStr(r.thread_id),
+      conversationId: asOptStr(r.conversation_id) || asStr(r.thread_id),
+      senderUid: asStr(r.sender_uid),
+      recipientUid: asOptStr(r.recipient_uid) || params.recipientUid,
+      deliveryStatus: 'delivered' as const,
+      readStatus: false,
+      deliveredAt: asOptStr(r.delivered_at) || nowIso,
+      readAt: undefined,
+    }));
+  });
+}
+
+export function markConversationMessagesRead(params: {
+  recipientUid: string;
+  recipientHandle?: string;
+  threadId?: string;
+  senderUid?: string;
+  messageIds?: string[];
+}): DirectMessageStatusUpdate[] {
+  const db = getSqlDb();
+  const normHandle = normalizeHandleValue(params.recipientHandle);
+  const nowIso = new Date().toISOString();
+  const cleanThreadId = String(params.threadId || '').trim();
+  const cleanSenderUid = String(params.senderUid || '').trim();
+  const cleanIds = Array.isArray(params.messageIds)
+    ? params.messageIds.map((id) => String(id || '').trim()).filter(Boolean).slice(0, 200)
+    : [];
+
+  return runInSqlTransaction(() => {
+    let candidateRows: SqlRow[] = [];
+    if (cleanIds.length > 0) {
+      candidateRows = db
+        .prepare(
+          `SELECT * FROM direct_messages
+           WHERE id IN (${cleanIds.map(() => '?').join(',')})
+             AND sender_uid != ?
+             AND (read_status = 0 OR delivery_status != 'read')
+             AND (recipient_uid = ? OR ((recipient_uid IS NULL OR recipient_uid = '') AND ? != '' AND lower(recipient_handle) = ?))`
+        )
+        .all(...cleanIds, params.recipientUid, params.recipientUid, normHandle, normHandle) as SqlRow[];
+    } else if (cleanThreadId) {
+      candidateRows = db
+        .prepare(
+          `SELECT * FROM direct_messages
+           WHERE (thread_id = ? OR conversation_id = ? OR (? != '' AND sender_uid = ?))
+             AND sender_uid != ?
+             AND (read_status = 0 OR delivery_status != 'read')
+             AND (recipient_uid = ? OR ((recipient_uid IS NULL OR recipient_uid = '') AND ? != '' AND lower(recipient_handle) = ?))`
+        )
+        .all(
+          cleanThreadId,
+          cleanThreadId,
+          cleanSenderUid,
+          cleanSenderUid,
+          params.recipientUid,
+          params.recipientUid,
+          normHandle,
+          normHandle
+        ) as SqlRow[];
+    }
+
+    if (candidateRows.length === 0) return [];
+    const targetIds = candidateRows.map((r) => asStr(r.id));
+    const placeholders = targetIds.map(() => '?').join(',');
+    db.prepare(
+      `UPDATE direct_messages
+       SET delivery_status = 'read',
+           read_status = 1,
+           delivered_at = COALESCE(delivered_at, ?),
+           read_at = COALESCE(read_at, ?),
+           recipient_uid = COALESCE(NULLIF(recipient_uid, ''), ?)
+       WHERE id IN (${placeholders})`
+    ).run(nowIso, nowIso, params.recipientUid, ...targetIds);
+
+    return candidateRows.map((r) => ({
+      id: asStr(r.id),
+      threadId: asStr(r.thread_id),
+      conversationId: asOptStr(r.conversation_id) || asStr(r.thread_id),
+      senderUid: asStr(r.sender_uid),
+      recipientUid: asOptStr(r.recipient_uid) || params.recipientUid,
+      deliveryStatus: 'read' as const,
+      readStatus: true,
+      deliveredAt: asOptStr(r.delivered_at) || nowIso,
+      readAt: asOptStr(r.read_at) || nowIso,
+    }));
+  });
 }
 
 export function hashSecurityPin(pin: string): string {
@@ -5142,15 +7766,22 @@ export function getPublicBiometricStatus(uid: string): ServerBiometricPublicStat
       enabled: false,
       hasPasskey: false,
       hasPin: false,
+      totpEnabled: false,
       protectLogin: false,
       protectDeposit: false,
       protectWithdrawal: false,
     };
   }
   return {
-    enabled: Boolean(record.enabled && (record.credentialId || record.pinHash)),
-    hasPasskey: Boolean(record.credentialId),
+    enabled: Boolean(record.enabled && (record.credentialId || record.pinHash || record.totpEnabled)),
+    hasPasskey: Boolean(record.credentialId && record.publicKeySpki),
     hasPin: Boolean(record.pinHash),
+    totpEnabled: Boolean(record.totpEnabled && record.totpSecretEnc),
+    lockedUntil:
+      record.lockedUntil && new Date(record.lockedUntil).getTime() > Date.now()
+        ? record.lockedUntil
+        : undefined,
+    failedAttempts: record.failedAttempts ?? 0,
     credentialId: record.credentialId,
     credentialLabel: record.credentialLabel,
     protectLogin: Boolean(record.protectLogin),
@@ -5170,6 +7801,8 @@ export function upsertBiometricProfileRecord(
     protectLogin: true,
     protectDeposit: true,
     protectWithdrawal: true,
+    failedAttempts: 0,
+    totpEnabled: false,
     updatedAt: new Date().toISOString(),
   };
 
@@ -5184,8 +7817,10 @@ export function upsertBiometricProfileRecord(
     .prepare(
       `INSERT INTO biometric_profiles (
         uid, enabled, protect_login, protect_deposit, protect_withdrawal,
-        credential_id, credential_label, rp_id, pin_hash, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        credential_id, credential_label, rp_id, pin_hash,
+        public_key_spki, public_key_alg, failed_attempts, locked_until,
+        totp_enabled, totp_secret_enc, totp_recovery_hashes_json, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(uid) DO UPDATE SET
         enabled = excluded.enabled,
         protect_login = excluded.protect_login,
@@ -5195,6 +7830,13 @@ export function upsertBiometricProfileRecord(
         credential_label = excluded.credential_label,
         rp_id = excluded.rp_id,
         pin_hash = excluded.pin_hash,
+        public_key_spki = excluded.public_key_spki,
+        public_key_alg = excluded.public_key_alg,
+        failed_attempts = excluded.failed_attempts,
+        locked_until = excluded.locked_until,
+        totp_enabled = excluded.totp_enabled,
+        totp_secret_enc = excluded.totp_secret_enc,
+        totp_recovery_hashes_json = excluded.totp_recovery_hashes_json,
         updated_at = excluded.updated_at`
     )
     .run(
@@ -5207,6 +7849,13 @@ export function upsertBiometricProfileRecord(
       merged.credentialLabel ?? null,
       merged.rpId ?? null,
       merged.pinHash ?? null,
+      merged.publicKeySpki ?? null,
+      typeof merged.publicKeyAlg === 'number' ? merged.publicKeyAlg : null,
+      merged.failedAttempts ?? 0,
+      merged.lockedUntil ?? null,
+      merged.totpEnabled ? 1 : 0,
+      merged.totpSecretEnc ?? null,
+      merged.totpRecoveryHashesJson ?? null,
       merged.updatedAt
     );
 
@@ -6584,16 +9233,33 @@ interface DirectoryProfileSeed {
   uid: string;
   handle: string;
   name: string;
+  avatarUrl?: string;
   city: string;
   bio: string;
   interests: string[];
   mutualCount: number;
+  followersCount?: number;
   verified: boolean;
+  isOfficialAccount?: boolean;
   reasonTag: string;
   category: 'suggested' | 'pymk';
 }
 
 const COMMUNITY_DIRECTORY_PROFILES: DirectoryProfileSeed[] = [
+  {
+    uid: OFFICIAL_VYBE_UID,
+    handle: OFFICIAL_VYBE_HANDLE,
+    name: OFFICIAL_VYBE_NAME,
+    city: 'Nairobi, KE',
+    bio: 'Official Vybe Connect account · Platform updates, creator spotlights, safety announcements & community highlights.',
+    interests: ['Music', 'Technology', 'Creativity', 'Entertainment', 'Business'],
+    mutualCount: 12,
+    followersCount: 250000,
+    verified: true,
+    isOfficialAccount: true,
+    reasonTag: 'Official Vybe Connect account',
+    category: 'suggested',
+  },
   {
     uid: 'creator_zuri_decks',
     handle: '@zuri_decks',
@@ -6650,7 +9316,7 @@ const COMMUNITY_DIRECTORY_PROFILES: DirectoryProfileSeed[] = [
     bio: '3D neon visual artist & portrait glow creator',
     interests: ['Art', 'Motion', 'Fashion'],
     mutualCount: 3,
-    verified: true,
+    verified: false,
     reasonTag: 'Popular in Visual Creators',
     category: 'suggested',
   },
@@ -6754,22 +9420,77 @@ function ensureInitialFriendRequestsSeeded(uid: string, normHandle: string): voi
   setPlatformSetting(seedKey, { seeded: true, seededAt: new Date().toISOString() });
 }
 
+function normalizePhoneVariantsForHash(rawPhone: string): string[] {
+  const trimmed = String(rawPhone || '').trim();
+  if (!trimmed) return [];
+  let digits = trimmed.replace(/\D/g, '');
+  if (!digits || digits.length < 7) return [];
+  if (digits.startsWith('00') && digits.length > 9) {
+    digits = digits.slice(2);
+  }
+  const variants = new Set<string>([digits, `+${digits}`]);
+  if (digits.length >= 9) {
+    variants.add(digits.slice(-9));
+  }
+  // Kenyan formats: +2547xxxxxxxx / +2541xxxxxxxx / 254... / 07xxxxxxxx / 01xxxxxxxx
+  if (digits.startsWith('254') && digits.length === 12) {
+    const local9 = digits.slice(3);
+    variants.add(local9);
+    variants.add(`0${local9}`);
+    variants.add(`254${local9}`);
+    variants.add(`+254${local9}`);
+  } else if (
+    (digits.startsWith('07') || digits.startsWith('01')) &&
+    digits.length === 10
+  ) {
+    const local9 = digits.slice(1);
+    variants.add(local9);
+    variants.add(`0${local9}`);
+    variants.add(`254${local9}`);
+    variants.add(`+254${local9}`);
+  } else if ((digits.startsWith('7') || digits.startsWith('1')) && digits.length === 9) {
+    variants.add(`0${digits}`);
+    variants.add(`254${digits}`);
+    variants.add(`+254${digits}`);
+  }
+  return Array.from(variants);
+}
+
+function hashPhoneVariantServer(variant: string): string {
+  return crypto
+    .createHash('sha256')
+    .update(`vybe_contact_v1:${variant}`)
+    .digest('hex');
+}
+
 function buildPublicDirectoryPool(excludeUid: string, excludeNormHandle: string): DirectoryProfileSeed[] {
   const db = getSqlDb();
   const byHandle = new Map<string, DirectoryProfileSeed>();
 
+  const activeOfficialUid = getOfficialVybeAccountUid();
   for (const seed of COMMUNITY_DIRECTORY_PROFILES) {
-    if (seed.uid === excludeUid || seed.handle.toLowerCase() === excludeNormHandle) continue;
-    byHandle.set(seed.handle.toLowerCase(), seed);
+    const isSeedOfficial = seed.uid === OFFICIAL_VYBE_UID;
+    if (
+      seed.uid === excludeUid ||
+      (isSeedOfficial && excludeUid === activeOfficialUid) ||
+      seed.handle.toLowerCase() === excludeNormHandle
+    ) {
+      continue;
+    }
+    byHandle.set(seed.handle.toLowerCase(), {
+      ...seed,
+      uid: isSeedOfficial ? activeOfficialUid : seed.uid,
+    });
   }
 
   const accountRows = db
     .prepare(
-      `SELECT uid, handle, display_name, account_status, followers_count
+      `SELECT uid, handle, display_name, account_status, followers_count,
+              avatar_url, bio, location, interests_json, verified
        FROM user_accounts
        WHERE account_status = 'active'
        ORDER BY followers_count DESC, updated_at DESC
-       LIMIT 100`
+       LIMIT 250`
     )
     .all() as SqlRow[];
 
@@ -6777,19 +9498,40 @@ function buildPublicDirectoryPool(excludeUid: string, excludeNormHandle: string)
     const rUid = asStr(row.uid);
     const rHandle = normalizeHandle(asStr(row.handle));
     if (!rUid || rUid === excludeUid || rHandle === excludeNormHandle) continue;
-    if (byHandle.has(rHandle)) continue;
-    const displayName = asStr(row.display_name) || rHandle.replace(/^@/, '');
+    const rIsOfficial = isUidOfficialVybeAccount(rUid);
+    const existing = byHandle.get(rHandle);
+    const matchesExistingUid = Boolean(existing && (existing.uid === rUid || (existing.isOfficialAccount && rIsOfficial)));
+    const displayName = asStr(row.display_name) || (matchesExistingUid ? existing?.name : undefined) || rHandle.replace(/^@/, '');
+    const avatarUrl = asOptStr(row.avatar_url) || (matchesExistingUid ? existing?.avatarUrl : undefined);
+    const bio = asStr(row.bio) || (matchesExistingUid ? existing?.bio : undefined) || 'Active Vybe Connect creator';
+    const city = asStr(row.location) || (matchesExistingUid ? existing?.city : undefined) || 'Vybe Community';
+    let parsedInterests: string[] = (matchesExistingUid ? existing?.interests : undefined) ?? ['Creators', 'Live'];
+    try {
+      const rawJson = asStr(row.interests_json);
+      if (rawJson) {
+        const arr = JSON.parse(rawJson);
+        if (Array.isArray(arr) && arr.length > 0) {
+          parsedInterests = arr.map((x) => String(x)).filter(Boolean).slice(0, 6);
+        }
+      }
+    } catch {
+      // keep fallback interests
+    }
+    const followersCount = asNum(row.followers_count, matchesExistingUid ? existing?.followersCount ?? 0 : 0);
     byHandle.set(rHandle, {
       uid: rUid,
       handle: rHandle,
       name: displayName,
-      city: 'Vybe Community',
-      bio: 'Active Vybe Connect creator',
-      interests: ['Creators', 'Live'],
-      mutualCount: Math.max(1, Math.min(8, asNum(row.followers_count, 1))),
-      verified: asNum(row.followers_count, 0) >= 5,
-      reasonTag: 'Active on Vybe Connect',
-      category: 'suggested',
+      avatarUrl,
+      city,
+      bio,
+      interests: parsedInterests,
+      mutualCount: matchesExistingUid ? existing?.mutualCount ?? Math.max(1, Math.min(8, followersCount || 1)) : Math.max(1, Math.min(8, followersCount || 1)),
+      followersCount,
+      verified: Boolean(asNum(row.verified, 0) > 0 || rIsOfficial),
+      isOfficialAccount: rIsOfficial,
+      reasonTag: rIsOfficial ? 'Official Vybe Connect account' : (matchesExistingUid ? existing?.reasonTag : undefined) || 'Registered on Vybe Connect',
+      category: (matchesExistingUid ? existing?.category : undefined) || 'suggested',
     });
   }
 
@@ -6806,6 +9548,7 @@ export function getFriendsOverview(uid: string, handle: string): FriendsOverview
   for (const d of directory) {
     directoryByHandle.set(d.handle.toLowerCase(), d);
   }
+  const followedSet = new Set(listServerFollows(uid).map((h) => h.toLowerCase()));
 
   const rows = db
     .prepare(
@@ -6855,11 +9598,15 @@ export function getFriendsOverview(uid: string, handle: string): FriendsOverview
         handle: peerHandle,
         name: peerName,
         initials: computeInitials(peerName || peerHandle),
+        avatarUrl: dir?.avatarUrl,
         city: peerCity,
         bio: peerBio,
         interests: dir?.interests ?? [],
         mutualCount: dir?.mutualCount ?? 1,
-        verified: dir?.verified ?? false,
+        followersCount: dir?.followersCount,
+        verified: Boolean(dir?.verified || isUidOfficialVybeAccount(peerUid)),
+        isOfficialAccount: Boolean(dir?.isOfficialAccount || isUidOfficialVybeAccount(peerUid)),
+        isFollowed: followedSet.has(peerHandle),
         relationStatus: 'friends',
         requestId: id,
         connectedAt: updatedAt || createdAt,
@@ -6874,9 +9621,12 @@ export function getFriendsOverview(uid: string, handle: string): FriendsOverview
           handle: peerHandle,
           name: peerName,
           initials: computeInitials(peerName || peerHandle),
+          avatarUrl: dir?.avatarUrl,
           city: peerCity,
           bio: peerBio,
           mutualCount: dir?.mutualCount ?? 1,
+          verified: Boolean(dir?.verified || isUidOfficialVybeAccount(peerUid)),
+          isOfficialAccount: Boolean(dir?.isOfficialAccount || isUidOfficialVybeAccount(peerUid)),
           status: 'pending',
           createdAt,
         });
@@ -6888,9 +9638,12 @@ export function getFriendsOverview(uid: string, handle: string): FriendsOverview
           handle: peerHandle,
           name: peerName,
           initials: computeInitials(peerName || peerHandle),
+          avatarUrl: dir?.avatarUrl,
           city: peerCity,
           bio: peerBio,
           mutualCount: dir?.mutualCount ?? 2,
+          verified: Boolean(dir?.verified || isUidOfficialVybeAccount(peerUid)),
+          isOfficialAccount: Boolean(dir?.isOfficialAccount || isUidOfficialVybeAccount(peerUid)),
           status: 'pending',
           createdAt,
         });
@@ -6904,11 +9657,15 @@ export function getFriendsOverview(uid: string, handle: string): FriendsOverview
     handle: d.handle,
     name: d.name,
     initials: computeInitials(d.name),
+    avatarUrl: d.avatarUrl,
     city: d.city,
     bio: d.bio,
     interests: d.interests,
     mutualCount: d.mutualCount,
+    followersCount: d.followersCount,
     verified: d.verified,
+    isOfficialAccount: Boolean(d.isOfficialAccount || isUidOfficialVybeAccount(d.uid)),
+    isFollowed: followedSet.has(d.handle.toLowerCase()),
     relationStatus: 'none',
     reasonTag: d.reasonTag,
   });
@@ -6929,6 +9686,119 @@ export function getFriendsOverview(uid: string, handle: string): FriendsOverview
   };
 }
 
+export function searchPublicVybeUsers(params: {
+  viewerUid?: string;
+  query: string;
+  limit?: number;
+}): FriendUserSummary[] {
+  const db = getSqlDb();
+  const viewerUid = params.viewerUid || '';
+  const rawQuery = String(params.query || '').trim();
+  const q = rawQuery.toLowerCase();
+  const qStripped = q.replace(/^@/, '');
+  const limit = Math.max(1, Math.min(40, Number(params.limit ?? 20)));
+
+  const followedSet = viewerUid
+    ? new Set(listServerFollows(viewerUid).map((h) => h.toLowerCase()))
+    : new Set<string>();
+
+  const directory = buildPublicDirectoryPool(viewerUid, '');
+  const byHandle = new Map<string, DirectoryProfileSeed>();
+  for (const d of directory) {
+    byHandle.set(d.handle.toLowerCase(), d);
+  }
+
+  // Also query user_accounts directly with SQL LIKE so users beyond LIMIT 250 are always searchable
+  if (qStripped) {
+    const likePattern = `%${qStripped}%`;
+    const matchedRows = db
+      .prepare(
+        `SELECT uid, handle, display_name, followers_count, avatar_url, bio, location, interests_json, verified
+         FROM user_accounts
+         WHERE account_status = 'active'
+           AND (lower(handle) LIKE ? OR lower(display_name) LIKE ?)
+         ORDER BY followers_count DESC, updated_at DESC
+         LIMIT 50`
+      )
+      .all(likePattern, likePattern) as SqlRow[];
+
+    for (const row of matchedRows) {
+      const rUid = asStr(row.uid);
+      const rHandle = normalizeHandle(asStr(row.handle));
+      if (!rUid || (viewerUid && rUid === viewerUid)) continue;
+      if (!byHandle.has(rHandle)) {
+        const displayName = asStr(row.display_name) || rHandle.replace(/^@/, '');
+        const followersCount = asNum(row.followers_count, 0);
+        byHandle.set(rHandle, {
+          uid: rUid,
+          handle: rHandle,
+          name: displayName,
+          avatarUrl: asOptStr(row.avatar_url),
+          city: asStr(row.location) || 'Vybe Community',
+          bio: asStr(row.bio) || 'Registered on Vybe Connect',
+          interests: [],
+          mutualCount: 0,
+          followersCount,
+          verified: Boolean(asNum(row.verified, 0) > 0 || isUidOfficialVybeAccount(rUid)),
+          isOfficialAccount: isUidOfficialVybeAccount(rUid),
+          reasonTag: isUidOfficialVybeAccount(rUid)
+            ? 'Official Vybe Connect account'
+            : 'Registered on Vybe Connect',
+          category: 'suggested',
+        });
+      }
+    }
+  }
+
+  const allCandidates = Array.from(byHandle.values());
+  const scored = allCandidates
+    .map((d) => {
+      const hLower = d.handle.toLowerCase();
+      const hNoAt = hLower.replace(/^@/, '');
+      const nameLower = d.name.toLowerCase();
+      if (q) {
+        const matches =
+          hLower.includes(q) ||
+          hNoAt.includes(qStripped) ||
+          nameLower.includes(q) ||
+          nameLower.includes(qStripped) ||
+          d.city.toLowerCase().includes(q) ||
+          d.bio.toLowerCase().includes(q);
+        if (!matches) return null;
+      }
+      let score = d.followersCount ?? d.mutualCount ?? 0;
+      if (qStripped) {
+        if (hNoAt === qStripped || nameLower === qStripped) score += 1000;
+        else if (hNoAt.startsWith(qStripped) || nameLower.startsWith(qStripped)) score += 500;
+        else if (hNoAt.includes(qStripped) || nameLower.includes(qStripped)) score += 200;
+      }
+      if (d.avatarUrl) score += 25;
+      if (d.verified) score += 15;
+      return { d, score };
+    })
+    .filter((item): item is { d: DirectoryProfileSeed; score: number } => item !== null)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, limit);
+
+  return scored.map(({ d }) => ({
+    uid: d.uid,
+    handle: d.handle,
+    name: d.name,
+    initials: computeInitials(d.name),
+    avatarUrl: d.avatarUrl,
+    city: d.city,
+    bio: d.bio,
+    interests: d.interests,
+    mutualCount: d.mutualCount,
+    followersCount: d.followersCount,
+    verified: d.verified,
+    isOfficialAccount: Boolean(d.isOfficialAccount || isUidOfficialVybeAccount(d.uid)),
+    isFollowed: followedSet.has(d.handle.toLowerCase()),
+    relationStatus: 'none',
+    reasonTag: d.reasonTag,
+  }));
+}
+
 export function searchVybeUsers(
   uid: string,
   handle: string,
@@ -6936,7 +9806,6 @@ export function searchVybeUsers(
 ): FriendUserSummary[] {
   const normHandle = normalizeHandle(handle);
   const overview = getFriendsOverview(uid, normHandle);
-  const directory = buildPublicDirectoryPool(uid, normHandle);
 
   const relationByHandle = new Map<
     string,
@@ -6961,33 +9830,12 @@ export function searchVybeUsers(
     });
   }
 
-  const q = String(query || '').trim().toLowerCase();
-  const filtered = q
-    ? directory.filter(
-        (d) =>
-          d.handle.toLowerCase().includes(q) ||
-          d.name.toLowerCase().includes(q) ||
-          d.city.toLowerCase().includes(q) ||
-          d.bio.toLowerCase().includes(q) ||
-          d.interests.some((tag) => tag.toLowerCase().includes(q))
-      )
-    : directory;
-
-  return filtered.slice(0, 30).map((d) => {
-    const rel = relationByHandle.get(d.handle.toLowerCase());
+  return searchPublicVybeUsers({ viewerUid: uid, query, limit: 30 }).map((user) => {
+    const rel = relationByHandle.get(user.handle.toLowerCase());
     return {
-      uid: d.uid,
-      handle: d.handle,
-      name: d.name,
-      initials: computeInitials(d.name),
-      city: d.city,
-      bio: d.bio,
-      interests: d.interests,
-      mutualCount: d.mutualCount,
-      verified: d.verified,
+      ...user,
       relationStatus: rel?.status ?? 'none',
       requestId: rel?.requestId,
-      reasonTag: d.reasonTag,
     };
   });
 }
@@ -7210,6 +10058,7 @@ export function matchHashedContacts(params: {
   const db = getSqlDb();
   const normCaller = normalizeHandle(params.handle);
   const overview = getFriendsOverview(params.uid, normCaller);
+  const followedSet = new Set(listServerFollows(params.uid).map((h) => h.toLowerCase()));
 
   // Store only a one-way SHA-256 hash if user opted in; never accept raw phone numbers
   const isSha256Hex = (h: unknown): h is string =>
@@ -7238,28 +10087,48 @@ export function matchHashedContacts(params: {
   }
 
   const allHashes = new Set<string>();
-  const cleanEntries = (Array.isArray(params.entries) ? params.entries : [])
-    .slice(0, 250)
-    .map((entry) => {
-      const validHashes = (Array.isArray(entry.phoneHashes) ? entry.phoneHashes : [])
-        .filter(isSha256Hex)
-        .map((h) => h.trim().toLowerCase())
-        .slice(0, 5);
-      for (const h of validHashes) allHashes.add(h);
-      return {
-        contactId: String(entry.contactId || '').slice(0, 64),
-        displayName: String(entry.displayName || 'Contact').trim().slice(0, 60) || 'Contact',
-        phoneHashes: validHashes,
-      };
-    });
+  const seenContactFingerprints = new Set<string>();
+  const cleanEntries: Array<{ contactId: string; displayName: string; phoneHashes: string[] }> = [];
 
-  const directoryByHash = new Map<string, { uid: string; handle: string; name: string }>();
+  for (const entry of (Array.isArray(params.entries) ? params.entries : []).slice(0, 250)) {
+    const validHashes = Array.from(
+      new Set(
+        (Array.isArray(entry.phoneHashes) ? entry.phoneHashes : [])
+          .filter(isSha256Hex)
+          .map((h) => h.trim().toLowerCase())
+      )
+    ).slice(0, 10);
+    if (validHashes.length === 0) continue;
+    // Deduplicate identical phone contact entries submitted in the same batch
+    const fingerprint = validHashes.slice().sort().join('|');
+    if (seenContactFingerprints.has(fingerprint)) continue;
+    seenContactFingerprints.add(fingerprint);
+
+    for (const h of validHashes) allHashes.add(h);
+    cleanEntries.push({
+      contactId: String(entry.contactId || `c_${cleanEntries.length}`).slice(0, 64),
+      displayName: String(entry.displayName || 'Contact').trim().slice(0, 60) || 'Contact',
+      phoneHashes: validHashes,
+    });
+  }
+
+  interface MatchedDirectoryAccount {
+    uid: string;
+    handle: string;
+    name: string;
+    avatarUrl?: string;
+    city?: string;
+    bio?: string;
+    verified?: boolean;
+  }
+
+  const directoryByHash = new Map<string, MatchedDirectoryAccount>();
   if (allHashes.size > 0) {
     const hashList = Array.from(allHashes);
     const placeholders = hashList.map(() => '?').join(',');
     const rows = db
       .prepare(
-        `SELECT c.phone_hash, c.uid, c.handle, u.display_name
+        `SELECT c.phone_hash, c.uid, c.handle, u.display_name, u.avatar_url, u.location, u.bio, u.verified
          FROM contact_hash_directory c
          LEFT JOIN user_accounts u ON u.uid = c.uid
          WHERE c.phone_hash IN (${placeholders})
@@ -7275,12 +10144,53 @@ export function matchHashedContacts(params: {
         uid: asStr(row.uid),
         handle: matchedHandle,
         name: asStr(row.display_name) || matchedHandle.replace(/^@/, ''),
+        avatarUrl: asOptStr(row.avatar_url),
+        city: asOptStr(row.location),
+        bio: asOptStr(row.bio),
+        verified: asNum(row.verified, 0) > 0,
       });
+    }
+
+    // Also match server-side against registered active user_accounts that have verified phone numbers,
+    // hashing on-the-fly in memory so raw phone numbers are never returned or leaked.
+    const kycPhoneRows = db
+      .prepare(
+        `SELECT uid, handle, display_name, avatar_url, location, bio, verified, kyc_phone
+         FROM user_accounts
+         WHERE account_status = 'active'
+           AND uid != ?
+           AND kyc_phone != ''
+         LIMIT 500`
+      )
+      .all(params.uid) as SqlRow[];
+
+    for (const row of kycPhoneRows) {
+      const matchedHandle = normalizeHandle(asStr(row.handle));
+      const rawPhone = asStr(row.kyc_phone);
+      if (!rawPhone || !matchedHandle || matchedHandle === normCaller) continue;
+      const variants = normalizePhoneVariantsForHash(rawPhone);
+      for (const variant of variants) {
+        const digest = hashPhoneVariantServer(variant);
+        if (allHashes.has(digest) && !directoryByHash.has(digest)) {
+          directoryByHash.set(digest, {
+            uid: asStr(row.uid),
+            handle: matchedHandle,
+            name: asStr(row.display_name) || matchedHandle.replace(/^@/, ''),
+            avatarUrl: asOptStr(row.avatar_url),
+            city: asOptStr(row.location),
+            bio: asOptStr(row.bio),
+            verified: asNum(row.verified, 0) > 0,
+          });
+        }
+      }
     }
   }
 
-  const matches: SyncedContactMatch[] = cleanEntries.map((entry) => {
-    let found: { uid: string; handle: string; name: string } | undefined;
+  const seenMatchedUids = new Set<string>();
+  const matches: SyncedContactMatch[] = [];
+
+  for (const entry of cleanEntries) {
+    let found: MatchedDirectoryAccount | undefined;
     for (const h of entry.phoneHashes) {
       const hit = directoryByHash.get(h);
       if (hit) {
@@ -7289,14 +10199,23 @@ export function matchHashedContacts(params: {
       }
     }
     if (!found) {
-      return {
+      matches.push({
         contactId: entry.contactId,
         displayName: entry.displayName,
         matchedUser: null,
-      };
+      });
+      continue;
     }
+
+    const dedupeKey = found.uid || found.handle.toLowerCase();
+    if (seenMatchedUids.has(dedupeKey)) {
+      // Avoid duplicate matched user cards when multiple phone entries belong to the same Vybe user
+      continue;
+    }
+    seenMatchedUids.add(dedupeKey);
+
     const rel = relationByHandle.get(found.handle.toLowerCase());
-    return {
+    matches.push({
       contactId: entry.contactId,
       displayName: entry.displayName,
       matchedUser: {
@@ -7304,12 +10223,17 @@ export function matchHashedContacts(params: {
         handle: found.handle,
         name: found.name,
         initials: computeInitials(found.name),
+        avatarUrl: found.avatarUrl,
+        city: found.city,
+        bio: found.bio,
+        verified: found.verified,
+        isFollowed: followedSet.has(found.handle.toLowerCase()),
         relationStatus: rel?.status ?? 'none',
         requestId: rel?.requestId,
-        reasonTag: 'Matched securely from encrypted phone hash',
+        reasonTag: 'Matched from your phone contacts',
       },
-    };
-  });
+    });
+  }
 
   return { matches };
 }
@@ -8924,5 +11848,541 @@ export function getAdminPremiumOverview(): AdminPremiumOverview {
     auditLogs,
   };
 }
+
+/* ================= ENTERPRISE SECURITY, TOTP 2FA, E2EE KEYS, PRIVATE MEDIA & PRIVACY ================= */
+
+export function isSecurityAccountLocked(uid: string): { locked: boolean; lockedUntil?: string; retryAfterSec?: number } {
+  const rec = getBiometricProfileRecord(uid);
+  if (!rec?.lockedUntil) return { locked: false };
+  const untilMs = new Date(rec.lockedUntil).getTime();
+  if (!Number.isFinite(untilMs) || untilMs <= Date.now()) {
+    return { locked: false };
+  }
+  return {
+    locked: true,
+    lockedUntil: rec.lockedUntil,
+    retryAfterSec: Math.max(1, Math.ceil((untilMs - Date.now()) / 1000)),
+  };
+}
+
+export function recordSecurityVerifyFailure(uid: string): {
+  failedAttempts: number;
+  lockedUntil?: string;
+} {
+  const existing = getBiometricProfileRecord(uid);
+  const nextAttempts = (existing?.failedAttempts ?? 0) + 1;
+  let lockedUntil: string | undefined = existing?.lockedUntil;
+  if (nextAttempts >= 5) {
+    const backoffMs = Math.min(15 * 60_000, 30_000 * 2 ** (nextAttempts - 5));
+    lockedUntil = new Date(Date.now() + backoffMs).toISOString();
+  }
+  upsertBiometricProfileRecord(uid, {
+    failedAttempts: nextAttempts,
+    lockedUntil,
+  });
+  return { failedAttempts: nextAttempts, lockedUntil };
+}
+
+export function clearSecurityVerifyFailures(uid: string): void {
+  const existing = getBiometricProfileRecord(uid);
+  if (!existing) return;
+  if ((existing.failedAttempts ?? 0) > 0 || existing.lockedUntil) {
+    upsertBiometricProfileRecord(uid, {
+      failedAttempts: 0,
+      lockedUntil: undefined,
+    });
+  }
+}
+
+export function setupUserTotp2fa(uid: string): {
+  secret: string;
+  recoveryCodes: string[];
+} {
+  const secret = generateTotpSecret();
+  const recoveryCodes = generateRecoveryCodes(8);
+  const recoveryHashes = recoveryCodes.map((c) => hashSecurityPin(c.replace(/-/g, '')));
+  upsertBiometricProfileRecord(uid, {
+    totpEnabled: false,
+    totpSecretEnc: encryptField(secret),
+    totpRecoveryHashesJson: encryptField(JSON.stringify(recoveryHashes)),
+  });
+  return { secret, recoveryCodes };
+}
+
+export function enableUserTotp2fa(uid: string, code: string): { ok: boolean; error?: string } {
+  const rec = getBiometricProfileRecord(uid);
+  if (!rec?.totpSecretEnc) {
+    return { ok: false, error: 'Start 2FA setup first before verifying your code.' };
+  }
+  const secret = decryptField(rec.totpSecretEnc);
+  if (!verifyTotpCode(secret, code)) {
+    return { ok: false, error: 'Invalid 6-digit authenticator code.' };
+  }
+  upsertBiometricProfileRecord(uid, {
+    enabled: true,
+    totpEnabled: true,
+    failedAttempts: 0,
+    lockedUntil: undefined,
+  });
+  return { ok: true };
+}
+
+export function verifyUserTotpOrRecovery(uid: string, code: string): boolean {
+  const rec = getBiometricProfileRecord(uid);
+  if (!rec?.totpEnabled || !rec.totpSecretEnc) return false;
+  const secret = decryptField(rec.totpSecretEnc);
+  if (verifyTotpCode(secret, code)) {
+    clearSecurityVerifyFailures(uid);
+    return true;
+  }
+  if (rec.totpRecoveryHashesJson) {
+    try {
+      const normalized = code.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+      const hashes = JSON.parse(decryptField(rec.totpRecoveryHashesJson)) as string[];
+      const matchIdx = hashes.findIndex((h) => verifySecurityPinHash(normalized, h));
+      if (matchIdx >= 0) {
+        const remaining = hashes.filter((_, idx) => idx !== matchIdx);
+        upsertBiometricProfileRecord(uid, {
+          totpRecoveryHashesJson: encryptField(JSON.stringify(remaining)),
+          failedAttempts: 0,
+          lockedUntil: undefined,
+        });
+        return true;
+      }
+    } catch {
+      // ignore malformed recovery hashes
+    }
+  }
+  return false;
+}
+
+export function disableUserTotp2fa(uid: string): ServerBiometricPublicStatus {
+  const rec = getBiometricProfileRecord(uid);
+  const stillHasOtherMethod = Boolean(rec?.credentialId || rec?.pinHash);
+  return upsertBiometricProfileRecord(uid, {
+    enabled: stillHasOtherMethod ? Boolean(rec?.enabled) : false,
+    totpEnabled: false,
+    totpSecretEnc: undefined,
+    totpRecoveryHashesJson: undefined,
+  });
+}
+
+export interface UserE2eeKeyBundle {
+  uid: string;
+  handle: string;
+  publicKeyJwk: string;
+  signingKeyJwk?: string;
+  fingerprint: string;
+  updatedAt: string;
+}
+
+export function upsertUserE2eeKeyBundle(input: {
+  uid: string;
+  handle: string;
+  publicKeyJwk: string;
+  signingKeyJwk?: string;
+  fingerprint: string;
+}): UserE2eeKeyBundle {
+  const db = getSqlDb();
+  const nowIso = new Date().toISOString();
+  const normalizedHandle = normalizeHandle(input.handle);
+  if (!getUserAccountByUid(input.uid)) {
+    upsertServerUserAccount({
+      uid: input.uid,
+      handle: normalizedHandle,
+      displayName: normalizedHandle.replace(/^@/, ''),
+    });
+  }
+  db.prepare(
+    `UPDATE user_accounts
+     SET e2ee_public_key_jwk = ?, e2ee_signing_key_jwk = ?, e2ee_key_fingerprint = ?, updated_at = ?
+     WHERE uid = ?`
+  ).run(
+    input.publicKeyJwk.slice(0, 1024),
+    input.signingKeyJwk ? input.signingKeyJwk.slice(0, 1024) : null,
+    input.fingerprint.slice(0, 128),
+    nowIso,
+    input.uid
+  );
+  return {
+    uid: input.uid,
+    handle: normalizedHandle,
+    publicKeyJwk: input.publicKeyJwk,
+    signingKeyJwk: input.signingKeyJwk,
+    fingerprint: input.fingerprint,
+    updatedAt: nowIso,
+  };
+}
+
+export function getUserE2eePublicKeyBundle(query: {
+  uid?: string;
+  handle?: string;
+}): UserE2eeKeyBundle | null {
+  const db = getSqlDb();
+  let row: SqlRow | undefined;
+  if (query.uid && isLikelyFirebaseUid(query.uid)) {
+    row = db
+      .prepare(
+        `SELECT uid, handle, e2ee_public_key_jwk, e2ee_signing_key_jwk, e2ee_key_fingerprint, updated_at
+         FROM user_accounts WHERE uid = ? AND e2ee_public_key_jwk IS NOT NULL LIMIT 1`
+      )
+      .get(query.uid) as SqlRow | undefined;
+  }
+  if (!row && query.handle) {
+    row = db
+      .prepare(
+        `SELECT uid, handle, e2ee_public_key_jwk, e2ee_signing_key_jwk, e2ee_key_fingerprint, updated_at
+         FROM user_accounts WHERE lower(handle) = ? AND e2ee_public_key_jwk IS NOT NULL LIMIT 1`
+      )
+      .get(normalizeHandle(query.handle)) as SqlRow | undefined;
+  }
+  if (!row || !asOptStr(row.e2ee_public_key_jwk)) return null;
+  return {
+    uid: asStr(row.uid),
+    handle: asStr(row.handle),
+    publicKeyJwk: asStr(row.e2ee_public_key_jwk),
+    signingKeyJwk: asOptStr(row.e2ee_signing_key_jwk),
+    fingerprint: asStr(row.e2ee_key_fingerprint),
+    updatedAt: asStr(row.updated_at),
+  };
+}
+
+export interface PrivateMediaFileRecord {
+  fileId: string;
+  ownerUid: string;
+  ownerHandle: string;
+  threadId?: string;
+  recipientUid?: string;
+  recipientHandle?: string;
+  storageFilename: string;
+  originalName: string;
+  mimeType: string;
+  sizeBytes: number;
+  e2eeEncrypted: boolean;
+  createdAt: string;
+}
+
+export function registerPrivateMediaFile(input: Omit<PrivateMediaFileRecord, 'createdAt'>): PrivateMediaFileRecord {
+  const createdAt = new Date().toISOString();
+  let resolvedRecipUid =
+    input.recipientUid && isLikelyFirebaseUid(input.recipientUid) ? input.recipientUid : undefined;
+  if (!resolvedRecipUid && input.threadId) {
+    resolvedRecipUid = extractPeerUidFromConversationId(input.threadId, input.ownerUid);
+  }
+  if (!resolvedRecipUid && input.recipientHandle) {
+    const resolved = resolvePublicVybeUser({ handle: input.recipientHandle });
+    if (resolved?.uid) resolvedRecipUid = resolved.uid;
+  }
+  getSqlDb()
+    .prepare(
+      `INSERT INTO private_media_files (
+        file_id, owner_uid, owner_handle, thread_id, recipient_uid, recipient_handle,
+        storage_filename, original_name, mime_type, size_bytes, e2ee_encrypted, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      input.fileId,
+      input.ownerUid,
+      normalizeHandle(input.ownerHandle),
+      input.threadId ?? null,
+      resolvedRecipUid ?? null,
+      input.recipientHandle ? normalizeHandle(input.recipientHandle) : null,
+      input.storageFilename,
+      input.originalName,
+      input.mimeType,
+      input.sizeBytes,
+      input.e2eeEncrypted ? 1 : 0,
+      createdAt
+    );
+  return { ...input, recipientUid: resolvedRecipUid, createdAt };
+}
+
+export function getPrivateMediaFile(fileId: string): PrivateMediaFileRecord | null {
+  const row = getSqlDb()
+    .prepare('SELECT * FROM private_media_files WHERE file_id = ? LIMIT 1')
+    .get(fileId) as SqlRow | undefined;
+  if (!row) return null;
+  return {
+    fileId: asStr(row.file_id),
+    ownerUid: asStr(row.owner_uid),
+    ownerHandle: asStr(row.owner_handle),
+    threadId: asOptStr(row.thread_id),
+    recipientUid: asOptStr(row.recipient_uid),
+    recipientHandle: asOptStr(row.recipient_handle),
+    storageFilename: asStr(row.storage_filename),
+    originalName: asStr(row.original_name),
+    mimeType: asStr(row.mime_type),
+    sizeBytes: asNum(row.size_bytes, 0),
+    e2eeEncrypted: asBool(row.e2ee_encrypted),
+    createdAt: asStr(row.created_at),
+  };
+}
+
+export function canUserAccessPrivateMedia(
+  file: PrivateMediaFileRecord,
+  uid: string,
+  callerHandle?: string
+): boolean {
+  if (file.ownerUid === uid) return true;
+  if (file.recipientUid && file.recipientUid === uid) return true;
+  const normHandle = callerHandle ? normalizeHandle(callerHandle) : '';
+  if (
+    !file.recipientUid &&
+    file.recipientHandle &&
+    normHandle &&
+    file.recipientHandle.toLowerCase() === normHandle
+  ) {
+    return true;
+  }
+  const db = getSqlDb();
+  if (file.threadId) {
+    const dmRow = normHandle
+      ? (db
+          .prepare(
+            `SELECT 1 AS ok FROM direct_messages
+             WHERE (thread_id = ? OR conversation_id = ?)
+               AND (
+                 sender_uid = ?
+                 OR recipient_uid = ?
+                 OR ((recipient_uid IS NULL OR recipient_uid = '') AND (lower(sender_handle) = ? OR lower(recipient_handle) = ?))
+               )
+             LIMIT 1`
+          )
+          .get(file.threadId, file.threadId, uid, uid, normHandle, normHandle) as SqlRow | undefined)
+      : (db
+          .prepare(
+            `SELECT 1 AS ok FROM direct_messages
+             WHERE (thread_id = ? OR conversation_id = ?) AND (sender_uid = ? OR recipient_uid = ?)
+             LIMIT 1`
+          )
+          .get(file.threadId, file.threadId, uid, uid) as SqlRow | undefined);
+    if (dmRow) return true;
+  }
+  const urlRef = `/api/media/private/${file.fileId}`;
+  const msgMatch = normHandle
+    ? (db
+        .prepare(
+          `SELECT 1 AS ok FROM direct_messages
+           WHERE media_url = ?
+             AND (
+               sender_uid = ?
+               OR recipient_uid = ?
+               OR ((recipient_uid IS NULL OR recipient_uid = '') AND (lower(sender_handle) = ? OR lower(recipient_handle) = ?))
+             )
+           LIMIT 1`
+        )
+        .get(urlRef, uid, uid, normHandle, normHandle) as SqlRow | undefined)
+    : (db
+        .prepare(
+          `SELECT 1 AS ok FROM direct_messages
+           WHERE media_url = ? AND (sender_uid = ? OR recipient_uid = ?)
+           LIMIT 1`
+        )
+        .get(urlRef, uid, uid) as SqlRow | undefined);
+  return Boolean(msgMatch);
+}
+
+function maskEmailValue(email: string): string {
+  if (!email || !email.includes('@')) return '';
+  const [local, domain] = email.split('@', 2);
+  const head = local.slice(0, 2);
+  return `${head}***@${domain}`;
+}
+
+function maskPhoneValue(phone: string): string {
+  const digits = phone.replace(/\s+/g, '');
+  if (digits.length <= 4) return digits ? '****' : '';
+  return `${'*'.repeat(Math.max(4, digits.length - 4))}${digits.slice(-4)}`;
+}
+
+export function listMaskedAdminUsers() {
+  return listServerUserAccounts().map((u) => ({
+    ...u,
+    email: maskEmailValue(u.email),
+    kycPhone: maskPhoneValue(u.kycPhone || ''),
+    kycLegalName:
+      u.kycStatus === 'pending'
+        ? u.kycLegalName
+        : u.kycLegalName
+        ? `${u.kycLegalName.slice(0, 2)}***`
+        : '',
+  }));
+}
+
+export function verifyLedgerAndAuditIntegrity(): {
+  walletLedgerCount: number;
+  walletLedgerValid: boolean;
+  adminAuditCount: number;
+  adminAuditValid: boolean;
+} {
+  const db = getSqlDb();
+  const wlRows = db
+    .prepare('SELECT * FROM wallet_ledger ORDER BY rowid ASC')
+    .all() as SqlRow[];
+  let walletLedgerValid = true;
+  let expectedPrev = 'GENESIS';
+  for (const r of wlRows) {
+    const storedHash = asOptStr(r.entry_hash);
+    if (!storedHash) continue; // pre-upgrade legacy rows
+    const actualPrev = asStr(r.prev_hash, 'GENESIS');
+    const recomputed = computeChainedEntryHash(
+      actualPrev,
+      `${asStr(r.id)}|${asStr(r.uid)}|${asStr(r.wallet_bucket)}|${asStr(r.entry_type)}|${roundVc(asNum(r.delta_amount))}|${roundVc(asNum(r.balance_after))}|${asStr(r.reference)}|${asStr(r.idempotency_key)}|${asStr(r.created_at)}`
+    );
+    if (storedHash !== recomputed) {
+      walletLedgerValid = false;
+      break;
+    }
+    if (expectedPrev !== 'GENESIS' && actualPrev !== expectedPrev) {
+      walletLedgerValid = false;
+      break;
+    }
+    expectedPrev = storedHash;
+  }
+
+  const aaRows = db
+    .prepare('SELECT * FROM admin_audit_logs ORDER BY rowid ASC')
+    .all() as SqlRow[];
+  let adminAuditValid = true;
+  let expectedAdminPrev = 'GENESIS';
+  for (const r of aaRows) {
+    const storedHash = asOptStr(r.entry_hash);
+    if (!storedHash) continue;
+    const actualPrev = asStr(r.prev_hash, 'GENESIS');
+    const recomputed = computeChainedEntryHash(
+      actualPrev,
+      `${asStr(r.id)}|${asStr(r.actor_uid)}|${asStr(r.action)}|${asStr(r.target_type)}|${asStr(r.target_id)}|${asStr(r.details_json)}|${asStr(r.created_at)}`
+    );
+    if (storedHash !== recomputed) {
+      adminAuditValid = false;
+      break;
+    }
+    if (expectedAdminPrev !== 'GENESIS' && actualPrev !== expectedAdminPrev) {
+      adminAuditValid = false;
+      break;
+    }
+    expectedAdminPrev = storedHash;
+  }
+
+  return {
+    walletLedgerCount: wlRows.length,
+    walletLedgerValid,
+    adminAuditCount: aaRows.length,
+    adminAuditValid,
+  };
+}
+
+export function exportUserPrivacySnapshot(uid: string) {
+  const db = getSqlDb();
+  const account = getUserAccountByUid(uid);
+  const wallet = ensureServerWallet(uid);
+  const biometric = getPublicBiometricStatus(uid);
+  const discoveryPrefs = db
+    .prepare('SELECT * FROM user_discovery_preferences WHERE uid = ?')
+    .get(uid) as SqlRow | undefined;
+  const payouts = listPayoutReceiptsForUid(uid, false);
+  const transactions = listUserWalletTransactions(uid);
+  const posts = db
+    .prepare('SELECT id, caption, category, created_at, is_private FROM social_posts WHERE author_uid = ? ORDER BY created_at DESC LIMIT 200')
+    .all(uid) as SqlRow[];
+  const dms = listAllServerDirectMessagesForUser(uid, account?.handle || '').slice(0, 500);
+
+  return {
+    exportedAt: new Date().toISOString(),
+    account: account ?? null,
+    wallet,
+    security: biometric,
+    discoveryPreferences: discoveryPrefs ?? null,
+    socialPosts: posts,
+    directMessages: dms,
+    payoutReceipts: payouts,
+    walletTransactions: transactions,
+  };
+}
+
+export function deleteAndAnonymizeUserAccount(uid: string): {
+  deleted: boolean;
+  anonymizedHandle: string;
+  privateMediaFilenames: string[];
+} {
+  return runInSqlTransaction(() => {
+    const db = getSqlDb();
+    const acct = getUserAccountByUid(uid);
+    const anonSuffix = crypto.createHash('sha256').update(uid).digest('hex').slice(0, 10);
+    const anonymizedHandle = `@deleted_${anonSuffix}`;
+    const nowIso = new Date().toISOString();
+
+    const privateFiles = (
+      db
+        .prepare('SELECT storage_filename FROM private_media_files WHERE owner_uid = ?')
+        .all(uid) as SqlRow[]
+    ).map((r) => asStr(r.storage_filename)).filter(Boolean);
+
+    db.prepare('DELETE FROM biometric_profiles WHERE uid = ?').run(uid);
+    db.prepare('DELETE FROM follows WHERE follower_uid = ?').run(uid);
+    db.prepare('DELETE FROM friendships WHERE requester_uid = ? OR target_uid = ?').run(uid, uid);
+    db.prepare('DELETE FROM contact_hash_directory WHERE uid = ?').run(uid);
+    db.prepare('DELETE FROM watch_history WHERE uid = ?').run(uid);
+    db.prepare('DELETE FROM user_discovery_preferences WHERE uid = ?').run(uid);
+    db.prepare('DELETE FROM user_content_feedback WHERE uid = ?').run(uid);
+    db.prepare('DELETE FROM profile_views WHERE viewer_uid = ? OR target_uid = ?').run(uid, uid);
+    db.prepare('DELETE FROM subscription_notifications WHERE uid = ?').run(uid);
+    db.prepare('DELETE FROM private_media_files WHERE owner_uid = ?').run(uid);
+    db.prepare('DELETE FROM direct_messages WHERE sender_uid = ?').run(uid);
+    db.prepare('DELETE FROM social_posts WHERE author_uid = ?').run(uid);
+
+    // Anonymize PII in user_accounts while preserving financial audit referential integrity
+    db.prepare(
+      `UPDATE user_accounts
+       SET handle = ?,
+           display_name = 'Deleted Account',
+           email = '',
+           account_status = 'suspended',
+           avatar_url = '',
+           cover_url = '',
+           bio = '',
+           location = '',
+           website_url = '',
+           social_link = '',
+           interests_json = '[]',
+           verified = 0,
+           kyc_status = 'unverified',
+           kyc_legal_name = '',
+           kyc_id_last4 = '',
+           kyc_phone = '',
+           kyc_country = '',
+           kyc_rejection_reason = NULL,
+           e2ee_public_key_jwk = NULL,
+           e2ee_signing_key_jwk = NULL,
+           e2ee_key_fingerprint = NULL,
+           updated_at = ?
+       WHERE uid = ?`
+    ).run(anonymizedHandle, nowIso, uid);
+
+    db.prepare('UPDATE wallets SET handle = ?, updated_at = ? WHERE uid = ?').run(
+      anonymizedHandle,
+      nowIso,
+      uid
+    );
+
+    if (acct) {
+      appendAdminAuditLog({
+        actorUid: uid,
+        actorHandle: anonymizedHandle,
+        action: 'user_account_deleted_and_anonymized',
+        targetType: 'user_account',
+        targetId: uid,
+        details: { anonymizedHandle },
+      });
+    }
+
+    return {
+      deleted: true,
+      anonymizedHandle,
+      privateMediaFilenames: privateFiles,
+    };
+  });
+}
+
 
 

@@ -252,10 +252,16 @@ export function getSqlDb(): DatabaseSync {
     CREATE TABLE IF NOT EXISTS direct_messages (
       id TEXT PRIMARY KEY,
       thread_id TEXT NOT NULL,
+      conversation_id TEXT,
       sender_uid TEXT NOT NULL,
       sender_handle TEXT NOT NULL,
+      recipient_uid TEXT,
       recipient_handle TEXT NOT NULL,
       text TEXT NOT NULL,
+      delivery_status TEXT NOT NULL DEFAULT 'sent',
+      read_status INTEGER NOT NULL DEFAULT 0,
+      delivered_at TEXT,
+      read_at TEXT,
       created_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_dm_thread ON direct_messages(thread_id, created_at DESC);
@@ -764,6 +770,16 @@ export function getSqlDb(): DatabaseSync {
   ensureColumnExists(db, 'social_posts', 'sound_end_sec', 'REAL DEFAULT 0');
   ensureColumnExists(db, 'social_posts', 'video_volume', 'REAL DEFAULT 1');
   ensureColumnExists(db, 'social_posts', 'music_volume', 'REAL DEFAULT 0.8');
+  ensureColumnExists(db, 'social_posts', 'media_id', 'TEXT');
+  ensureColumnExists(db, 'social_posts', 'storage_path', 'TEXT');
+  ensureColumnExists(db, 'social_posts', 'original_storage_path', 'TEXT');
+  ensureColumnExists(db, 'social_posts', 'mime_type', 'TEXT');
+  ensureColumnExists(db, 'social_posts', 'video_codec', 'TEXT');
+  ensureColumnExists(db, 'social_posts', 'audio_codec', 'TEXT');
+  ensureColumnExists(db, 'social_posts', 'duration_sec', 'REAL');
+  ensureColumnExists(db, 'social_posts', 'file_size_bytes', 'INTEGER');
+  ensureColumnExists(db, 'social_posts', 'video_status', "TEXT DEFAULT 'ready'");
+  ensureColumnExists(db, 'social_posts', 'client_request_id', 'TEXT');
 
   ensureColumnExists(db, 'platform_sounds', 'artist', "TEXT NOT NULL DEFAULT ''");
   ensureColumnExists(db, 'platform_sounds', 'album', "TEXT NOT NULL DEFAULT ''");
@@ -802,6 +818,130 @@ export function getSqlDb(): DatabaseSync {
   ensureColumnExists(db, 'direct_messages', 'client_request_id', 'TEXT');
 
   db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_social_posts_author_req
+      ON social_posts(author_uid, client_request_id)
+      WHERE client_request_id IS NOT NULL;
+
+    CREATE TABLE IF NOT EXISTS media_assets (
+      id TEXT PRIMARY KEY,
+      owner_uid TEXT NOT NULL,
+      visibility TEXT NOT NULL DEFAULT 'public',
+      kind TEXT NOT NULL,
+      storage_path TEXT NOT NULL,
+      original_storage_path TEXT,
+      playback_url TEXT NOT NULL,
+      thumbnail_path TEXT,
+      thumbnail_url TEXT,
+      original_name TEXT NOT NULL,
+      mime_type TEXT NOT NULL,
+      size_bytes INTEGER NOT NULL,
+      sha256 TEXT NOT NULL,
+      video_codec TEXT,
+      audio_codec TEXT,
+      width INTEGER,
+      height INTEGER,
+      duration_sec REAL,
+      transcoded INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'ready',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_media_assets_owner_hash
+      ON media_assets(owner_uid, sha256, visibility);
+    CREATE INDEX IF NOT EXISTS idx_media_assets_playback_url
+      ON media_assets(playback_url);
+
+    CREATE TABLE IF NOT EXISTS media_blobs (
+      storage_path TEXT PRIMARY KEY,
+      data BLOB NOT NULL,
+      mime_type TEXT NOT NULL,
+      size_bytes INTEGER NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS wallet_ledger (
+      id TEXT PRIMARY KEY,
+      uid TEXT NOT NULL,
+      wallet_bucket TEXT NOT NULL,
+      entry_type TEXT NOT NULL,
+      delta_amount REAL NOT NULL,
+      balance_after REAL NOT NULL,
+      usd_equivalent REAL NOT NULL DEFAULT 0,
+      reference TEXT NOT NULL,
+      idempotency_key TEXT NOT NULL UNIQUE,
+      metadata_json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_wallet_ledger_uid ON wallet_ledger(uid, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS call_sessions (
+      id TEXT PRIMARY KEY,
+      caller_uid TEXT NOT NULL,
+      caller_handle TEXT NOT NULL,
+      recipient_uid TEXT NOT NULL,
+      recipient_handle TEXT NOT NULL,
+      call_type TEXT NOT NULL,
+      rate_vc_per_min REAL NOT NULL,
+      free_trial_sec INTEGER NOT NULL DEFAULT 0,
+      consent_confirmed INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'ringing',
+      started_at TEXT NOT NULL,
+      connected_at TEXT,
+      last_billed_at TEXT,
+      ended_at TEXT,
+      billed_seconds INTEGER NOT NULL DEFAULT 0,
+      total_charged_vc REAL NOT NULL DEFAULT 0,
+      creator_share_vc REAL NOT NULL DEFAULT 0,
+      platform_share_vc REAL NOT NULL DEFAULT 0,
+      end_reason TEXT,
+      metadata_json TEXT NOT NULL DEFAULT '{}'
+    );
+    CREATE INDEX IF NOT EXISTS idx_call_sessions_caller ON call_sessions(caller_uid, started_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_call_sessions_recipient ON call_sessions(recipient_uid, started_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_call_sessions_status ON call_sessions(status, started_at DESC);
+
+    CREATE TABLE IF NOT EXISTS call_billing_events (
+      id TEXT PRIMARY KEY,
+      session_id TEXT NOT NULL REFERENCES call_sessions(id) ON DELETE CASCADE,
+      idempotency_key TEXT NOT NULL UNIQUE,
+      payer_uid TEXT NOT NULL,
+      recipient_uid TEXT NOT NULL,
+      elapsed_from_sec INTEGER NOT NULL,
+      elapsed_to_sec INTEGER NOT NULL,
+      vc_charged REAL NOT NULL,
+      paid_vc_deducted REAL NOT NULL,
+      bonus_vc_deducted REAL NOT NULL,
+      creator_share_kes REAL NOT NULL,
+      platform_share_kes REAL NOT NULL,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_call_billing_session ON call_billing_events(session_id, created_at ASC);
+
+    CREATE TABLE IF NOT EXISTS vip_limit_requests (
+      id TEXT PRIMARY KEY,
+      uid TEXT NOT NULL,
+      handle TEXT NOT NULL,
+      requested_max_usd REAL NOT NULL,
+      reason TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'pending',
+      reviewed_by_uid TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_vip_limit_uid ON vip_limit_requests(uid, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS admin_audit_logs (
+      id TEXT PRIMARY KEY,
+      actor_uid TEXT NOT NULL,
+      actor_handle TEXT NOT NULL,
+      action TEXT NOT NULL,
+      target_type TEXT NOT NULL,
+      target_id TEXT NOT NULL,
+      details_json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_admin_audit_created ON admin_audit_logs(created_at DESC);
+
     CREATE UNIQUE INDEX IF NOT EXISTS idx_payout_uid_req
     ON payout_receipts(uid, client_request_id)
     WHERE client_request_id IS NOT NULL;
@@ -810,6 +950,64 @@ export function getSqlDb(): DatabaseSync {
     ON direct_messages(sender_uid, client_request_id)
     WHERE client_request_id IS NOT NULL;
   `);
+
+  ensureColumnExists(db, 'payment_transactions', 'requires_review', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumnExists(db, 'payment_transactions', 'review_status', "TEXT NOT NULL DEFAULT 'none'");
+  ensureColumnExists(db, 'payment_transactions', 'reviewed_by_uid', 'TEXT');
+  ensureColumnExists(db, 'payment_transactions', 'reviewed_at', 'TEXT');
+  ensureColumnExists(db, 'user_accounts', 'vip_deposit_limit_usd', 'REAL NOT NULL DEFAULT 500');
+  ensureColumnExists(db, 'user_accounts', 'e2ee_public_key_jwk', 'TEXT');
+  ensureColumnExists(db, 'user_accounts', 'e2ee_signing_key_jwk', 'TEXT');
+  ensureColumnExists(db, 'user_accounts', 'e2ee_key_fingerprint', 'TEXT');
+
+  ensureColumnExists(db, 'biometric_profiles', 'public_key_spki', 'TEXT');
+  ensureColumnExists(db, 'biometric_profiles', 'public_key_alg', 'INTEGER');
+  ensureColumnExists(db, 'biometric_profiles', 'failed_attempts', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumnExists(db, 'biometric_profiles', 'locked_until', 'TEXT');
+  ensureColumnExists(db, 'biometric_profiles', 'totp_enabled', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumnExists(db, 'biometric_profiles', 'totp_secret_enc', 'TEXT');
+  ensureColumnExists(db, 'biometric_profiles', 'totp_recovery_hashes_json', 'TEXT');
+
+  ensureColumnExists(db, 'direct_messages', 'conversation_id', 'TEXT');
+  ensureColumnExists(db, 'direct_messages', 'recipient_uid', 'TEXT');
+  ensureColumnExists(db, 'direct_messages', 'delivery_status', "TEXT NOT NULL DEFAULT 'sent'");
+  ensureColumnExists(db, 'direct_messages', 'read_status', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumnExists(db, 'direct_messages', 'delivered_at', 'TEXT');
+  ensureColumnExists(db, 'direct_messages', 'read_at', 'TEXT');
+  ensureColumnExists(db, 'direct_messages', 'e2ee_version', 'TEXT');
+  ensureColumnExists(db, 'direct_messages', 'e2ee_sender_pub_jwk', 'TEXT');
+  ensureColumnExists(db, 'direct_messages', 'e2ee_iv', 'TEXT');
+  ensureColumnExists(db, 'direct_messages', 'e2ee_mac', 'TEXT');
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_dm_recipient_uid ON direct_messages(recipient_uid, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_dm_conversation_id ON direct_messages(conversation_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_dm_recipient_handle ON direct_messages(lower(recipient_handle));
+  `);
+
+  ensureColumnExists(db, 'wallet_ledger', 'prev_hash', 'TEXT');
+  ensureColumnExists(db, 'wallet_ledger', 'entry_hash', 'TEXT');
+  ensureColumnExists(db, 'admin_audit_logs', 'prev_hash', 'TEXT');
+  ensureColumnExists(db, 'admin_audit_logs', 'entry_hash', 'TEXT');
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS private_media_files (
+      file_id TEXT PRIMARY KEY,
+      owner_uid TEXT NOT NULL,
+      owner_handle TEXT NOT NULL,
+      thread_id TEXT,
+      recipient_uid TEXT,
+      recipient_handle TEXT,
+      storage_filename TEXT NOT NULL,
+      original_name TEXT NOT NULL,
+      mime_type TEXT NOT NULL,
+      size_bytes INTEGER NOT NULL,
+      e2ee_encrypted INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_private_media_owner ON private_media_files(owner_uid, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_private_media_thread ON private_media_files(thread_id);
+  `);
+  ensureColumnExists(db, 'private_media_files', 'recipient_uid', 'TEXT');
 
   dbInstance = db;
   dbInstancePath = targetDbPath;

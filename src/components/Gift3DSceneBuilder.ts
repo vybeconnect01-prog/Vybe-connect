@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { GiftAnimationLevel, GiftAnimationType, GiftRarity } from '../types/vybe';
-import { resolveGiftCollectionKey } from '../data/giftCatalogue';
+import { normalizeGiftRarity, resolveGiftCollectionKey } from '../data/giftCatalogue';
 
 export interface BuiltGiftStage {
   heroGroup: THREE.Group;
@@ -29,12 +29,12 @@ export interface GiftBuildSpec {
 }
 
 type Scene3DArchetype =
-  | 'royal_crown'
   | 'love_heart'
+  | 'celebration_party'
   | 'luxury_diamond'
-  | 'galaxy_cosmos'
+  | 'music_stage'
   | 'achievement_trophy'
-  | 'entertainment_stage'
+  | 'royal_crown'
   | 'feline_canine'
   | 'winged_bird'
   | 'royal_beast'
@@ -51,18 +51,22 @@ const _dummyScale = new THREE.Vector3();
 
 function detectArchetype(spec: GiftBuildSpec): Scene3DArchetype {
   const collectionKey = resolveGiftCollectionKey(spec.category);
-  if (collectionKey === 'royal') return 'royal_crown';
+  const titleLower = spec.title.toLowerCase();
   if (collectionKey === 'love') return 'love_heart';
+  if (collectionKey === 'celebration') return 'celebration_party';
   if (collectionKey === 'luxury') return 'luxury_diamond';
-  if (collectionKey === 'galaxy') return 'galaxy_cosmos';
-  if (collectionKey === 'achievement') return 'achievement_trophy';
-  if (collectionKey === 'entertainment') return 'entertainment_stage';
+  if (collectionKey === 'music') return 'music_stage';
+  if (collectionKey === 'achievement') {
+    if (titleLower.includes('crown') || titleLower.includes('regalia')) return 'royal_crown';
+    return 'achievement_trophy';
+  }
 
   const key = `${spec.title} ${spec.category}`.toLowerCase();
+  const normalizedTier = normalizeGiftRarity(spec.rarity);
 
   if (
     spec.animationType === 'ultra_fullscreen' ||
-    spec.rarity === 'Ultra-Exclusive' ||
+    normalizedTier === 'Legendary' ||
     spec.animationLevel === 5 ||
     key.includes('dragon') ||
     key.includes('unicorn') ||
@@ -173,35 +177,38 @@ function parseAnimationNumericLevel(
 
 function getPaletteForRarity(rarity: GiftRarity, category: string) {
   const collectionKey = resolveGiftCollectionKey(category);
+  const tier = normalizeGiftRarity(rarity);
+  if (tier === 'Legendary') {
+    return { primary: 0xffd166, secondary: 0xff2a85, accent: 0x00f5d4, glow: 0xfbbf24 };
+  }
   switch (collectionKey) {
-    case 'royal':
-      return { primary: 0xfbbf24, secondary: 0x9333ea, accent: 0xf43f5e, glow: 0xfde047 };
     case 'love':
       return { primary: 0xec4899, secondary: 0xa855f7, accent: 0xfb7185, glow: 0xf472b6 };
+    case 'celebration':
+      return { primary: 0xf59e0b, secondary: 0xec4899, accent: 0x00f5d4, glow: 0xfde047 };
     case 'luxury':
       return { primary: 0x38bdf8, secondary: 0xfbbf24, accent: 0xe879f9, glow: 0x7dd3fc };
-    case 'galaxy':
-      return { primary: 0x6366f1, secondary: 0x00f5d4, accent: 0xd946ef, glow: 0x818cf8 };
+    case 'music':
+      return { primary: 0xa855f7, secondary: 0x00f5d4, accent: 0xec4899, glow: 0xc084fc };
     case 'achievement':
-      return { primary: 0xf59e0b, secondary: 0x00f5d4, accent: 0xfef08a, glow: 0xfbbf24 };
-    case 'entertainment':
-      return { primary: 0xa855f7, secondary: 0xec4899, accent: 0x00f5d4, glow: 0xc084fc };
+      return { primary: 0xfbbf24, secondary: 0x9333ea, accent: 0xfef08a, glow: 0xfde047 };
     default:
       break;
   }
 
-  if (rarity === 'Ultra-Exclusive') {
-    return { primary: 0xffd166, secondary: 0xff2a85, accent: 0x00f5d4, glow: 0xfbbf24 };
-  }
-  switch (rarity) {
-    case 'Luxury':
-      return { primary: 0xfbbf24, secondary: 0xff2a85, accent: 0xa855f7, glow: 0xf59e0b };
-    case 'VIP':
+  switch (tier) {
+    case 'Royal':
+      return { primary: 0xfbbf24, secondary: 0x9333ea, accent: 0xf43f5e, glow: 0xf59e0b };
+    case 'Elite':
       return { primary: 0xff2a85, secondary: 0x00f5d4, accent: 0xc084fc, glow: 0xff2a85 };
     case 'Premium':
-      return { primary: 0x00f5d4, secondary: 0x38bdf8, accent: 0xf472b6, glow: 0x00f5d4 };
+      return { primary: 0xa855f7, secondary: 0x00f5d4, accent: 0xf472b6, glow: 0xc084fc };
+    case 'Gold':
+      return { primary: 0xf59e0b, secondary: 0xfde047, accent: 0x38bdf8, glow: 0xfbbf24 };
+    case 'Silver':
+      return { primary: 0x94a3b8, secondary: 0x38bdf8, accent: 0xe2e8f0, glow: 0x38bdf8 };
     default:
-      return { primary: 0xa855f7, secondary: 0x00f5d4, accent: 0xfbbf24, glow: 0x38bdf8 };
+      return { primary: 0x00f5d4, secondary: 0xa855f7, accent: 0xfbbf24, glow: 0x00f5d4 };
   }
 }
 
@@ -578,11 +585,11 @@ export function buildGift3DStage(
         g.rotation.x = t * 3.2;
       });
     });
-  } else if (archetype === 'galaxy_cosmos') {
-    // Ringed Astral Planet + Triple Counter-Rotating Orbital Portals + Moons
-    const astro1 = new THREE.Mesh(trackGeo(new THREE.TorusGeometry(1.44, 0.048, 14, 72)), primaryMat);
-    const astro2 = new THREE.Mesh(trackGeo(new THREE.TorusGeometry(1.7, 0.032, 12, 72)), secondaryMat);
-    const astro3 = new THREE.Mesh(trackGeo(new THREE.TorusGeometry(1.94, 0.022, 10, 72)), crystalMat);
+  } else if (archetype === 'celebration_party') {
+    // Festive Champagne Chalice + Confetti Orbit Stars + Twin Fireworks Halo
+    const astro1 = new THREE.Mesh(trackGeo(new THREE.TorusGeometry(1.42, 0.045, 14, 72)), primaryMat);
+    const astro2 = new THREE.Mesh(trackGeo(new THREE.TorusGeometry(1.66, 0.032, 12, 72)), secondaryMat);
+    const astro3 = new THREE.Mesh(trackGeo(new THREE.TorusGeometry(1.9, 0.022, 10, 72)), crystalMat);
     astro1.position.y = 0.22;
     astro2.position.y = 0.22;
     astro3.position.y = 0.22;
@@ -590,30 +597,31 @@ export function buildGift3DStage(
     astro2.rotation.set(-Math.PI / 3, -0.4, 0);
     astro3.rotation.set(Math.PI / 5, 0.5, 0);
 
-    const planet = new THREE.Mesh(trackGeo(new THREE.SphereGeometry(0.28, 24, 18)), primaryMat);
-    planet.position.set(0, 1.32, 0);
-    const planetRing = new THREE.Mesh(trackGeo(new THREE.TorusGeometry(0.46, 0.03, 10, 48)), secondaryMat);
-    planetRing.position.set(0, 1.32, 0);
-    planetRing.rotation.set(Math.PI / 2.6, 0.35, 0);
+    const fireworkCore = new THREE.Mesh(trackGeo(new THREE.OctahedronGeometry(0.28, 0)), goldMat);
+    fireworkCore.position.set(0, 1.32, 0);
+    const burstRing = new THREE.Mesh(trackGeo(new THREE.TorusGeometry(0.46, 0.03, 10, 48)), secondaryMat);
+    burstRing.position.set(0, 1.32, 0);
+    burstRing.rotation.set(Math.PI / 2.6, 0.35, 0);
 
-    const moonGeo = trackGeo(new THREE.SphereGeometry(0.11, 14, 12));
-    const moons: THREE.Mesh[] = [];
-    for (let i = 0; i < 4; i++) {
-      const m = new THREE.Mesh(moonGeo, i % 2 === 0 ? crystalMat : secondaryMat);
+    const starGeo = trackGeo(new THREE.OctahedronGeometry(0.12, 0));
+    const stars: THREE.Mesh[] = [];
+    for (let i = 0; i < 6; i++) {
+      const m = new THREE.Mesh(starGeo, i % 2 === 0 ? crystalMat : secondaryMat);
       proceduralGroup.add(m);
-      moons.push(m);
+      stars.push(m);
     }
 
-    proceduralGroup.add(astro1, astro2, astro3, planet, planetRing);
+    proceduralGroup.add(astro1, astro2, astro3, fireworkCore, burstRing);
     subAnimators.push((t) => {
-      astro1.rotation.z = t * 2.2;
-      astro2.rotation.z = -t * 2.5;
-      astro3.rotation.y = t * 1.8;
-      planet.rotation.y = t * 1.4;
-      planetRing.rotation.z = t * 2.1;
-      moons.forEach((m, idx) => {
-        const a = t * 2.6 + (idx * Math.PI) / 2;
-        m.position.set(Math.cos(a) * 1.72, 0.22 + Math.sin(a * 2) * 0.52, Math.sin(a) * 1.72);
+      astro1.rotation.z = t * 2.4;
+      astro2.rotation.z = -t * 2.6;
+      astro3.rotation.y = t * 1.9;
+      fireworkCore.rotation.y = t * 2.8;
+      burstRing.rotation.z = t * 2.2;
+      stars.forEach((m, idx) => {
+        const a = t * 2.9 + (idx / 6) * Math.PI * 2;
+        m.position.set(Math.cos(a) * 1.65, 0.22 + Math.sin(a * 2 + idx) * 0.52, Math.sin(a) * 1.65);
+        m.rotation.x = t * 4;
       });
     });
   } else if (archetype === 'achievement_trophy') {
@@ -648,7 +656,7 @@ export function buildGift3DStage(
       starCrest.rotation.y = -t * 3.0;
       starCrest.position.y = 1.72 + Math.sin(t * 4.0) * 0.06;
     });
-  } else if (archetype === 'entertainment_stage') {
+  } else if (archetype === 'music_stage') {
     // Neon Equalizer Columns + Stage Spot Ring + Holo Prism Core
     const eqBars: THREE.Mesh[] = [];
     const barGeo = trackGeo(new THREE.BoxGeometry(0.14, 0.62, 0.14));

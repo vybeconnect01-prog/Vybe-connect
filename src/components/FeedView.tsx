@@ -5,12 +5,10 @@ import {
   ChevronDown,
   ChevronUp,
   Eye,
-  EyeOff,
   Flag,
   Heart,
-  History,
+  Lock,
   MessageCircle,
-  MoreHorizontal,
   Music2,
   Play,
   Plus,
@@ -18,14 +16,10 @@ import {
   Repeat2,
   Search,
   Share2,
-  ShieldBan,
-  ShieldCheck,
-  SlidersHorizontal,
   Sparkles,
   UserPlus,
-  UserX,
-  X,
 } from 'lucide-react';
+import { requestPrivateMediaStreamUrl } from '../lib/mediaUpload';
 import { VIBE_THEMES } from '../data/seedData';
 import {
   AppSection,
@@ -38,6 +32,8 @@ import {
 import { LiveStreamView } from './LiveStreamView';
 import { MotionCanvas } from './MotionCanvas';
 import { VybePremiumBadge } from './VybePremiumBadge';
+import { VerifiedBadge } from './VerifiedBadge';
+import { isOfficialVybeAccount } from '../utils/verification';
 
 interface HeartBurst {
   id: string;
@@ -54,8 +50,11 @@ interface FeedViewProps {
   soundEnabled: boolean;
   unreadCount?: number;
   pendingFriendRequestsCount?: number;
+  followedHandles?: string[];
+  liveHostUid?: string;
   liveHostHandle: string;
   liveHostInitials: string;
+  liveHostVerified?: boolean;
   liveTitle: string;
   liveCategory: string;
   liveAllowGifts: boolean;
@@ -82,6 +81,8 @@ interface FeedViewProps {
   onLoadMoreForYou?: () => void;
   onSwitchFeedMode: (mode: FeedMode) => void;
   onActivePostChange: (postId: string) => void;
+  onActivePostPausedChange?: (paused: boolean) => void;
+  externalPaused?: boolean;
   onToggleSound: () => void;
   onToggleLike: (postId: string) => void;
   onDoubleTapLike: (postId: string) => void;
@@ -116,30 +117,108 @@ interface ManagedFeedVideoProps {
   postId: string;
   src: string;
   posterUrl?: string;
+  themeAccent?: string;
   isActive: boolean;
   isPaused: boolean;
   soundEnabled: boolean;
   videoVolume?: number;
   dataSaverEnabled?: boolean;
+  getAuthToken?: () => Promise<string | null>;
   onTrackWatchSeconds?: (postId: string, seconds: number) => void;
   onCompleteWatch?: (postId: string) => void;
   onMediaError: (postId: string) => void;
+}
+
+function pauseAllOtherFeedVideos(currentEl: HTMLVideoElement): void {
+  if (typeof document === 'undefined') return;
+  const nodes = document.querySelectorAll<HTMLVideoElement>('video[data-feed-video="true"]');
+  nodes.forEach((node) => {
+    if (node !== currentEl && !node.paused) {
+      try {
+        node.pause();
+      } catch {
+        // ignore pause errors
+      }
+    }
+  });
+}
+
+async function diagnoseVideoLoadError(
+  resolvedUrl: string | null,
+  rawSrc: string,
+  mediaErrorCode?: number
+): Promise<string> {
+  if (!rawSrc || rawSrc.startsWith('blob:')) {
+    return 'This video was saved with an expired temporary link and needs to be re-uploaded.';
+  }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return 'No internet connection. Tap Retry when you are back online.';
+  }
+  const probeTarget = resolvedUrl || rawSrc;
+  const isSameOriginMedia =
+    probeTarget.startsWith('/uploads/') || probeTarget.startsWith('/api/media/');
+  if (isSameOriginMedia && typeof fetch === 'function') {
+    try {
+      const res = await fetch(probeTarget, { method: 'HEAD', cache: 'no-store' });
+      if (res.status === 404) {
+        return 'Video file is unavailable or was removed from storage.';
+      }
+      if (res.status === 401 || res.status === 403) {
+        return 'Sign in with an authorized account to watch this private video.';
+      }
+      if (res.status >= 500) {
+        return 'Server error loading this video. Tap Retry in a moment.';
+      }
+      const ct = (res.headers.get('content-type') || '').toLowerCase();
+      if (ct && !ct.startsWith('video/')) {
+        return 'Video file could not be streamed from storage (invalid response type).';
+      }
+      if (mediaErrorCode === 4) {
+        return 'Video format unsupported on this device.';
+      }
+    } catch {
+      return 'Network error while reaching video storage. Tap Retry.';
+    }
+  }
+  if (mediaErrorCode === 2) {
+    return 'Network interrupted while streaming video. Tap Retry.';
+  }
+  if (mediaErrorCode === 3) {
+    return 'Video decoding failed on this device. Tap Retry.';
+  }
+  if (mediaErrorCode === 4) {
+    return 'Video format unsupported on this device.';
+  }
+  return 'Video could not be loaded. Tap Retry.';
 }
 
 const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
   postId,
   src,
   posterUrl,
+  themeAccent = '#A020F0',
   isActive,
   isPaused,
   soundEnabled,
   videoVolume = 1,
   dataSaverEnabled = false,
+  getAuthToken,
   onTrackWatchSeconds,
   onCompleteWatch,
   onMediaError,
 }: ManagedFeedVideoProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const errorSeqRef = useRef(0);
+  const [resolvedSrc, setResolvedSrc] = useState<string | null>(() =>
+    src && !src.startsWith('/api/media/private/') ? src : null
+  );
+  const [resolvedPoster, setResolvedPoster] = useState<string | undefined>(() =>
+    posterUrl && !posterUrl.startsWith('/api/media/private/') ? posterUrl : undefined
+  );
+  const [retryNonce, setRetryNonce] = useState(0);
+  const [hasFirstFrame, setHasFirstFrame] = useState(false);
+  const [isBuffering, setIsBuffering] = useState(false);
+  const [videoError, setVideoError] = useState<string | null>(null);
   const watchRef = useRef<{ lastTime: number; pendingSec: number; totalSec: number; completed: boolean }>({
     lastTime: 0,
     pendingSec: 0,
@@ -147,29 +226,135 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
     completed: false,
   });
 
+  // Set inline playback vendor attributes for older Android WebViews / mobile browsers
+  useEffect(() => {
+    const el = videoRef.current;
+    if (!el) return;
+    el.setAttribute('webkit-playsinline', 'true');
+    el.setAttribute('x5-playsinline', 'true');
+    el.setAttribute('x5-video-player-type', 'h5');
+  }, []);
+
+  // Resolve playback URL (including short-lived signed stream tokens for private encrypted videos)
+  useEffect(() => {
+    let cancelled = false;
+    setVideoError(null);
+    setHasFirstFrame(false);
+    setIsBuffering(Boolean(isActive && !isPaused));
+
+    if (!src) {
+      setResolvedSrc(null);
+      setIsBuffering(false);
+      return;
+    }
+    if (src.startsWith('blob:')) {
+      setResolvedSrc(null);
+      setIsBuffering(false);
+      setVideoError('This video was stored temporarily and is no longer available. Please re-upload.');
+      return;
+    }
+    if (src.startsWith('/api/media/private/')) {
+      setResolvedSrc(null);
+      void requestPrivateMediaStreamUrl(src, getAuthToken).then((signedUrl) => {
+        if (cancelled) return;
+        if (!signedUrl) {
+          setIsBuffering(false);
+          setVideoError('Sign in with an authorized account to watch this private video.');
+          return;
+        }
+        const finalUrl = retryNonce > 0 ? `${signedUrl}&_r=${retryNonce}` : signedUrl;
+        setResolvedSrc(finalUrl);
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    if (retryNonce > 0 && src.startsWith('/uploads/')) {
+      const sep = src.includes('?') ? '&' : '?';
+      setResolvedSrc(`${src}${sep}_r=${Date.now()}_${retryNonce}`);
+    } else {
+      setResolvedSrc(src);
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [src, postId, retryNonce, getAuthToken]);
+
+  // Resolve poster URL when private
+  useEffect(() => {
+    let cancelled = false;
+    if (!posterUrl || posterUrl.startsWith('blob:')) {
+      setResolvedPoster(undefined);
+      return;
+    }
+    if (!posterUrl.startsWith('/api/media/private/')) {
+      setResolvedPoster(posterUrl);
+      return;
+    }
+    setResolvedPoster(undefined);
+    void requestPrivateMediaStreamUrl(posterUrl, getAuthToken).then((signedUrl) => {
+      if (!cancelled && signedUrl) setResolvedPoster(signedUrl);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [posterUrl, getAuthToken, retryNonce]);
+
   useEffect(() => {
     const el = videoRef.current;
     if (!el) return;
     const clampedVol = Math.max(0, Math.min(1, Number.isFinite(videoVolume) ? videoVolume : 1));
-    el.volume = soundEnabled && isActive ? clampedVol : 0;
+    const shouldMute = !soundEnabled || !isActive || clampedVol === 0;
+    el.volume = shouldMute ? 0 : clampedVol;
+    el.muted = shouldMute;
   }, [soundEnabled, isActive, videoVolume]);
 
   useEffect(() => {
     const el = videoRef.current;
     if (!el) return;
-    if (isActive && !isPaused) {
+    if (isActive && !isPaused && resolvedSrc && !videoError) {
+      pauseAllOtherFeedVideos(el);
+      const clampedVol = Math.max(0, Math.min(1, Number.isFinite(videoVolume) ? videoVolume : 1));
+      const shouldMute = !soundEnabled || clampedVol === 0;
+      el.muted = shouldMute;
+      el.volume = shouldMute ? 0 : clampedVol;
+      if (el.readyState >= 2) {
+        setHasFirstFrame(true);
+        setIsBuffering(false);
+      }
       const playPromise = el.play();
       if (playPromise && typeof playPromise.catch === 'function') {
         playPromise.catch(() => {
-          // Autoplay may require user interaction when sound is unmuted
+          // If unmuted autoplay was blocked before user gesture, retry muted so video never freezes
+          if (!el.muted) {
+            el.muted = true;
+            void el.play().catch(() => {});
+          }
         });
       }
     } else {
+      setIsBuffering(false);
       if (!el.paused) {
         el.pause();
       }
     }
-  }, [isActive, isPaused]);
+  }, [isActive, isPaused, resolvedSrc, soundEnabled, videoVolume, videoError]);
+
+  // Pause playback immediately if browser tab or mobile app moves to the background
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const handleVis = () => {
+      const el = videoRef.current;
+      if (!el) return;
+      if (document.hidden && !el.paused) {
+        el.pause();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVis);
+    return () => document.removeEventListener('visibilitychange', handleVis);
+  }, []);
 
   // Release hardware video decoder buffers immediately when this slide leaves the active window
   useEffect(() => {
@@ -187,42 +372,140 @@ const ManagedFeedVideo = React.memo(function ManagedFeedVideo({
   }, []);
 
   return (
-    <video
-      ref={videoRef}
-      src={src}
-      poster={posterUrl}
-      preload={dataSaverEnabled ? (isActive ? 'metadata' : 'none') : isActive ? 'auto' : 'metadata'}
-      loop
-      playsInline
-      muted={!soundEnabled || !isActive || (videoVolume ?? 1) === 0}
-      onTimeUpdate={(e) => {
-        if (isPaused || !isActive) return;
-        const cur = e.currentTarget.currentTime;
-        const dur = e.currentTarget.duration;
-        const rec = watchRef.current;
-        const delta = cur - rec.lastTime;
-        if (delta > 0 && delta < 3) {
-          rec.pendingSec += delta;
-          rec.totalSec += delta;
-        }
-        rec.lastTime = cur;
-        if (onTrackWatchSeconds && rec.pendingSec >= 5) {
-          const flush = Math.floor(rec.pendingSec);
-          rec.pendingSec -= flush;
-          onTrackWatchSeconds(postId, flush);
-        }
-        if (
-          !rec.completed &&
-          onCompleteWatch &&
-          ((Number.isFinite(dur) && dur > 0 && cur / dur >= 0.8) || rec.totalSec >= 12)
-        ) {
-          rec.completed = true;
-          onCompleteWatch(postId);
-        }
-      }}
-      onError={() => onMediaError(postId)}
-      className="absolute inset-0 w-full h-full object-cover"
-    />
+    <>
+      {/* Underlying gradient or poster frame prevents blank/black flashes before first decoded frame */}
+      {!hasFirstFrame && (
+        resolvedPoster ? (
+          <img
+            src={resolvedPoster}
+            alt=""
+            aria-hidden="true"
+            draggable={false}
+            onDragStart={(e) => e.preventDefault()}
+            className="absolute inset-0 w-full h-full object-cover pointer-events-none select-none touch-pan-y"
+          />
+        ) : (
+          <div
+            aria-hidden="true"
+            className="absolute inset-0 w-full h-full pointer-events-none select-none"
+            style={{
+              background: `linear-gradient(160deg, #0D0D16 0%, ${themeAccent}38 52%, #090910 100%)`,
+            }}
+          />
+        )
+      )}
+      {resolvedSrc && (
+        <video
+          ref={videoRef}
+          data-feed-video="true"
+          src={resolvedSrc}
+          poster={resolvedPoster}
+          preload={dataSaverEnabled ? (isActive ? 'metadata' : 'none') : isActive ? 'auto' : 'metadata'}
+          loop
+          playsInline
+          disablePictureInPicture
+          draggable={false}
+          onDragStart={(e) => e.preventDefault()}
+          muted={!soundEnabled || !isActive || (videoVolume ?? 1) === 0}
+          onLoadStart={() => {
+            if (isActive && !isPaused) setIsBuffering(true);
+          }}
+          onLoadedData={() => {
+            setHasFirstFrame(true);
+            setIsBuffering(false);
+            setVideoError(null);
+          }}
+          onCanPlay={() => {
+            setIsBuffering(false);
+          }}
+          onWaiting={() => {
+            if (isActive && !isPaused) setIsBuffering(true);
+          }}
+          onPlaying={() => {
+            setHasFirstFrame(true);
+            setIsBuffering(false);
+            setVideoError(null);
+          }}
+          onTimeUpdate={(e) => {
+            if (isPaused || !isActive) return;
+            const cur = e.currentTarget.currentTime;
+            const dur = e.currentTarget.duration;
+            if (!hasFirstFrame && cur > 0) setHasFirstFrame(true);
+            const rec = watchRef.current;
+            const delta = cur - rec.lastTime;
+            if (delta > 0 && delta < 3) {
+              rec.pendingSec += delta;
+              rec.totalSec += delta;
+            }
+            rec.lastTime = cur;
+            if (onTrackWatchSeconds && rec.pendingSec >= 5) {
+              const flush = Math.floor(rec.pendingSec);
+              rec.pendingSec -= flush;
+              onTrackWatchSeconds(postId, flush);
+            }
+            if (
+              !rec.completed &&
+              onCompleteWatch &&
+              ((Number.isFinite(dur) && dur > 0 && cur / dur >= 0.8) || rec.totalSec >= 12)
+            ) {
+              rec.completed = true;
+              onCompleteWatch(postId);
+            }
+          }}
+          onError={(e) => {
+            setIsBuffering(false);
+            const code = e.currentTarget.error?.code;
+            const seq = ++errorSeqRef.current;
+            void diagnoseVideoLoadError(resolvedSrc, src, code).then((friendlyMsg) => {
+              if (errorSeqRef.current === seq) {
+                setVideoError(friendlyMsg);
+              }
+            });
+            if (!src) {
+              onMediaError(postId);
+            }
+          }}
+          className={`absolute inset-0 w-full h-full object-cover pointer-events-none select-none touch-pan-y transition-opacity duration-150 ${
+            hasFirstFrame ? 'opacity-100' : 'opacity-0'
+          }`}
+        />
+      )}
+      {isActive && !isPaused && (!hasFirstFrame || isBuffering) && !videoError && (
+        <div
+          aria-hidden="true"
+          data-testid="feed-video-buffering"
+          className="absolute inset-0 z-10 flex items-center justify-center pointer-events-none"
+        >
+          <div className="w-9 h-9 rounded-full border-2 border-vybeCyan border-t-transparent animate-spin bg-black/35" />
+        </div>
+      )}
+      {isActive && videoError && (
+        <div
+          data-testid="feed-video-error"
+          onClick={(e) => e.stopPropagation()}
+          className="absolute inset-0 z-15 flex flex-col items-center justify-center bg-black/75 p-6 text-center"
+        >
+          <p className="text-xs font-bold text-white max-w-[260px] mb-3 leading-relaxed">
+            {videoError}
+          </p>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              errorSeqRef.current += 1;
+              setVideoError(null);
+              setHasFirstFrame(false);
+              setIsBuffering(true);
+              setRetryNonce((n) => n + 1);
+            }}
+            className="px-4 py-2 rounded-full bg-vybeCyan text-black text-xs font-extrabold cursor-pointer inline-flex items-center gap-1.5 hover:brightness-110 transition"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            Retry Video
+          </button>
+        </div>
+      )}
+    </>
   );
 });
 
@@ -259,6 +542,7 @@ interface FeedPostSlideProps {
   onOpenWatchHistory?: () => void;
   onHashtagClick: (tag: string) => void;
   onPromoteVideo?: (postId: string) => void;
+  getAuthToken?: () => Promise<string | null>;
   showOwnPremiumBadge?: boolean;
 }
 
@@ -288,16 +572,11 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
   onToggleSave,
   onOpenMusic,
   onReportVideo,
-  onNotInterestedPost,
-  onHideCreator,
-  onBlockAccount,
-  onOpenDiscoveryPreferences,
-  onOpenWatchHistory,
   onHashtagClick,
   onPromoteVideo,
+  getAuthToken,
   showOwnPremiumBadge = false,
 }: FeedPostSlideProps) {
-  const [controlsOpen, setControlsOpen] = useState(false);
   const isActive = distanceFromActive === 0;
   const inMediaWindow = distanceFromActive <= 1;
   const showPhoto = Boolean(post.mediaUrl) && !imageFailed;
@@ -321,27 +600,31 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
               postId={post.id}
               src={post.mediaUrl}
               posterUrl={post.posterUrl}
+              themeAccent={theme.accent}
               isActive={isActive}
               isPaused={isPaused}
               soundEnabled={soundEnabled}
               videoVolume={post.videoVolume}
               dataSaverEnabled={dataSaverEnabled}
+              getAuthToken={getAuthToken}
               onTrackWatchSeconds={onTrackWatchSeconds}
               onCompleteWatch={onCompleteWatch}
               onMediaError={onMediaError}
             />
-          ) : post.posterUrl ? (
+          ) : post.posterUrl && !post.posterUrl.startsWith('/api/media/private/') ? (
             <img
               src={post.posterUrl}
               alt={`${post.authorName} — ${post.visualTag}`}
               loading="lazy"
               decoding="async"
-              className="absolute inset-0 w-full h-full object-cover"
+              draggable={false}
+              onDragStart={(e) => e.preventDefault()}
+              className="absolute inset-0 w-full h-full object-cover pointer-events-none select-none touch-pan-y"
             />
           ) : (
             <div
               aria-hidden="true"
-              className="absolute inset-0 w-full h-full"
+              className="absolute inset-0 w-full h-full pointer-events-none select-none"
               style={{
                 background: `linear-gradient(160deg, #10101B 0%, ${theme.accent}33 50%, #10101B 100%)`,
               }}
@@ -355,8 +638,10 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
             loading={distanceFromActive <= 2 ? 'eager' : 'lazy'}
             decoding="async"
             fetchPriority={isActive ? 'high' : 'low'}
+            draggable={false}
+            onDragStart={(e) => e.preventDefault()}
             onError={() => onMediaError(post.id)}
-            className="absolute inset-0 w-full h-full object-cover"
+            className="absolute inset-0 w-full h-full object-cover pointer-events-none select-none touch-pan-y"
           />
         )
       ) : inMediaWindow ? (
@@ -381,14 +666,24 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
       {/* Top & Bottom Contrast Scrim */}
       <div
         aria-hidden="true"
-        className="absolute inset-0 pointer-events-none bg-gradient-to-t from-black/80 via-transparent to-black/20"
+        className="absolute inset-0 pointer-events-none bg-gradient-to-t from-black/75 via-transparent to-black/25"
       />
 
-      {/* Promoted Creator Boost Badge */}
-      {post.isPromoted && (
-        <div className="absolute top-2.5 left-3 z-20 px-2 py-0.5 rounded bg-black/60 text-[10px] font-semibold text-vybeCyan inline-flex items-center gap-1">
-          <Sparkles className="w-2.5 h-2.5 text-vybeCyan" />
-          <span>Promoted</span>
+      {/* Promoted / Private Badges */}
+      {(post.isPromoted || post.isPrivate) && (
+        <div className="absolute top-[max(84px,calc(env(safe-area-inset-top)+78px))] left-3 z-20 flex items-center gap-1.5 pointer-events-none">
+          {post.isPromoted && (
+            <div className="px-2 py-0.5 rounded bg-black/60 text-[10px] font-semibold text-vybeCyan inline-flex items-center gap-1">
+              <Sparkles className="w-2.5 h-2.5 text-vybeCyan" />
+              <span>Promoted</span>
+            </div>
+          )}
+          {post.isPrivate && (
+            <div className="px-2 py-0.5 rounded bg-black/65 border border-white/15 text-[10px] font-semibold text-zinc-100 inline-flex items-center gap-1">
+              <Lock className="w-2.5 h-2.5 text-vybeCyan" />
+              <span>Private · Only You</span>
+            </div>
+          )}
         </div>
       )}
 
@@ -415,7 +710,7 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
       )}
 
       {/* Compact Right Vertical Action Rail */}
-      <div className="absolute right-2 bottom-3 z-20 flex flex-col items-center gap-1.5">
+      <div className="absolute right-2.5 bottom-[max(14px,env(safe-area-inset-bottom))] z-20 flex flex-col items-center gap-1.5">
         {/* Creator Avatar + Follow Badge */}
         <div className="relative mb-1">
           <button
@@ -578,134 +873,10 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
           </div>
           <span className="text-[10px] font-bold text-white drop-shadow">Music</span>
         </button>
-
-        {/* Feed Content & Discovery Controls */}
-        <button
-          type="button"
-          onClick={(e) => {
-            e.stopPropagation();
-            setControlsOpen((v) => !v);
-          }}
-          onDoubleClick={(e) => e.stopPropagation()}
-          aria-label={`More options for ${post.handle}`}
-          title="Not interested, hide creator, block, or preferences"
-          className="flex flex-col items-center gap-0.5 cursor-pointer group"
-        >
-          <div className="w-9 h-9 rounded-full bg-black/45 flex items-center justify-center text-white hover:text-vybeCyan active:scale-90 transition">
-            <MoreHorizontal className="w-4.5 h-4.5 drop-shadow" />
-          </div>
-        </button>
       </div>
 
-      {/* Contextual Feed Controls Sheet */}
-      {controlsOpen && (
-        <div
-          onClick={(e) => {
-            e.stopPropagation();
-            setControlsOpen(false);
-          }}
-          onDoubleClick={(e) => e.stopPropagation()}
-          className="absolute inset-0 z-30 bg-black/55 flex items-end sm:items-center justify-center p-3"
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-xs rounded-2xl bg-[#141422] border border-white/15 shadow-2xl overflow-hidden divide-y divide-white/8"
-          >
-            <div className="px-3.5 py-2.5 flex items-center justify-between">
-              <span className="text-xs font-extrabold text-white truncate">
-                Controls · {post.handle}
-              </span>
-              <button
-                type="button"
-                onClick={() => setControlsOpen(false)}
-                aria-label="Close options"
-                className="w-7 h-7 rounded-full hover:bg-white/10 flex items-center justify-center text-zinc-400 cursor-pointer"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
-            {!post.isMine && onNotInterestedPost && (
-              <button
-                type="button"
-                onClick={() => {
-                  setControlsOpen(false);
-                  onNotInterestedPost(post);
-                }}
-                className="w-full px-3.5 py-2.5 min-h-[42px] flex items-center gap-2.5 text-xs font-semibold text-white hover:bg-white/6 text-left cursor-pointer"
-              >
-                <EyeOff className="w-4 h-4 text-amber-300 shrink-0" />
-                <span>Not Interested</span>
-              </button>
-            )}
-            {!post.isMine && onHideCreator && (
-              <button
-                type="button"
-                onClick={() => {
-                  setControlsOpen(false);
-                  onHideCreator(post);
-                }}
-                className="w-full px-3.5 py-2.5 min-h-[42px] flex items-center gap-2.5 text-xs font-semibold text-white hover:bg-white/6 text-left cursor-pointer"
-              >
-                <UserX className="w-4 h-4 text-zinc-300 shrink-0" />
-                <span>Hide Creator ({post.handle})</span>
-              </button>
-            )}
-            {!post.isMine && onBlockAccount && (
-              <button
-                type="button"
-                onClick={() => {
-                  setControlsOpen(false);
-                  onBlockAccount(post);
-                }}
-                className="w-full px-3.5 py-2.5 min-h-[42px] flex items-center gap-2.5 text-xs font-semibold text-rose-300 hover:bg-rose-500/10 text-left cursor-pointer"
-              >
-                <ShieldBan className="w-4 h-4 text-rose-400 shrink-0" />
-                <span>Block Account</span>
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => {
-                setControlsOpen(false);
-                onReportVideo(post.id);
-              }}
-              className="w-full px-3.5 py-2.5 min-h-[42px] flex items-center gap-2.5 text-xs font-semibold text-zinc-200 hover:bg-white/6 text-left cursor-pointer"
-            >
-              <Flag className="w-4 h-4 text-vybePink shrink-0" />
-              <span>Report Content</span>
-            </button>
-            {onOpenWatchHistory && (
-              <button
-                type="button"
-                onClick={() => {
-                  setControlsOpen(false);
-                  onOpenWatchHistory();
-                }}
-                className="w-full px-3.5 py-2.5 min-h-[42px] flex items-center gap-2.5 text-xs font-semibold text-zinc-200 hover:bg-white/6 text-left cursor-pointer"
-              >
-                <History className="w-4 h-4 text-vybeCyan shrink-0" />
-                <span>Watch History</span>
-              </button>
-            )}
-            {onOpenDiscoveryPreferences && (
-              <button
-                type="button"
-                onClick={() => {
-                  setControlsOpen(false);
-                  onOpenDiscoveryPreferences();
-                }}
-                className="w-full px-3.5 py-2.5 min-h-[42px] flex items-center gap-2.5 text-xs font-semibold text-vybeCyan hover:bg-white/6 text-left cursor-pointer"
-              >
-                <SlidersHorizontal className="w-4 h-4 text-vybeCyan shrink-0" />
-                <span>Manage Discovery Preferences</span>
-              </button>
-            )}
-          </div>
-        </div>
-      )}
-
       {/* Unobtrusive Bottom-Left Creator Metadata, Caption & Sound */}
-      <div className="relative z-10 pl-3 pr-14 pb-3 pt-6">
+      <div className="relative z-10 pl-3.5 pr-16 pb-[max(14px,env(safe-area-inset-bottom))] pt-6">
         <div className="flex items-center gap-1.5 mb-0.5">
           <button
             type="button"
@@ -721,9 +892,9 @@ const FeedPostSlide = React.memo(function FeedPostSlide({
             {post.handle}
           </button>
           {post.verified && (
-            <ShieldCheck
-              className="w-3.5 h-3.5 text-vybeCyan shrink-0"
-              aria-label="Verified creator"
+            <VerifiedBadge
+              size="sm"
+              isOfficial={isOfficialVybeAccount({ uid: post.authorUid })}
             />
           )}
           {post.isMine && showOwnPremiumBadge && (
@@ -795,8 +966,11 @@ export function FeedView({
   activePostId,
   soundEnabled,
   pendingFriendRequestsCount = 0,
+  followedHandles = [],
+  liveHostUid,
   liveHostHandle,
   liveHostInitials,
+  liveHostVerified = false,
   liveTitle,
   liveCategory,
   liveAllowGifts,
@@ -813,16 +987,13 @@ export function FeedView({
   dataSaverEnabled = false,
   onTrackWatchSeconds,
   onCompleteWatch,
-  onNotInterestedPost,
-  onHideCreator,
-  onBlockAccount,
-  onOpenDiscoveryPreferences,
-  onOpenWatchHistory,
   hasMoreForYou = false,
   loadingMoreForYou = false,
   onLoadMoreForYou,
   onSwitchFeedMode,
   onActivePostChange,
+  onActivePostPausedChange,
+  externalPaused = false,
   onToggleSound,
   onToggleLike,
   onDoubleTapLike,
@@ -839,7 +1010,6 @@ export function FeedView({
   onHashtagClick,
   onOpenDiscover,
   onOpenFriends,
-  onOpenHub,
   onToggleLiveFollow,
   onSendLiveChat,
   onUploadPhoneMusic,
@@ -848,7 +1018,6 @@ export function FeedView({
   onPromoteVideo,
   premiumState = null,
   getAuthToken,
-  onOpenPremium,
   onNavigateSection,
 }: FeedViewProps) {
   const showOwnPremiumBadge = Boolean(
@@ -864,6 +1033,14 @@ export function FeedView({
   const [pausedPosts, setPausedPosts] = useState<Record<string, boolean>>({});
   const [failedImages, setFailedImages] = useState<Record<string, boolean>>({});
   const [failedAvatars, setFailedAvatars] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    if (feedMode === 'live' || externalPaused) {
+      onActivePostPausedChange?.(true);
+    } else {
+      onActivePostPausedChange?.(Boolean(pausedPosts[activePostId]));
+    }
+  }, [feedMode, externalPaused, activePostId, pausedPosts, onActivePostPausedChange]);
 
   useEffect(() => {
     if (feedMode === 'live' || !activePostId || !onRegisterView) return;
@@ -888,20 +1065,78 @@ export function FeedView({
     }
   };
 
+  const prevFeedModeRef = useRef<FeedMode>(feedMode);
+
+  const normalizedFollowedSet = useMemo(() => {
+    const out = new Set<string>();
+    for (const h of followedHandles) {
+      const clean = h.trim().toLowerCase().replace(/^@+/, '');
+      if (clean) out.add(clean);
+    }
+    return out;
+  }, [followedHandles]);
+
   const visiblePosts = useMemo(() => {
+    const seenIds = new Set<string>();
+    const deduped = posts.filter((p) => {
+      if (!p?.id || seenIds.has(p.id)) return false;
+      seenIds.add(p.id);
+      return true;
+    });
+
     if (feedMode === 'following') {
-      return posts.filter((p) => p.followed || p.isMine);
+      return deduped.filter((p) => {
+        if (p.isMine) return false;
+        const cleanHandle = p.handle.trim().toLowerCase().replace(/^@+/, '');
+        return Boolean(p.followed || normalizedFollowedSet.has(cleanHandle));
+      });
     }
+
     if (feedMode === 'trending') {
-      return [...posts].sort((a, b) => b.likes + b.shares - (a.likes + a.shares));
+      const now = Date.now();
+      const scoreTrending = (p: VybePost): number => {
+        const baseEngagement =
+          (p.views ?? 0) * 0.15 +
+          p.likes * 3 +
+          p.shares * 5 +
+          p.comments.length * 4 +
+          (p.reposts ?? 0) * 4 +
+          p.saves * 2;
+        let recencyMultiplier = 1;
+        if (p.publishedAt) {
+          const ageHours = Math.max(0, (now - new Date(p.publishedAt).getTime()) / 3_600_000);
+          if (Number.isFinite(ageHours)) {
+            recencyMultiplier = 1 + 0.5 / (1 + ageHours / 48);
+          }
+        }
+        return baseEngagement * recencyMultiplier;
+      };
+      return [...deduped].sort((a, b) => scoreTrending(b) - scoreTrending(a));
     }
-    return posts;
-  }, [posts, feedMode]);
+
+    return deduped;
+  }, [posts, feedMode, normalizedFollowedSet]);
 
   const activeIndex = useMemo(() => {
     const idx = visiblePosts.findIndex((p) => p.id === activePostId);
     return idx === -1 ? 0 : idx;
   }, [visiblePosts, activePostId]);
+
+  // Reset scroll cleanly to the first post when switching feed modes or when active post leaves view
+  useEffect(() => {
+    const modeChanged = prevFeedModeRef.current !== feedMode;
+    prevFeedModeRef.current = feedMode;
+    if (feedMode === 'live' || visiblePosts.length === 0) return;
+    const stillVisible = visiblePosts.some((p) => p.id === activePostId);
+    if (modeChanged || !stillVisible) {
+      const firstId = visiblePosts[0].id;
+      lastObservedPostIdRef.current = firstId;
+      if (activePostId !== firstId) {
+        onActivePostChange(firstId);
+      }
+      containerRef.current?.scrollTo({ top: 0, behavior: 'auto' });
+    }
+  }, [feedMode, visiblePosts, activePostId, onActivePostChange]);
 
   // Auto-load next For You recommendation page as viewer nears bottom
   useEffect(() => {
@@ -947,6 +1182,7 @@ export function FeedView({
             const id = entry.target.getAttribute('data-post-id');
             if (id && id !== lastObservedPostIdRef.current) {
               lastObservedPostIdRef.current = id;
+              setPausedPosts({});
               onActivePostChange(id);
             }
           }
@@ -1069,6 +1305,14 @@ export function FeedView({
     [onReportTarget]
   );
 
+  const handleSwitchFeedMode = useCallback(
+    (mode: FeedMode) => {
+      setPausedPosts({});
+      onSwitchFeedMode(mode);
+    },
+    [onSwitchFeedMode]
+  );
+
   const tabs: { id: FeedMode; label: string }[] = [
     { id: 'foryou', label: 'For You' },
     { id: 'following', label: 'Following' },
@@ -1077,7 +1321,7 @@ export function FeedView({
   ];
 
   return (
-    <section className="relative w-full h-full bg-obsidian flex flex-col overflow-hidden">
+    <section className="relative w-full h-full bg-obsidian overflow-hidden">
       <input
         ref={musicUploadInputRef}
         type="file"
@@ -1086,33 +1330,28 @@ export function FeedView({
         className="hidden"
         aria-label="Upload music from your phone"
       />
-      {/* Compact 2-Row Top Header Above Video Viewport */}
-      <header className="shrink-0 z-30 bg-[#0B0B0F] border-b border-white/8 px-3 pt-2 pb-0">
-        {/* Row 1: VYBE CONNECT wordmark + Search & Friends */}
+      {/* Floating Transparent Home Feed Header (no dark container backdrop) */}
+      <header className="absolute top-0 inset-x-0 z-30 bg-transparent px-3.5 pt-[max(10px,env(safe-area-inset-top))] pb-1 pointer-events-none">
+        {/* Row 1: VYBE CONNECT wordmark (non-clickable) + Search & Friends */}
         <div className="flex items-center justify-between gap-2 pb-1">
-          <button
-            type="button"
-            onClick={onOpenHub}
-            aria-label="Open VYBE CONNECT sections hub"
-            className="flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
-          >
+          <div className="flex items-center gap-1 whitespace-nowrap shrink-0 select-none pointer-events-none drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)]">
             <span className="font-display font-extrabold italic text-sm tracking-tight text-white">
               VYBE
             </span>
             <span className="font-display font-extrabold text-xs tracking-wide text-vybeCyan">
               CONNECT
             </span>
-          </button>
+          </div>
 
-          <div className="flex items-center gap-1 shrink-0">
+          <div className="flex items-center gap-1.5 shrink-0 pointer-events-auto">
             <button
               type="button"
               onClick={onOpenDiscover}
-              aria-label="Toggle platform search"
-              title="Search users, #hashtags, communities"
-              className="w-8 h-8 rounded-full hover:bg-white/10 flex items-center justify-center text-zinc-200 hover:text-vybeCyan transition cursor-pointer"
+              aria-label="Search users"
+              title="Search users"
+              className="w-10 h-10 rounded-full hover:bg-white/15 flex items-center justify-center text-white hover:text-vybeCyan transition cursor-pointer drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)]"
             >
-              <Search className="w-4 h-4" />
+              <Search className="w-4.5 h-4.5" />
             </button>
 
             <button
@@ -1124,11 +1363,11 @@ export function FeedView({
                   : 'Open Friends'
               }
               title="Friends"
-              className="relative w-8 h-8 rounded-full hover:bg-white/10 flex items-center justify-center text-white hover:text-vybeCyan transition cursor-pointer shrink-0"
+              className="relative w-10 h-10 rounded-full hover:bg-white/15 flex items-center justify-center text-white hover:text-vybeCyan transition cursor-pointer shrink-0 drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)]"
             >
               <UserPlus className="w-4.5 h-4.5" />
               {pendingFriendRequestsCount > 0 && (
-                <span className="absolute -top-0.5 -right-0.5 min-w-[16px] h-[16px] px-1 rounded-full bg-vybePink text-white text-[9px] font-extrabold flex items-center justify-center leading-none border-2 border-[#10101B] font-mono tabular-nums">
+                <span className="absolute top-1 right-1 min-w-[16px] h-[16px] px-1 rounded-full bg-vybePink text-white text-[9px] font-extrabold flex items-center justify-center leading-none border border-black/40 font-mono tabular-nums">
                   {pendingFriendRequestsCount > 9 ? '9+' : pendingFriendRequestsCount}
                 </span>
               )}
@@ -1137,21 +1376,21 @@ export function FeedView({
         </div>
 
         {/* Row 2: For You | Following | Trending | Live Now */}
-        <div className="flex items-center justify-between gap-1">
+        <div className="flex items-center justify-between gap-1 pointer-events-auto">
           {tabs.map((tab) => {
             const active = feedMode === tab.id;
             return (
               <button
                 key={tab.id}
                 type="button"
-                onClick={() => onSwitchFeedMode(tab.id)}
-                className={`relative flex-1 py-1.5 text-[11px] font-bold transition cursor-pointer whitespace-nowrap text-center ${
-                  active ? 'text-white' : 'text-zinc-400 hover:text-zinc-200'
+                onClick={() => handleSwitchFeedMode(tab.id)}
+                className={`relative flex-1 min-h-[36px] py-1.5 text-xs font-bold transition cursor-pointer whitespace-nowrap text-center drop-shadow-[0_1px_4px_rgba(0,0,0,0.9)] ${
+                  active ? 'text-white' : 'text-zinc-200/85 hover:text-white'
                 }`}
               >
                 {tab.label}
                 {active && (
-                  <span className="absolute bottom-0 left-1/2 -translate-x-1/2 w-8 h-[2px] rounded-full bg-vybeCyan" />
+                  <span className="absolute bottom-0.5 left-1/2 -translate-x-1/2 w-8 h-[2.5px] rounded-full bg-vybeCyan shadow-[0_0_8px_rgba(0,240,255,0.65)]" />
                 )}
               </button>
             );
@@ -1159,8 +1398,8 @@ export function FeedView({
         </div>
       </header>
 
-      {/* Main Stage Area */}
-      <div className="relative flex-1 w-full overflow-hidden">
+      {/* Main Full-Screen Stage Area */}
+      <div className="relative w-full h-full overflow-hidden">
         {/* Desktop Up/Down Quick Stepper */}
         {feedMode !== 'live' && visiblePosts.length > 1 && (
           <div className="hidden lg:flex flex-col gap-2 absolute left-3 top-1/2 -translate-y-1/2 z-30">
@@ -1188,8 +1427,10 @@ export function FeedView({
             ws={ws}
             roomId="global-live"
             userHandle={userHandle}
+            liveHostUid={liveHostUid}
             liveHostHandle={liveHostHandle}
             liveHostInitials={liveHostInitials}
+            liveHostVerified={liveHostVerified}
             liveTitle={liveTitle}
             liveCategory={liveCategory}
             liveAllowGifts={liveAllowGifts}
@@ -1201,7 +1442,7 @@ export function FeedView({
             coins={coins}
             messages={liveMessages}
             onToggleFollow={onToggleLiveFollow}
-            onExitLive={() => onSwitchFeedMode('foryou')}
+            onExitLive={() => handleSwitchFeedMode('foryou')}
             onOpenGiftTray={onOpenGiftTray}
             onSendQuickGift={onSendQuickGift}
             onOpenTopUp={onOpenTopUp}
@@ -1213,21 +1454,31 @@ export function FeedView({
             {visiblePosts.length === 0 ? (
               <div className="h-full w-full flex flex-col items-center justify-center p-8 text-center">
                 <div className="text-4xl mb-3" aria-hidden="true">
-                  🔭
+                  {feedMode === 'following' ? '👥' : feedMode === 'trending' ? '🔥' : '🔭'}
                 </div>
                 <h3 className="font-display font-bold text-base text-white">
-                  No Vybes here yet
+                  {feedMode === 'following'
+                    ? 'No followed creator videos yet'
+                    : feedMode === 'trending'
+                    ? 'No trending videos right now'
+                    : 'No Vybes here yet'}
                 </h3>
                 <p className="text-xs text-zinc-400 mt-1 max-w-[260px]">
-                  Follow creators on For You to populate your Following stream.
+                  {feedMode === 'following'
+                    ? 'Follow creators from For You or Search to see their videos appear here.'
+                    : feedMode === 'trending'
+                    ? 'Check back shortly or browse For You for fresh creator videos.'
+                    : 'Check back soon or create your own Vybe to get started.'}
                 </p>
-                <button
-                  type="button"
-                  onClick={() => onSwitchFeedMode('foryou')}
-                  className="mt-4 px-5 py-2.5 min-h-[44px] rounded-full bg-vybePurple text-white font-bold text-xs cursor-pointer hover:brightness-110 transition"
-                >
-                  Explore For You
-                </button>
+                {feedMode !== 'foryou' && (
+                  <button
+                    type="button"
+                    onClick={() => handleSwitchFeedMode('foryou')}
+                    className="mt-4 px-5 py-2.5 min-h-[44px] rounded-full bg-vybePurple text-white font-bold text-xs cursor-pointer hover:brightness-110 transition"
+                  >
+                    Explore For You
+                  </button>
+                )}
               </div>
             ) : (
               visiblePosts.map((post, idx) => (
@@ -1236,13 +1487,14 @@ export function FeedView({
                   post={post}
                   idx={idx}
                   distanceFromActive={Math.abs(idx - activeIndex)}
-                  isPaused={Boolean(pausedPosts[post.id])}
+                  isPaused={externalPaused || Boolean(pausedPosts[post.id])}
                   soundEnabled={soundEnabled}
                   bursts={bursts[post.id] ?? EMPTY_BURSTS}
                   imageFailed={Boolean(failedImages[post.id])}
                   avatarFailed={Boolean(failedAvatars[post.id])}
                   currentUserAvatarUrl={currentUserAvatarUrl}
                   dataSaverEnabled={dataSaverEnabled}
+                  getAuthToken={getAuthToken}
                   onSingleClick={handleStageSingleClick}
                   onDoubleClick={handleStageDoubleClick}
                   onMediaError={handleMediaError}
@@ -1258,11 +1510,6 @@ export function FeedView({
                   onToggleSave={onToggleSave}
                   onOpenMusic={handleOpenMusic}
                   onReportVideo={handleReportVideo}
-                  onNotInterestedPost={onNotInterestedPost}
-                  onHideCreator={onHideCreator}
-                  onBlockAccount={onBlockAccount}
-                  onOpenDiscoveryPreferences={onOpenDiscoveryPreferences}
-                  onOpenWatchHistory={onOpenWatchHistory}
                   onHashtagClick={onHashtagClick}
                   onPromoteVideo={onPromoteVideo}
                   showOwnPremiumBadge={showOwnPremiumBadge}

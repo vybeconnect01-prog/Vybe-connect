@@ -14,6 +14,11 @@ import {
   VybePost,
 } from '../types/vybe';
 import { CREATOR_MEDIA } from '../assets/creatorMedia';
+import {
+  OFFICIAL_VYBE_HANDLE,
+  OFFICIAL_VYBE_NAME,
+  OFFICIAL_VYBE_UID,
+} from '../utils/verification';
 export { TRENDING_HASHTAGS } from './trendingHashtags';
 
 export const COMMUNITY_CATEGORIES: string[] = [
@@ -40,7 +45,7 @@ export const INITIAL_USER: UserProfile = {
   followingCount: 142,
   followersCount: '18.4K',
   likesCount: '294.2K',
-  verified: true,
+  verified: false,
   ageVerified: true,
   subscriptionTier: 'free',
   allowMessagesFrom: 'everyone',
@@ -282,6 +287,19 @@ export {
 
 export const TOP_CREATORS: CreatorSummary[] = [
   {
+    uid: OFFICIAL_VYBE_UID,
+    name: OFFICIAL_VYBE_NAME,
+    handle: OFFICIAL_VYBE_HANDLE,
+    diamonds: '140.0K',
+    initials: 'VC',
+    specialty: 'Official Vybe Connect Updates',
+    views: '12.4M',
+    engagementRate: '14.8%',
+    verified: true,
+    isOfficialAccount: true,
+  },
+  {
+    uid: 'creator-zuri',
     name: 'Zuri Decks',
     handle: '@zuri_decks',
     diamonds: '84.2K',
@@ -289,8 +307,10 @@ export const TOP_CREATORS: CreatorSummary[] = [
     specialty: 'Amapiano & Rooftop Sets',
     views: '4.8M',
     engagementRate: '11.4%',
+    verified: true,
   },
   {
+    uid: 'creator-nbo',
     name: 'DJ Kairo',
     handle: '@dj_kairo_nbo',
     diamonds: '62.9K',
@@ -298,8 +318,10 @@ export const TOP_CREATORS: CreatorSummary[] = [
     specialty: 'Nairobi Afro-House Live',
     views: '3.6M',
     engagementRate: '9.8%',
+    verified: true,
   },
   {
+    uid: 'creator-tobi',
     name: 'Tobi Waves',
     handle: '@tobiwaves',
     diamonds: '49.1K',
@@ -307,8 +329,10 @@ export const TOP_CREATORS: CreatorSummary[] = [
     specialty: 'Bedroom Studio Beats',
     views: '2.9M',
     engagementRate: '10.2%',
+    verified: true,
   },
   {
+    uid: 'creator-mila',
     name: 'Mila Solaire',
     handle: '@milasolaire',
     diamonds: '38.5K',
@@ -316,6 +340,7 @@ export const TOP_CREATORS: CreatorSummary[] = [
     specialty: 'Contemporary Digital Art',
     views: '2.1M',
     engagementRate: '12.1%',
+    verified: false,
   },
 ];
 
@@ -327,6 +352,7 @@ export interface SeedCreatorMetadata {
   avatarUrl: string;
   avatarInitials: string;
   verified: boolean;
+  isOfficialAccount?: boolean;
   city: string;
   country: string;
   specialty: string;
@@ -337,6 +363,23 @@ export interface SeedCreatorMetadata {
 }
 
 export const SEED_CREATOR_DIRECTORY: SeedCreatorMetadata[] = [
+  {
+    uid: OFFICIAL_VYBE_UID,
+    handle: OFFICIAL_VYBE_HANDLE,
+    name: OFFICIAL_VYBE_NAME,
+    bio: 'Official Vybe Connect account · Platform updates, creator spotlights, safety announcements & community highlights.',
+    avatarUrl: '',
+    avatarInitials: 'VC',
+    verified: true,
+    isOfficialAccount: true,
+    city: 'Nairobi, KE',
+    country: 'Kenya',
+    specialty: 'Official Platform Account',
+    interests: ['Music', 'Technology', 'Creativity', 'Entertainment', 'Business'],
+    followersCount: '250K',
+    followingCount: 12,
+    likesCount: '4.6M',
+  },
   {
     uid: 'creator-zuri',
     handle: '@zuri_decks',
@@ -406,6 +449,7 @@ export const SEED_CREATOR_DIRECTORY: SeedCreatorMetadata[] = [
 export const INITIAL_MATCH_CANDIDATES: MatchCandidate[] = [
   {
     id: 'm1',
+    uid: 'creator-zuri',
     name: 'Zuri Decks',
     handle: '@zuri_decks',
     initials: 'ZD',
@@ -415,10 +459,12 @@ export const INITIAL_MATCH_CANDIDATES: MatchCandidate[] = [
     language: 'English / Zulu',
     bio: 'Amapiano DJ & live set producer. Always open to collaborating with vocalists and visual artists.',
     interests: ['Music', 'Entertainment', 'Creativity'],
+    verified: true,
     status: 'none',
   },
   {
     id: 'm2',
+    uid: 'creator_amina_ke',
     name: 'Amina Hassan',
     handle: '@amina.ke',
     initials: 'AH',
@@ -428,10 +474,12 @@ export const INITIAL_MATCH_CANDIDATES: MatchCandidate[] = [
     language: 'English / Swahili',
     bio: 'Tech founder & EdTech storyteller building digital skills communities in East Africa.',
     interests: ['Technology', 'Education', 'Business'],
+    verified: true,
     status: 'none',
   },
   {
     id: 'm3',
+    uid: 'creator_kofi_builds',
     name: 'Kofi Mensah',
     handle: '@kofi_builds',
     initials: 'KM',
@@ -441,10 +489,12 @@ export const INITIAL_MATCH_CANDIDATES: MatchCandidate[] = [
     language: 'English / Twi',
     bio: 'Indie game creator and esports commentator hosting weekly community tournaments.',
     interests: ['Gaming', 'Technology', 'Sports'],
+    verified: false,
     status: 'none',
   },
   {
     id: 'm4',
+    uid: 'creator-mila',
     name: 'Mila Solaire',
     handle: '@milasolaire',
     initials: 'MS',
@@ -454,6 +504,7 @@ export const INITIAL_MATCH_CANDIDATES: MatchCandidate[] = [
     language: 'English / Yoruba',
     bio: 'Contemporary digital portrait artist exploring Afrofuturist palettes and timelapses.',
     interests: ['Art', 'Creativity', 'Lifestyle'],
+    verified: false,
     status: 'accepted',
   },
 ];
@@ -525,55 +576,88 @@ export const INITIAL_NOTIFICATIONS: InboxNotification[] = [
 
 export const INITIAL_MESSAGES: DirectMessageThread[] = [
   {
+    id: 'dm-vybe-official',
+    peerUid: OFFICIAL_VYBE_UID,
+    handle: OFFICIAL_VYBE_HANDLE,
+    name: OFFICIAL_VYBE_NAME,
+    initials: 'VC',
+    verified: true,
+    isOfficialAccount: true,
+    isOnline: true,
+    preview: 'Welcome to Vybe Connect! Official updates & creator news appear here.',
+    time: 'Official',
+    unread: false,
+    messages: [
+      {
+        id: 'm-official-1',
+        senderUid: OFFICIAL_VYBE_UID,
+        sender: OFFICIAL_VYBE_HANDLE,
+        senderVerified: true,
+        text: 'Welcome to Vybe Connect! This is the official verified Vybe Connect 01 (@vybeconnect01) account for platform updates, creator programs, and safety notices.',
+        time: 'Official',
+        isMe: false,
+        messageType: 'text',
+      },
+    ],
+  },
+  {
     id: 'dm-zuri',
+    peerUid: 'creator-zuri',
     handle: '@zuri_decks',
     name: 'Zuri Decks',
     initials: 'ZD',
     avatarUrl: CREATOR_MEDIA.zuriRooftop,
+    verified: true,
     isOnline: true,
     needsWave: true,
     preview: 'Say hi to Zuri Decks 👋',
     time: '12m',
     unread: true,
     messages: [
-      { id: 'm1', sender: '@zuri_decks', text: 'Hey! Loved your energy on the feed.', time: '14m', isMe: false, messageType: 'text' },
-      { id: 'm2', sender: '@zuri_decks', text: 'Yo! Let’s collab on the #Amapiano rooftop live stream 🔥', time: '12m', isMe: false, messageType: 'text' },
+      { id: 'm1', senderUid: 'creator-zuri', sender: '@zuri_decks', senderVerified: true, text: 'Hey! Loved your energy on the feed.', time: '14m', isMe: false, messageType: 'text' },
+      { id: 'm2', senderUid: 'creator-zuri', sender: '@zuri_decks', senderVerified: true, text: 'Yo! Let’s collab on the #Amapiano rooftop live stream 🔥', time: '12m', isMe: false, messageType: 'text' },
     ],
   },
   {
     id: 'dm-kairo',
+    peerUid: 'creator-nbo',
     handle: '@dj_kairo_nbo',
     name: 'DJ Kairo',
     initials: 'DK',
     avatarUrl: CREATOR_MEDIA.nairobiSkyline,
+    verified: true,
     isOnline: false,
     preview: 'Seen',
     time: '1h',
     unread: false,
     messages: [
-      { id: 'm3', sender: '@dj_kairo_nbo', text: 'Thanks for tuning into the Nairobi live set 🙌', time: '1h', isMe: false, messageType: 'text' },
+      { id: 'm3', senderUid: 'creator-nbo', sender: '@dj_kairo_nbo', senderVerified: true, text: 'Thanks for tuning into the Nairobi live set 🙌', time: '1h', isMe: false, messageType: 'text' },
     ],
   },
   {
     id: 'dm-tobi',
+    peerUid: 'creator-tobi',
     handle: '@tobiwaves',
     name: 'Tobi Waves',
     initials: 'TW',
     avatarUrl: CREATOR_MEDIA.tobiStudio,
+    verified: true,
     isOnline: true,
     preview: 'Reacted ❤️ to your message',
     time: '11 Nov',
     unread: false,
     messages: [
-      { id: 'm4', sender: '@tobiwaves', text: 'Mastered the Afro-synth bounce—ready for tonight!', time: '11 Nov', isMe: false, messageType: 'text' },
+      { id: 'm4', senderUid: 'creator-tobi', sender: '@tobiwaves', senderVerified: true, text: 'Mastered the Afro-synth bounce—ready for tonight!', time: '11 Nov', isMe: false, messageType: 'text' },
     ],
   },
   {
     id: 'dm-mila',
+    peerUid: 'creator-mila',
     handle: '@milasolaire',
     name: 'Mila Solaire',
     initials: 'MS',
     avatarUrl: CREATOR_MEDIA.milaArtStudio,
+    verified: false,
     needsWave: true,
     preview: 'Say hi to @milasolaire',
     time: '2d',
@@ -590,31 +674,34 @@ export const INITIAL_MESSAGES: DirectMessageThread[] = [
     time: '4h',
     unread: false,
     messages: [
-      { id: 'm5', sender: '@tobiwaves', text: 'Uploaded the new synth stems for Friday!', time: '4h', isMe: false, messageType: 'file' },
+      { id: 'm5', senderUid: 'creator-tobi', sender: '@tobiwaves', senderVerified: true, text: 'Uploaded the new synth stems for Friday!', time: '4h', isMe: false, messageType: 'file' },
     ],
   },
   {
     id: 'req-amina',
+    peerUid: 'creator_amina_ke',
     handle: '@amina.ke',
     name: 'Amina Hassan',
     initials: 'AH',
+    verified: true,
     isRequest: true,
     needsWave: true,
     preview: 'Would love to invite you to Nairobi Builders Demo Day!',
     time: '3h',
     unread: true,
     messages: [
-      { id: 'm6', sender: '@amina.ke', text: 'Would love to invite you to Nairobi Builders Demo Day!', time: '3h', isMe: false, messageType: 'text' },
+      { id: 'm6', senderUid: 'creator_amina_ke', sender: '@amina.ke', senderVerified: true, text: 'Would love to invite you to Nairobi Builders Demo Day!', time: '3h', isMe: false, messageType: 'text' },
     ],
   },
 ];
 
 export const SAMPLE_LIVE_MESSAGES: Omit<LiveChatMessage, 'id'>[] = [
-  { user: '@zuri_decks', text: 'Joburg × Nairobi in the building!! 🔥' },
-  { user: '@kairo_fan', text: 'Play that Afro-Tech remix next!' },
-  { user: '@amina.ke', text: 'Vibes are immaculate tonight ✨' },
-  { user: '@dev_sam', text: 'Just dropped a follow 🙌' },
-  { user: '@tasha_v', text: 'Dropping Diamonds for the set 💎' },
+  { uid: OFFICIAL_VYBE_UID, user: OFFICIAL_VYBE_HANDLE, verified: true, isOfficialAccount: true, text: 'Welcome to the official live stage! Keep the vibes respectful.' },
+  { uid: 'creator-zuri', user: '@zuri_decks', verified: true, text: 'Joburg × Nairobi in the building!! 🔥' },
+  { user: '@kairo_fan', verified: false, text: 'Play that Afro-Tech remix next!' },
+  { uid: 'creator_amina_ke', user: '@amina.ke', verified: true, text: 'Vibes are immaculate tonight ✨' },
+  { user: '@dev_sam', verified: false, text: 'Just dropped a follow 🙌' },
+  { user: '@tasha_v', verified: false, text: 'Dropping Diamonds for the set 💎' },
 ];
 
 export const HELP_FAQS = [

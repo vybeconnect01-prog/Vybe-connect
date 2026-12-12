@@ -1,6 +1,7 @@
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   createUserWithEmailAndPassword,
+  deleteUser,
   onAuthStateChanged,
   sendEmailVerification,
   signInWithEmailAndPassword,
@@ -13,6 +14,7 @@ import { CreatorStudioView } from './components/CreatorStudioView';
 import type {
   KycSubmitPayload,
   WithdrawalSubmitPayload,
+  WithdrawalSubmitResult,
 } from './components/CreatorEarningsWithdrawalPanel';
 import { DesktopCompanionPanel } from './components/DesktopCompanionPanel';
 import { DesktopSidebar } from './components/DesktopSidebar';
@@ -22,7 +24,11 @@ import {
 } from './components/DiscoveryControlsModals';
 import { DiscoverView } from './components/DiscoverView';
 import { FriendsView } from './components/FriendsView';
-import { GlobalSearchBar } from './components/GlobalSearchBar';
+import {
+  GlobalSearchBar,
+  type SearchFilter,
+  type SearchUserSelectionMeta,
+} from './components/GlobalSearchBar';
 import {
   LeaderboardView,
   WalletAndGiftStoreView,
@@ -44,7 +50,7 @@ import {
   SettingsAndHelpView,
 } from './components/LegalSupportAdminViews';
 import { CommunitiesView, MatchView } from './components/MatchAndCommunities';
-import { CameraCreateStudio } from './components/CameraCreateStudio';
+import { CameraCreateStudio, SelectedStudioSound } from './components/CameraCreateStudio';
 import {
   AuthOnboardingModal,
   CommentsDrawer,
@@ -66,6 +72,13 @@ import {
   DEFAULT_BIOMETRIC_STATUS,
   fetchBiometricStatus,
 } from './lib/biometricAuth';
+import {
+  decryptDmTextWithKey,
+  E2EE_VERSION,
+  encryptDmTextWithPeerJwk,
+  fetchPeerE2eeKey,
+  initUserE2eeKeys,
+} from './lib/e2ee';
 import { OfflineIndicator } from './components/PWAInstallBanner';
 import { SoundsDiscoverView } from './components/SoundsDiscoverView';
 import {
@@ -75,11 +88,13 @@ import {
   COIN_PACKAGES,
   DEFAULT_ECONOMY_CONFIG,
   DEFAULT_GIFT_CATEGORY_CONFIGS,
+  GIFT_CATEGORIES,
   INITIAL_GIFT_CATALOGUE,
   calculateGiftCommission,
   formatGiftValuation,
   formatKesAmount,
   formatUsdAmount,
+  normalizeGiftRarity,
   usdToInternalUnit,
 } from './data/giftCatalogue';
 import {
@@ -96,8 +111,15 @@ import {
   auth,
   clearWorkspaceAccessToken,
   createPhoneEmailAuthProvider,
+  ensureFirestoreAuthTokenReady,
 } from './lib/firebase';
 import {
+  isOfficialVybeAccount,
+  isReservedOfficialHandle,
+  setRuntimeOfficialVybeUid,
+} from './utils/verification';
+import {
+  acknowledgeFirestoreMessagesDelivered,
   addCommentIfRemoteVideo,
   adminLogAction,
   adminRemoveVideoInFirestore,
@@ -116,15 +138,18 @@ import {
   loadGiftCatalogAndEconomyConfig,
   loadReceivedGiftsForUser,
   loadUserAccountCollections,
+  markFirestoreConversationRead,
   persistGiftEventAndWallet,
   persistVerifiedPaystackPurchase,
   publishVideoToFirestore,
   reconcileTransactionInFirestore,
+  resolveUserInFirestore,
   saveEconomyConfigToFirestore,
   sendMessageToFirestore,
   spendDiscoverCoinsInFirestore,
   startLiveStreamInFirestore,
   submitWithdrawalToFirestore,
+  subscribeToUserMessagesInFirestore,
   subscribeToUserWallet,
   syncAdminDemoCreditsToFirestore,
   updatePrivatePreferencesInFirestore,
@@ -132,6 +157,7 @@ import {
   updateVideoMetricsIfRemote,
   upsertGiftCatalogItemToFirestore,
   upsertMatchInFirestore,
+  type FirestoreDirectMessageRecord,
 } from './lib/vybeFirestore';
 import {
   ActiveLiveBroadcast,
@@ -141,6 +167,7 @@ import {
   CreatorEarningsDashboardData,
   CreatorGiftDashboardData,
   CreatorProfileData,
+  DirectMessageDeliveryStatus,
   DirectMessageItem,
   DirectMessageThread,
   DiscoveryFeedbackAction,
@@ -172,7 +199,9 @@ import {
   UserContentFeedbackRecord,
   UserProfile,
   UserSubscriptionState,
+  VipLimitRequestRecord,
   VybePost,
+  WalletLedgerEntry,
   WalletState,
   WatchHistoryEntry,
   WithdrawalChannelDetails,
@@ -180,7 +209,14 @@ import {
   normalizeWithdrawalStatus,
 } from './types/vybe';
 import { copyTextToClipboard, formatNumber, getInitials } from './utils/formatters';
-import { vybeSoundEngine } from './utils/synthAudio';
+import { resolveThemeIndexForSound, vybeSoundEngine } from './utils/synthAudio';
+import {
+  buildDirectConversationId,
+  extractPeerUidFromConversationId,
+  isGroupConversationId,
+  isLikelyFirebaseUid,
+  normalizeHandleValue,
+} from './utils/conversation';
 
 const EMPTY_WALLET: WalletState = {
   purchasedCoins: 0,
@@ -295,6 +331,9 @@ export default function App() {
   const [earningsSummary, setEarningsSummary] = useState<EarningsSummary | null>(null);
   const [paymentTransactions, setPaymentTransactions] = useState<ServerPaymentTransactionRecord[]>([]);
   const [walletTransactions, setWalletTransactions] = useState<ServerWalletTransactionRecord[]>([]);
+  const [walletLedger, setWalletLedger] = useState<WalletLedgerEntry[]>([]);
+  const [vipLimitRequests, setVipLimitRequests] = useState<VipLimitRequestRecord[]>([]);
+  const [vipDepositLimitUsd, setVipDepositLimitUsd] = useState<number>(500);
   const [checkoutLoading, setCheckoutLoading] = useState(false);
   const [paymentStatusBanner, setPaymentStatusBanner] = useState<PaymentStatusBannerState | null>(null);
   const lastNonWalletSectionRef = useRef<AppSection>('home');
@@ -311,9 +350,9 @@ export default function App() {
   const [favoriteGiftIds, setFavoriteGiftIds] = useState<string[]>(() => {
     try {
       const saved = localStorage.getItem('vybe_favorite_gifts');
-      return saved ? (JSON.parse(saved) as string[]) : ['ak_dom_cat', 'ak_afr_lion', 'ak_leg_phoenix'];
+      return saved ? (JSON.parse(saved) as string[]) : ['lov_velvet_rose', 'cel_champagne_toast', 'lux_diamond_halo'];
     } catch {
-      return ['ak_dom_cat', 'ak_afr_lion', 'ak_leg_phoenix'];
+      return ['lov_velvet_rose', 'cel_champagne_toast', 'lux_diamond_halo'];
     }
   });
   const [receivedGifts, setReceivedGifts] = useState<ReceivedGiftRecord[]>([]);
@@ -359,6 +398,7 @@ export default function App() {
   const [threads, setThreads] = useState<DirectMessageThread[]>(INITIAL_MESSAGES);
 
   const [activePostId, setActivePostId] = useState<string>(INITIAL_POSTS[0]?.id ?? '');
+  const [feedActivePostPaused, setFeedActivePostPaused] = useState(false);
   const [discoverQuery, setDiscoverQuery] = useState('');
   const [soundEnabled, setSoundEnabled] = useState(false);
   const [paystackConfigured, setPaystackConfigured] = useState(false);
@@ -390,6 +430,8 @@ export default function App() {
   const [giftTarget, setGiftTarget] = useState<{
     handle: string;
     isLive: boolean;
+    contextType?: 'video' | 'live' | 'profile' | 'chat';
+    contextId?: string;
   } | null>(null);
   const [confirmGiftPending, setConfirmGiftPending] = useState<{
     gift: GiftTier;
@@ -397,6 +439,8 @@ export default function App() {
     isLive: boolean;
     quantity: number;
     fundingSource: GiftFundingSource;
+    contextType?: 'video' | 'live' | 'profile' | 'chat';
+    contextId?: string;
   } | null>(null);
   const [createModalOpen, setCreateModalOpen] = useState(false);
   const [createPrefillTag, setCreatePrefillTag] = useState('');
@@ -412,6 +456,7 @@ export default function App() {
   const [topUpOpen, setTopUpOpen] = useState(false);
   const [mobileHubOpen, setMobileHubOpen] = useState(false);
   const [globalSearchOpen, setGlobalSearchOpen] = useState(false);
+  const [searchInitialFilter, setSearchInitialFilter] = useState<SearchFilter>('all');
   const [selectedCommunityId, setSelectedCommunityId] = useState<string | null>(null);
   const [reportTarget, setReportTarget] = useState<{
     type: 'video' | 'user' | 'comment' | 'stream' | 'community' | 'sound';
@@ -426,7 +471,20 @@ export default function App() {
   });
   const [profileViewers] = useState<ProfileViewerEntry[]>([]);
   const [followedHandles, setFollowedHandles] = useState<string[]>([]);
+  const [followsHydrated, setFollowsHydrated] = useState(false);
+  const followedHandlesRef = useRef<Set<string>>(new Set());
+  const followsHydratedRef = useRef(false);
   const [followerHandles, setFollowerHandles] = useState<string[]>([]);
+
+  useEffect(() => {
+    followedHandlesRef.current = new Set(
+      followedHandles.map((h) => h.trim().toLowerCase().replace(/^@+/, ''))
+    );
+  }, [followedHandles]);
+
+  useEffect(() => {
+    followsHydratedRef.current = followsHydrated;
+  }, [followsHydrated]);
   const [discoveryPrefs, setDiscoveryPrefs] = useState<DiscoveryPreferencesState>({
     uid: '',
     preferredTopics: [],
@@ -465,6 +523,8 @@ export default function App() {
     resolve: (proof: string | null) => void;
   } | null>(null);
   const prevAuthUidRef = useRef<string | null>(null);
+  const authSyncSeqRef = useRef(0);
+  const unsubWalletRef = useRef<(() => void) | null>(null);
   const backgroundedAtRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -539,6 +599,7 @@ export default function App() {
   const clientSessionIdRef = useRef<string>(
     `cli_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
   );
+  const inFlightGiftSendRef = useRef<string | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
   const [wsSocket, setWsSocket] = useState<WebSocket | null>(null);
@@ -596,6 +657,14 @@ export default function App() {
     [playNextQueuedCelebration]
   );
 
+  const dismissCelebration = useCallback(() => {
+    if (celebTimerRef.current) {
+      window.clearTimeout(celebTimerRef.current);
+      celebTimerRef.current = null;
+    }
+    playNextQueuedCelebration();
+  }, [playNextQueuedCelebration]);
+
   useEffect(() => {
     return () => {
       if (celebTimerRef.current) window.clearTimeout(celebTimerRef.current);
@@ -613,6 +682,27 @@ export default function App() {
     mode: 'none' | 'activity' | 'system';
     seq: number;
   }>({ mode: 'none', seq: 0 });
+  const [pendingInboxThread, setPendingInboxThread] = useState<{
+    threadId: string;
+    seq: number;
+  } | null>(null);
+  const [activeInboxThreadId, setActiveInboxThreadId] = useState<string | null>(null);
+  const activeInboxThreadIdRef = useRef<string | null>(null);
+  const activeSectionRef = useRef<AppSection>(activeSection);
+  const threadsRef = useRef<DirectMessageThread[]>(threads);
+  const unresolvedPeerKeysRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    activeInboxThreadIdRef.current = activeSection === 'inbox' ? activeInboxThreadId : null;
+  }, [activeInboxThreadId, activeSection]);
+  useEffect(() => {
+    if (activeSection !== 'inbox') {
+      setActiveInboxThreadId(null);
+    }
+    activeSectionRef.current = activeSection;
+  }, [activeSection]);
+  useEffect(() => {
+    threadsRef.current = threads;
+  }, [threads]);
   const [customSounds, setCustomSounds] = useState<string[]>([]);
   const [storedSounds, setStoredSounds] = useState<StoredPlatformSound[]>([]);
   const [monetizationOverview, setMonetizationOverview] = useState<MonetizationOverview | null>(null);
@@ -722,14 +812,772 @@ export default function App() {
 
   const handleOpenSystemNotifications = useCallback(() => {
     void syncSystemNotifications(true);
+    setPendingInboxThread(null);
     setInboxDrawerRequest({ mode: 'system', seq: Date.now() });
     setActiveSection('inbox');
   }, [syncSystemNotifications]);
 
-  const handleOpenChatInbox = useCallback(() => {
-    setInboxDrawerRequest({ mode: 'none', seq: Date.now() });
+  const handleOpenChatInbox = useCallback((targetThreadId?: string) => {
+    if (targetThreadId) {
+      setPendingInboxThread({ threadId: targetThreadId, seq: Date.now() });
+    } else {
+      setPendingInboxThread(null);
+      setInboxDrawerRequest({ mode: 'none', seq: Date.now() });
+    }
     setActiveSection('inbox');
   }, []);
+
+  type IncomingSyncDirectMessage = {
+    id: string;
+    threadId: string;
+    conversationId?: string;
+    senderUid: string;
+    senderHandle: string;
+    recipientUid?: string;
+    recipientHandle: string;
+    text: string;
+    messageType?: DirectMessageItem['messageType'];
+    deliveryStatus?: DirectMessageDeliveryStatus;
+    readStatus?: boolean;
+    deliveredAt?: string;
+    readAt?: string;
+    mediaUrl?: string;
+    mimeType?: string;
+    fileName?: string;
+    fileSize?: number;
+    durationSec?: number;
+    clientRequestId?: string;
+    e2eeEncrypted?: boolean;
+    e2eeVersion?: string;
+    e2eeSenderPubJwk?: string;
+    e2eeIv?: string;
+    e2eeMac?: string;
+    e2eeDecryptFailed?: boolean;
+    createdAt?: string;
+    createdAtMs?: number;
+  };
+
+  const dmStatusRank = (s?: DirectMessageDeliveryStatus): number =>
+    s === 'read' ? 3 : s === 'delivered' ? 2 : s === 'sent' ? 1 : 0;
+
+  const maxDmStatus = (
+    a?: DirectMessageDeliveryStatus,
+    b?: DirectMessageDeliveryStatus
+  ): DirectMessageDeliveryStatus | undefined => {
+    if (!a && !b) return undefined;
+    return dmStatusRank(a) >= dmStatusRank(b) ? a : b;
+  };
+
+  const buildDmPreviewLabel = (
+    mType: DirectMessageItem['messageType'],
+    labelText: string,
+    fileName?: string,
+    durationSec?: number
+  ) =>
+    mType === 'voice'
+      ? `🎤 Voice note${durationSec ? ` (${Math.floor(durationSec / 60)}:${String(Math.round(durationSec % 60)).padStart(2, '0')})` : ''}`
+      : mType === 'image'
+      ? labelText && labelText !== '[image]' ? `📷 ${labelText}` : '📷 Photo'
+      : mType === 'video'
+      ? labelText && labelText !== '[video]' ? `🎬 ${labelText}` : '🎬 Video'
+      : mType === 'file'
+      ? `📎 ${fileName || labelText || 'Document'}`
+      : labelText;
+
+  const formatDmTimeLabel = (iso?: string, ms?: number): string => {
+    const parsedMs =
+      typeof ms === 'number' && Number.isFinite(ms)
+        ? ms
+        : iso
+        ? Date.parse(iso)
+        : NaN;
+    if (!Number.isFinite(parsedMs)) return 'Just now';
+    return new Date(parsedMs).toLocaleTimeString([], {
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  };
+
+  const mergeDirectMessagesIntoThreads = useCallback(
+    (
+      records: IncomingSyncDirectMessage[],
+      myUid: string,
+      myHandle: string
+    ) => {
+      if (records.length === 0) return;
+      const myNormHandle = normalizeHandleValue(myHandle);
+      const upgradedThreadMap = new Map<string, string>();
+
+      setThreads((prev) => {
+        const next: DirectMessageThread[] = prev.map((t) => ({
+          ...t,
+          messages: [...t.messages],
+        }));
+
+        for (const r of records) {
+          const rawThreadId = String(r.conversationId || r.threadId || '').trim();
+          if (!rawThreadId) continue;
+          const isGroup = isGroupConversationId(rawThreadId);
+          const isFromSelf = Boolean(
+            (isLikelyFirebaseUid(myUid) && r.senderUid === myUid) ||
+              (myNormHandle && normalizeHandleValue(r.senderHandle) === myNormHandle)
+          );
+
+          const peerUid = !isGroup
+            ? isFromSelf
+              ? isLikelyFirebaseUid(r.recipientUid)
+                ? r.recipientUid!.trim()
+                : extractPeerUidFromConversationId(rawThreadId, myUid)
+              : isLikelyFirebaseUid(r.senderUid)
+              ? r.senderUid.trim()
+              : extractPeerUidFromConversationId(rawThreadId, myUid)
+            : undefined;
+
+          const canonicalId =
+            !isGroup && isLikelyFirebaseUid(myUid) && isLikelyFirebaseUid(peerUid)
+              ? buildDirectConversationId(myUid, peerUid!)
+              : rawThreadId;
+
+          const peerHandleRaw = isFromSelf ? r.recipientHandle || '@member' : r.senderHandle || '@member';
+          const peerNormHandle = normalizeHandleValue(peerHandleRaw);
+
+          let thread = next.find((t) => t.id === canonicalId);
+          if (!thread && !isGroup) {
+            thread = next.find(
+              (t) =>
+                !t.isGroup &&
+                ((peerUid && t.peerUid === peerUid) ||
+                  (peerNormHandle && normalizeHandleValue(t.handle) === peerNormHandle) ||
+                  t.id === rawThreadId)
+            );
+          }
+
+          if (!thread) {
+            const cleanDisplay = peerHandleRaw.replace(/^@/, '') || 'Member';
+            const isOfficial = Boolean(
+              isLikelyFirebaseUid(peerUid) && isOfficialVybeAccount({ uid: peerUid })
+            );
+            thread = {
+              id: canonicalId,
+              peerUid,
+              handle: peerHandleRaw.startsWith('@') ? peerHandleRaw : `@${peerHandleRaw}`,
+              name: cleanDisplay,
+              initials: getInitials(cleanDisplay || 'VC'),
+              isGroup,
+              verified: isOfficial,
+              isOfficialAccount: isOfficial,
+              preview: '',
+              time: 'Saved',
+              unread: false,
+              lastActivityMs: 0,
+              messages: [],
+            };
+            next.unshift(thread);
+          } else {
+            if (thread.id !== canonicalId && isLikelyFirebaseUid(peerUid)) {
+              upgradedThreadMap.set(thread.id, canonicalId);
+              thread.id = canonicalId;
+            }
+            if (peerUid && !isLikelyFirebaseUid(thread.peerUid)) {
+              thread.peerUid = peerUid;
+            }
+            if (peerUid && isOfficialVybeAccount({ uid: peerUid })) {
+              thread.verified = true;
+              thread.isOfficialAccount = true;
+            }
+            if (
+              peerHandleRaw &&
+              peerHandleRaw !== '@member' &&
+              (!thread.handle || thread.handle === '@member')
+            ) {
+              thread.handle = peerHandleRaw.startsWith('@') ? peerHandleRaw : `@${peerHandleRaw}`;
+            }
+          }
+
+          const createdMs =
+            typeof r.createdAtMs === 'number' && Number.isFinite(r.createdAtMs)
+              ? r.createdAtMs
+              : r.createdAt && Number.isFinite(Date.parse(r.createdAt))
+              ? Date.parse(r.createdAt)
+              : Date.now();
+          const createdIso = r.createdAt || new Date(createdMs).toISOString();
+          const mType = r.messageType || 'text';
+          const normalizedStatus: DirectMessageDeliveryStatus =
+            r.readStatus || r.deliveryStatus === 'read'
+              ? 'read'
+              : r.deliveryStatus === 'delivered'
+              ? 'delivered'
+              : 'sent';
+
+          const existingIdx = thread.messages.findIndex(
+            (existing) =>
+              existing.id === r.id ||
+              Boolean(r.clientRequestId && existing.clientRequestId === r.clientRequestId)
+          );
+
+          if (existingIdx >= 0) {
+            const existing = thread.messages[existingIdx];
+            const bestStatus =
+              maxDmStatus(existing.deliveryStatus, normalizedStatus) || normalizedStatus;
+            const isRead = Boolean(existing.readStatus || r.readStatus || bestStatus === 'read');
+            const shouldReplaceText =
+              existing.text === 'Decrypting message...' ||
+              Boolean(existing.e2eeDecryptFailed && !r.e2eeDecryptFailed && r.text !== 'Decrypting message...');
+
+            thread.messages[existingIdx] = {
+              ...existing,
+              id: r.id.startsWith('ws-dm-') ? existing.id : r.id,
+              conversationId: canonicalId,
+              recipientUid: r.recipientUid || existing.recipientUid,
+              text: shouldReplaceText ? r.text : existing.text,
+              e2eeDecryptFailed: shouldReplaceText
+                ? Boolean(r.e2eeDecryptFailed)
+                : existing.e2eeDecryptFailed,
+              e2eeEncrypted: Boolean(existing.e2eeEncrypted || r.e2eeEncrypted || r.e2eeVersion),
+              mediaUrl: r.mediaUrl || existing.mediaUrl,
+              uploadStatus: 'sent',
+              deliveryStatus: isRead ? 'read' : bestStatus,
+              readStatus: isRead,
+              deliveredAt: r.deliveredAt || existing.deliveredAt,
+              readAt: r.readAt || existing.readAt,
+              createdAtIso: existing.createdAtIso || createdIso,
+              createdAtMs: Math.min(existing.createdAtMs ?? createdMs, createdMs),
+              time: existing.time === 'Just now' ? formatDmTimeLabel(createdIso, createdMs) : existing.time,
+            };
+          } else {
+            thread.messages.push({
+              id: r.id,
+              conversationId: canonicalId,
+              sender: r.senderHandle,
+              recipientUid: r.recipientUid,
+              text: r.text,
+              time: formatDmTimeLabel(createdIso, createdMs),
+              isMe: isFromSelf,
+              messageType: mType,
+              mediaUrl: r.mediaUrl,
+              mimeType: r.mimeType,
+              fileName: r.fileName,
+              fileSize: r.fileSize,
+              durationSec: r.durationSec,
+              clientRequestId: r.clientRequestId,
+              uploadStatus: 'sent',
+              deliveryStatus: normalizedStatus,
+              readStatus: normalizedStatus === 'read',
+              deliveredAt: r.deliveredAt,
+              readAt: r.readAt,
+              createdAtIso: createdIso,
+              createdAtMs: createdMs,
+              e2eeEncrypted: Boolean(r.e2eeEncrypted || r.e2eeVersion),
+              e2eeVersion: r.e2eeVersion,
+              e2eeSenderPubJwk: r.e2eeSenderPubJwk,
+              e2eeIv: r.e2eeIv,
+              e2eeMac: r.e2eeMac,
+              e2eeDecryptFailed: r.e2eeDecryptFailed,
+            });
+          }
+        }
+
+        // Collapse any accidental duplicate threads that share the same canonical ID
+        const dedupedById = new Map<string, DirectMessageThread>();
+        for (const t of next) {
+          const prevEntry = dedupedById.get(t.id);
+          if (!prevEntry) {
+            dedupedById.set(t.id, t);
+            continue;
+          }
+          const seenMsgKeys = new Set<string>();
+          const combinedMessages: DirectMessageItem[] = [];
+          for (const m of [...prevEntry.messages, ...t.messages]) {
+            const key = m.clientRequestId || m.id;
+            if (seenMsgKeys.has(key)) continue;
+            seenMsgKeys.add(key);
+            combinedMessages.push(m);
+          }
+          dedupedById.set(t.id, {
+            ...prevEntry,
+            peerUid: prevEntry.peerUid || t.peerUid,
+            avatarUrl: prevEntry.avatarUrl || t.avatarUrl,
+            verified: Boolean(prevEntry.verified || t.verified),
+            isOfficialAccount: Boolean(prevEntry.isOfficialAccount || t.isOfficialAccount),
+            messages: combinedMessages,
+          });
+        }
+
+        const finalized = Array.from(dedupedById.values()).map((t) => {
+          if (t.messages.length === 0) return t;
+          const sortedMsgs = [...t.messages].sort(
+            (a, b) => (a.createdAtMs ?? 0) - (b.createdAtMs ?? 0)
+          );
+          const last = sortedMsgs[sortedMsgs.length - 1];
+          const lastMs = last.createdAtMs ?? t.lastActivityMs ?? 0;
+          const hasUnreadIncoming = !t.isGroup
+            ? sortedMsgs.some((m) => !m.isMe && !m.readStatus && m.deliveryStatus !== 'read')
+            : t.unread;
+          return {
+            ...t,
+            messages: sortedMsgs,
+            preview: buildDmPreviewLabel(
+              last.messageType,
+              last.text,
+              last.fileName,
+              last.durationSec
+            ),
+            time: last.time || t.time,
+            lastActivityMs: lastMs,
+            needsWave: false,
+            unread: hasUnreadIncoming,
+          };
+        });
+
+        finalized.sort((a, b) => (b.lastActivityMs ?? 0) - (a.lastActivityMs ?? 0));
+        return finalized;
+      });
+
+      if (upgradedThreadMap.size > 0) {
+        const currentActive = activeInboxThreadIdRef.current;
+        if (currentActive && upgradedThreadMap.has(currentActive)) {
+          const nextId = upgradedThreadMap.get(currentActive)!;
+          setActiveInboxThreadId(nextId);
+          setPendingInboxThread({ threadId: nextId, seq: Date.now() });
+        }
+      }
+    },
+    []
+  );
+
+  const resolvePublicUserAccount = useCallback(
+    async (params: {
+      uid?: string;
+      handle?: string;
+    }): Promise<SearchUserSelectionMeta | null> => {
+      const uidParam = isLikelyFirebaseUid(params.uid) ? params.uid!.trim() : '';
+      const cleanHandle = params.handle
+        ? params.handle.startsWith('@')
+          ? params.handle.trim()
+          : `@${params.handle.trim()}`
+        : '';
+      if (!uidParam && !cleanHandle) return null;
+
+      try {
+        const qs = new URLSearchParams();
+        if (uidParam) qs.set('uid', uidParam);
+        if (cleanHandle) qs.set('handle', cleanHandle);
+        const srv = await fetch(`/api/users/resolve?${qs.toString()}`)
+          .then((r) => (r.ok ? r.json() : null))
+          .catch(() => null);
+        const u = (srv as {
+          user?: {
+            uid?: string;
+            handle?: string;
+            name?: string;
+            avatarUrl?: string;
+            verified?: boolean;
+            isOfficialAccount?: boolean;
+          } | null;
+        } | null)?.user;
+        if (u?.uid && isLikelyFirebaseUid(u.uid)) {
+          return {
+            uid: u.uid,
+            handle: u.handle || cleanHandle,
+            name: u.name || cleanHandle.replace(/^@/, ''),
+            avatarUrl: u.avatarUrl,
+            verified: Boolean(u.verified || u.isOfficialAccount),
+            isOfficialAccount: Boolean(
+              u.isOfficialAccount || isOfficialVybeAccount({ uid: u.uid })
+            ),
+          };
+        }
+      } catch {
+        // Fall through to Firestore user lookup
+      }
+
+      try {
+        const fsUser = await resolveUserInFirestore({
+          uid: uidParam || undefined,
+          handle: cleanHandle || undefined,
+        });
+        if (fsUser && isLikelyFirebaseUid(fsUser.uid)) {
+          return {
+            uid: fsUser.uid,
+            handle: fsUser.handle,
+            name: fsUser.name,
+            verified: Boolean(fsUser.verified || fsUser.isOfficialAccount),
+            isOfficialAccount: Boolean(fsUser.isOfficialAccount),
+          };
+        }
+      } catch {
+        // ignore offline Firestore error
+      }
+      return null;
+    },
+    []
+  );
+
+  const enrichMissingThreadProfiles = useCallback(
+    async (records: Array<{ peerUid?: string; handle?: string }>) => {
+      for (const item of records) {
+        const key = item.peerUid || normalizeHandleValue(item.handle);
+        if (!key || unresolvedPeerKeysRef.current.has(key)) continue;
+        unresolvedPeerKeysRef.current.add(key);
+
+        try {
+          let resolved = await resolvePublicUserAccount({
+            uid: item.peerUid,
+            handle: item.handle,
+          });
+          if (!resolved && isLikelyFirebaseUid(item.peerUid)) {
+            const fsProfile = await resolveUserInFirestore({ uid: item.peerUid });
+            if (fsProfile) {
+              resolved = {
+                uid: fsProfile.uid,
+                handle: fsProfile.handle,
+                name: fsProfile.name,
+                verified: fsProfile.verified,
+                isOfficialAccount: fsProfile.isOfficialAccount,
+              };
+            }
+          }
+          if (!resolved) continue;
+          const targetNormHandle = normalizeHandleValue(resolved.handle);
+          setThreads((prev) =>
+            prev.map((t) => {
+              if (t.isGroup) return t;
+              const matchesUid = isLikelyFirebaseUid(resolved!.uid) && t.peerUid === resolved!.uid;
+              const matchesHandle =
+                targetNormHandle && normalizeHandleValue(t.handle) === targetNormHandle;
+              if (!matchesUid && !matchesHandle) return t;
+              const isOff = Boolean(
+                resolved!.isOfficialAccount || isOfficialVybeAccount({ uid: resolved!.uid })
+              );
+              return {
+                ...t,
+                peerUid: resolved!.uid || t.peerUid,
+                handle: resolved!.handle || t.handle,
+                name: resolved!.name || t.name,
+                initials: getInitials(resolved!.name || resolved!.handle || 'VC'),
+                avatarUrl: resolved!.avatarUrl || t.avatarUrl,
+                verified: Boolean(resolved!.verified || isOff || t.verified),
+                isOfficialAccount: Boolean(isOff || t.isOfficialAccount),
+              };
+            })
+          );
+        } catch {
+          // ignore offline profile enrichment
+        }
+      }
+    },
+    [resolvePublicUserAccount]
+  );
+
+  const acknowledgeIncomingMessages = useCallback(
+    async (authUser: FirebaseUser, incoming: IncomingSyncDirectMessage[]) => {
+      const myUid = authUser.uid;
+      const toReadByThread = new Map<string, string[]>();
+      const toDeliverIds: string[] = [];
+
+      for (const m of incoming) {
+        if (!m.id || m.senderUid === myUid) continue;
+        const isGroup = isGroupConversationId(m.conversationId || m.threadId);
+        const peerUid = isLikelyFirebaseUid(m.senderUid) ? m.senderUid : undefined;
+        const canonicalId =
+          !isGroup && peerUid
+            ? buildDirectConversationId(myUid, peerUid)
+            : m.conversationId || m.threadId;
+
+        const isActiveOpen =
+          activeSectionRef.current === 'inbox' &&
+          activeInboxThreadIdRef.current === canonicalId;
+
+        if (isActiveOpen && m.deliveryStatus !== 'read' && !m.readStatus) {
+          const arr = toReadByThread.get(canonicalId) ?? [];
+          arr.push(m.id);
+          toReadByThread.set(canonicalId, arr);
+        } else if (m.deliveryStatus === 'sent' && !m.readStatus) {
+          toDeliverIds.push(m.id);
+        }
+      }
+
+      if (toDeliverIds.length === 0 && toReadByThread.size === 0) return;
+
+      const token = await authUser.getIdToken().catch(() => null);
+      if (toDeliverIds.length > 0) {
+        if (token) {
+          void fetch('/api/social/messages/ack-delivered', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({ messageIds: toDeliverIds }),
+          }).catch(() => {});
+        }
+        if (authUser.emailVerified) {
+          void acknowledgeFirestoreMessagesDelivered(myUid, toDeliverIds);
+        }
+      }
+
+      for (const [threadId, messageIds] of toReadByThread.entries()) {
+        if (token) {
+          void fetch('/api/social/messages/mark-read', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({ threadId, messageIds }),
+          }).catch(() => {});
+        }
+        if (authUser.emailVerified) {
+          void markFirestoreConversationRead(myUid, messageIds);
+        }
+      }
+    },
+    []
+  );
+
+  const syncMessagesFromServer = useCallback(
+    async (authUser: FirebaseUser) => {
+      try {
+        const token = await authUser.getIdToken();
+        const msgRes = await fetch('/api/social/messages', {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!msgRes.ok) return;
+        const mData = (await msgRes.json()) as {
+          messages?: Array<{
+            id: string;
+            threadId: string;
+            conversationId?: string;
+            senderUid: string;
+            senderHandle: string;
+            recipientUid?: string;
+            recipientHandle: string;
+            text: string;
+            messageType?: DirectMessageItem['messageType'];
+            deliveryStatus?: DirectMessageDeliveryStatus;
+            readStatus?: boolean;
+            deliveredAt?: string;
+            readAt?: string;
+            mediaUrl?: string;
+            mimeType?: string;
+            fileName?: string;
+            fileSize?: number;
+            durationSec?: number;
+            clientRequestId?: string;
+            e2eeVersion?: string;
+            e2eeSenderPubJwk?: string;
+            e2eeIv?: string;
+            e2eeMac?: string;
+            createdAt: string;
+          }>;
+        };
+        if (!Array.isArray(mData.messages) || mData.messages.length === 0) return;
+
+        const ordered = [...mData.messages].reverse();
+        const resolvedTexts = new Map<
+          string,
+          { text: string; encrypted: boolean; failed?: boolean }
+        >();
+        await Promise.all(
+          ordered.map(async (m) => {
+            const isEnc = Boolean(m.e2eeVersion && m.text.startsWith('vybe:e2ee:'));
+            if (!isEnc) return;
+            const isMe = m.senderUid === authUser.uid;
+            const peerHandle = isMe ? m.recipientHandle : m.senderHandle;
+            const peerUid = isMe ? m.recipientUid : m.senderUid;
+            const peerBundle = isMe
+              ? await fetchPeerE2eeKey(
+                  peerHandle,
+                  async () => authUser.getIdToken(),
+                  false,
+                  peerUid
+                )
+              : null;
+            const dec = await decryptDmTextWithKey({
+              myUid: authUser.uid,
+              cipherText: m.text,
+              isMe,
+              e2eeSenderPubJwk: m.e2eeSenderPubJwk,
+              e2eeIv: m.e2eeIv,
+              peerPublicKeyJwk: peerBundle?.publicKeyJwk,
+            });
+            resolvedTexts.set(m.id, {
+              text: dec.text,
+              encrypted: true,
+              failed: dec.failed,
+            });
+          })
+        );
+
+        const normalizedRecords: IncomingSyncDirectMessage[] = ordered.map((m) => {
+          const decInfo = resolvedTexts.get(m.id);
+          return {
+            id: m.id,
+            threadId: m.threadId,
+            conversationId: m.conversationId || m.threadId,
+            senderUid: m.senderUid,
+            senderHandle: m.senderHandle,
+            recipientUid: m.recipientUid,
+            recipientHandle: m.recipientHandle,
+            text: decInfo ? decInfo.text : m.text,
+            messageType: m.messageType,
+            deliveryStatus: m.deliveryStatus,
+            readStatus: m.readStatus,
+            deliveredAt: m.deliveredAt,
+            readAt: m.readAt,
+            mediaUrl: m.mediaUrl,
+            mimeType: m.mimeType,
+            fileName: m.fileName,
+            fileSize: m.fileSize,
+            durationSec: m.durationSec,
+            clientRequestId: m.clientRequestId,
+            e2eeEncrypted: Boolean(decInfo?.encrypted || m.e2eeVersion),
+            e2eeVersion: m.e2eeVersion,
+            e2eeSenderPubJwk: m.e2eeSenderPubJwk,
+            e2eeIv: m.e2eeIv,
+            e2eeMac: m.e2eeMac,
+            e2eeDecryptFailed: decInfo?.failed,
+            createdAt: m.createdAt,
+            createdAtMs: Date.parse(m.createdAt) || Date.now(),
+          };
+        });
+
+        mergeDirectMessagesIntoThreads(
+          normalizedRecords,
+          authUser.uid,
+          userHandleRef.current
+        );
+        void enrichMissingThreadProfiles(
+          normalizedRecords.map((m) => ({
+            peerUid: m.senderUid === authUser.uid ? m.recipientUid : m.senderUid,
+            handle: m.senderUid === authUser.uid ? m.recipientHandle : m.senderHandle,
+          }))
+        );
+        void acknowledgeIncomingMessages(authUser, normalizedRecords);
+      } catch {
+        // Server sync optional offline
+      }
+    },
+    [
+      acknowledgeIncomingMessages,
+      enrichMissingThreadProfiles,
+      mergeDirectMessagesIntoThreads,
+    ]
+  );
+
+  const openOrCreateDirectThread = useCallback(
+    async (target: {
+      uid?: string;
+      handle: string;
+      name?: string;
+      avatarUrl?: string;
+      verified?: boolean;
+      isOfficialAccount?: boolean;
+    }) => {
+      const cleanHandle = target.handle.startsWith('@')
+        ? target.handle.trim()
+        : `@${target.handle.trim()}`;
+      const normHandle = normalizeHandleValue(cleanHandle);
+      const myUid = auth.currentUser?.uid || '';
+
+      let peerUid = isLikelyFirebaseUid(target.uid) ? target.uid!.trim() : undefined;
+      let resolvedName = target.name || cleanHandle.replace(/^@/, '');
+      let resolvedAvatar = target.avatarUrl;
+      let resolvedVerified = Boolean(target.verified || target.isOfficialAccount);
+      let resolvedOfficial = Boolean(
+        target.isOfficialAccount || (peerUid && isOfficialVybeAccount({ uid: peerUid }))
+      );
+
+      if (!peerUid) {
+        const existingThread = threadsRef.current.find(
+          (t) => !t.isGroup && normalizeHandleValue(t.handle) === normHandle
+        );
+        if (existingThread?.peerUid && isLikelyFirebaseUid(existingThread.peerUid)) {
+          peerUid = existingThread.peerUid;
+        }
+      }
+
+      if (!peerUid) {
+        const resolved = await resolvePublicUserAccount({
+          uid: target.uid,
+          handle: cleanHandle,
+        });
+        if (resolved?.uid && isLikelyFirebaseUid(resolved.uid)) {
+          peerUid = resolved.uid;
+          resolvedName = resolved.name || resolvedName;
+          resolvedAvatar = resolved.avatarUrl || resolvedAvatar;
+          resolvedVerified = Boolean(resolved.verified || resolvedVerified);
+          resolvedOfficial = Boolean(resolved.isOfficialAccount || resolvedOfficial);
+        }
+      }
+
+      const seedMatch = SEED_CREATOR_DIRECTORY.find(
+        (c) => normalizeHandleValue(c.handle) === normHandle
+      );
+      if (seedMatch) {
+        resolvedName = target.name || seedMatch.name || resolvedName;
+        resolvedAvatar = resolvedAvatar || seedMatch.avatarUrl;
+        resolvedVerified = Boolean(resolvedVerified || seedMatch.verified);
+        resolvedOfficial = Boolean(
+          resolvedOfficial ||
+            seedMatch.isOfficialAccount ||
+            isOfficialVybeAccount({ uid: peerUid })
+        );
+      }
+
+      const canonicalId =
+        isLikelyFirebaseUid(myUid) && isLikelyFirebaseUid(peerUid)
+          ? buildDirectConversationId(myUid, peerUid!)
+          : `dm-${cleanHandle.replace(/[^a-zA-Z0-9]/g, '').toLowerCase()}`;
+
+      setThreads((prev) => {
+        const existing = prev.find(
+          (t) =>
+            !t.isGroup &&
+            (t.id === canonicalId ||
+              (peerUid && t.peerUid === peerUid) ||
+              normalizeHandleValue(t.handle) === normHandle)
+        );
+        if (existing) {
+          return prev.map((t) =>
+            t === existing
+              ? {
+                  ...t,
+                  id: isLikelyFirebaseUid(myUid) && isLikelyFirebaseUid(peerUid) ? canonicalId : t.id,
+                  peerUid: peerUid || t.peerUid,
+                  name: resolvedName || t.name,
+                  avatarUrl: resolvedAvatar || t.avatarUrl,
+                  verified: Boolean(t.verified || resolvedVerified),
+                  isOfficialAccount: Boolean(t.isOfficialAccount || resolvedOfficial),
+                }
+              : t
+          );
+        }
+        return [
+          {
+            id: canonicalId,
+            peerUid,
+            handle: cleanHandle,
+            name: resolvedName || cleanHandle.replace(/^@/, ''),
+            initials: getInitials(resolvedName || cleanHandle.replace(/^@/, '') || 'VC'),
+            avatarUrl: resolvedAvatar,
+            verified: resolvedVerified,
+            isOfficialAccount: resolvedOfficial,
+            needsWave: true,
+            preview: `Say hi to ${cleanHandle}`,
+            time: 'Just now',
+            unread: false,
+            lastActivityMs: Date.now(),
+            messages: [],
+          },
+          ...prev,
+        ];
+      });
+
+      handleOpenChatInbox(canonicalId);
+    },
+    [handleOpenChatInbox, resolvePublicUserAccount]
+  );
 
   const getAuthToken = useCallback(async (): Promise<string | null> => {
     if (!fbUser) return null;
@@ -835,8 +1683,11 @@ export default function App() {
         const data = (await res.json()) as {
           wallet?: WalletState;
           accountStatus?: 'active' | 'suspended';
+          vipDepositLimitUsd?: number;
           paymentTransactions?: ServerPaymentTransactionRecord[];
           walletTransactions?: ServerWalletTransactionRecord[];
+          walletLedger?: WalletLedgerEntry[];
+          vipLimitRequests?: VipLimitRequestRecord[];
           giftTransactions?: Array<{
             id: string;
             senderHandle: string;
@@ -880,6 +1731,9 @@ export default function App() {
         if (data.accountStatus) {
           setUser((prev) => ({ ...prev, accountStatus: data.accountStatus }));
         }
+        if (typeof data.vipDepositLimitUsd === 'number') {
+          setVipDepositLimitUsd(data.vipDepositLimitUsd);
+        }
         if (data.earningsSummary) {
           setEarningsSummary(data.earningsSummary);
         }
@@ -891,6 +1745,12 @@ export default function App() {
           : [];
         setPaymentTransactions(srvPayments);
         setWalletTransactions(srvWalletTxs);
+        if (Array.isArray(data.walletLedger)) {
+          setWalletLedger(data.walletLedger);
+        }
+        if (Array.isArray(data.vipLimitRequests)) {
+          setVipLimitRequests(data.vipLimitRequests);
+        }
 
         if (
           authUser.emailVerified &&
@@ -1082,19 +1942,35 @@ export default function App() {
   );
 
   const handleUploadPhoneMusic = useCallback(
-    (file: File): string => {
+    (
+      file: File,
+      onResolved?: (sound: SelectedStudioSound) => void,
+      attachToActiveFeedPost = false
+    ): string => {
       const baseName = file.name.replace(/\.[^/.]+$/, '').replace(/[_-]+/g, ' ').trim();
       const trackLabel = `${baseName || 'Uploaded Track'} — Phone Upload`;
       const objectUrl = URL.createObjectURL(file);
       uploadedObjectUrlsRef.current.push(objectUrl);
 
       setCustomSounds((prev) => [trackLabel, ...prev.filter((s) => s !== trackLabel)]);
-      setActivePhoneAudioUrl(objectUrl);
-      setSoundEnabled(true);
+      if (attachToActiveFeedPost) {
+        setActivePhoneAudioUrl(objectUrl);
+        setSoundEnabled(true);
+        setPosts((prev) =>
+          prev.map((p) =>
+            p.id === activePostId
+              ? { ...p, sound: trackLabel, soundUrl: objectUrl }
+              : p
+          )
+        );
+      }
 
-      setPosts((prev) =>
-        prev.map((p) => (p.id === activePostId ? { ...p, sound: trackLabel } : p))
-      );
+      onResolved?.({
+        title: baseName || file.name || 'Uploaded Track',
+        label: trackLabel,
+        artist: 'Phone Upload',
+        audioUrl: objectUrl,
+      });
 
       if (!fbUser) {
         showToast(`Playing "${baseName || file.name}" locally. Sign in to save to platform library!`, '🎵');
@@ -1131,10 +2007,29 @@ export default function App() {
               savedSound.label,
               ...prev.filter((s) => s !== savedSound.label && s !== trackLabel),
             ]);
-            setActivePhoneAudioUrl(savedSound.audioUrl);
-            setPosts((prev) =>
-              prev.map((p) => (p.id === activePostId ? { ...p, sound: savedSound.label } : p))
-            );
+            onResolved?.({
+              id: savedSound.id,
+              title: savedSound.title,
+              label: savedSound.label,
+              artist: savedSound.artist || savedSound.uploaderHandle,
+              audioUrl: savedSound.audioUrl,
+              durationSec: savedSound.durationSec,
+            });
+            if (attachToActiveFeedPost) {
+              setActivePhoneAudioUrl(savedSound.audioUrl);
+              setPosts((prev) =>
+                prev.map((p) =>
+                  p.id === activePostId
+                    ? {
+                        ...p,
+                        sound: savedSound.label,
+                        soundId: savedSound.id,
+                        soundUrl: savedSound.audioUrl,
+                      }
+                    : p
+                )
+              );
+            }
             showToast(`"${savedSound.title}" stored in Vybe Music Library`, '✅');
           }
         } catch {
@@ -1309,35 +2204,91 @@ export default function App() {
           setEconomyConfig({
             ...DEFAULT_ECONOMY_CONFIG,
             ...remoteCfg,
-            minGiftVc: Math.max(1, remoteCfg.minGiftVc ?? 1),
+            minGiftVc: Math.max(100, Math.min(50000, remoteCfg.minGiftVc ?? 100)),
+            maxGiftUsd: Math.min(500, Math.max(100, remoteCfg.maxGiftUsd ?? 500)),
+            highValueConfirmVc: Math.max(100, remoteCfg.highValueConfirmVc ?? 100),
           });
         }
         if (giftOverrides.length > 0) {
-          const overrideMap = new Map(giftOverrides.map((g) => [g.id, g]));
-          const baseIds = new Set(INITIAL_GIFT_CATALOGUE.map((g) => g.id));
-          const merged = INITIAL_GIFT_CATALOGUE.map(
-            (g) => overrideMap.get(g.id) ?? g
+          const validOverrides = giftOverrides.filter(
+            (g) => g.costVc >= 100 && g.costVc <= 50000 && GIFT_CATEGORIES.includes(g.category)
           );
-          for (const custom of giftOverrides) {
-            if (!baseIds.has(custom.id)) merged.unshift(custom);
+          if (validOverrides.length > 0) {
+            const overrideMap = new Map(
+              validOverrides.map((g) => [g.id, { ...g, rarity: normalizeGiftRarity(g.rarity) }])
+            );
+            const baseIds = new Set(INITIAL_GIFT_CATALOGUE.map((g) => g.id));
+            const merged = INITIAL_GIFT_CATALOGUE.map((g) => overrideMap.get(g.id) ?? g);
+            for (const custom of validOverrides) {
+              if (!baseIds.has(custom.id)) merged.unshift({ ...custom, rarity: normalizeGiftRarity(custom.rarity) });
+            }
+            setGiftCatalog(merged);
           }
-          setGiftCatalog(merged);
         }
       })
       .catch(() => {
         // Keep default master catalogue & config
       });
+  }, []);
 
-    fetch('/api/social/posts')
-      .then((r) => (r.ok ? r.json() : null))
-      .then(
-        (
-          data: {
+  const feedHydrationSeqRef = useRef(0);
+
+  const hydrateServerFeed = useCallback(
+    async (
+      activeUser: { uid: string; getIdToken: () => Promise<string> } | null,
+      options?: { rankWithRecs?: boolean; resetPrivateState?: boolean }
+    ) => {
+      const seq = ++feedHydrationSeqRef.current;
+      const activeUid = activeUser?.uid ?? null;
+      const rankWithRecs = options?.rankWithRecs ?? false;
+      const seedIds = new Set(INITIAL_POSTS.map((p) => p.id));
+
+      if (options?.resetPrivateState) {
+        setPosts((prev) =>
+          prev
+            .filter((p) => !p.isPrivate && !p.mediaUrl?.startsWith('blob:'))
+            .map((p) => ({
+              ...p,
+              isMine: Boolean(activeUid && p.authorUid === activeUid),
+            }))
+        );
+      }
+
+      let currentPool: VybePost[] = [...INITIAL_POSTS];
+      try {
+        void fetch('/api/verification/official')
+          .then((r) => (r.ok ? r.json() : null))
+          .then((reg: { officialUid?: string } | null) => {
+            if (reg?.officialUid) setRuntimeOfficialVybeUid(reg.officialUid);
+          })
+          .catch(() => {});
+
+        const headers: Record<string, string> = {};
+        if (activeUser) {
+          try {
+            const token = await activeUser.getIdToken();
+            if (token) headers.Authorization = `Bearer ${token}`;
+          } catch {
+            // Fall back to public feed query if token temporarily unavailable
+          }
+        }
+
+        const postsRes = await fetch('/api/social/posts', {
+          headers,
+          cache: 'no-store',
+        });
+        if (seq !== feedHydrationSeqRef.current) return;
+
+        if (postsRes.ok) {
+          const data = (await postsRes.json()) as {
             posts?: Array<{
               id: string;
               authorUid: string;
               authorHandle: string;
               authorName?: string;
+              authorAvatarUrl?: string;
+              authorVerified?: boolean;
+              authorIsOfficial?: boolean;
               caption: string;
               sound?: string;
               soundId?: string;
@@ -1350,10 +2301,21 @@ export default function App() {
               mediaUrl?: string;
               posterUrl?: string;
               mediaType?: 'image' | 'video';
+              mediaId?: string;
+              storagePath?: string;
+              originalStoragePath?: string;
+              mimeType?: string;
+              videoCodec?: string;
+              audioCodec?: string;
+              durationSec?: number;
+              fileSizeBytes?: number;
+              videoStatus?: 'processing' | 'ready' | 'failed';
+              isPrivate?: boolean;
               category: string;
               hashtags: string[];
               likes: number;
               views: number;
+              reposts?: number;
               comments: Array<{
                 id: string;
                 userHandle: string;
@@ -1362,156 +2324,206 @@ export default function App() {
               }>;
               createdAt: string;
             }>;
-          } | null
-        ) => {
-          if (!data || !Array.isArray(data.posts) || data.posts.length === 0) {
-            return;
-          }
-          const hydrated: VybePost[] = data.posts.map((sp: {
-            id: string;
-            authorUid: string;
-            authorHandle: string;
-            authorName?: string;
-            authorAvatarUrl?: string;
-            caption: string;
-            sound?: string;
-            soundId?: string;
-            soundStartSec?: number;
-            soundEndSec?: number;
-            videoVolume?: number;
-            musicVolume?: number;
-            visualTag?: string;
-            themeIndex?: number;
-            mediaUrl?: string;
-            posterUrl?: string;
-            mediaType?: 'image' | 'video';
-            category: string;
-            hashtags: string[];
-            likes: number;
-            views: number;
-            comments: Array<{
-              id: string;
-              userHandle: string;
-              text: string;
-              createdAt: string;
-            }>;
-            createdAt: string;
-          }) => {
-            const seedCreator = SEED_CREATOR_DIRECTORY.find(
-              (c) =>
-                c.uid === sp.authorUid ||
-                c.handle.toLowerCase() === (sp.authorHandle || '').toLowerCase()
-            );
-            return {
-              id: sp.id,
-              authorUid: sp.authorUid,
-              authorName: sp.authorName || seedCreator?.name || 'Vybe Creator',
-              handle: sp.authorHandle,
-              avatarInitials: getInitials(sp.authorName || sp.authorHandle),
-              authorAvatarUrl: sp.authorAvatarUrl || seedCreator?.avatarUrl,
-              verified: Boolean(seedCreator?.verified),
-              followed: false,
-              isMine: Boolean(
-                auth.currentUser?.uid && sp.authorUid === auth.currentUser.uid
-              ),
-              caption: sp.caption,
-              sound: sp.sound || 'Original Sound · Vybe Studio',
-              soundId: sp.soundId,
-              soundStartSec: typeof sp.soundStartSec === 'number' ? sp.soundStartSec : undefined,
-              soundEndSec: typeof sp.soundEndSec === 'number' ? sp.soundEndSec : undefined,
-              videoVolume: typeof sp.videoVolume === 'number' ? sp.videoVolume : undefined,
-              musicVolume: typeof sp.musicVolume === 'number' ? sp.musicVolume : undefined,
-              category: sp.category || 'Creators',
-              hashtags:
-                Array.isArray(sp.hashtags) && sp.hashtags.length > 0
-                  ? sp.hashtags
-                  : ['#VybeConnect'],
-              mediaUrl: sp.mediaUrl,
-              posterUrl: sp.posterUrl,
-              mediaType: sp.mediaType,
-              visualTag: sp.visualTag || `${sp.category || 'Creators'} · Community`,
-              themeIndex: typeof sp.themeIndex === 'number' ? sp.themeIndex : 0,
-              likes: sp.likes ?? 0,
-              liked: false,
-              saved: false,
-              saves: 0,
-              shares: 0,
-              views: sp.views ?? 0,
-              watchTimeScore: 90,
-              watchTimeMinutes: 1,
-              publishedAt: sp.createdAt,
-              status: 'published',
-              comments: Array.isArray(sp.comments)
-                ? sp.comments.map((c) => ({
-                    id: c.id,
-                    user: c.userHandle,
-                    text: c.text,
-                    time: 'Saved',
-                  }))
-                : [],
-            };
-          });
+          };
+
+          const serverRows = Array.isArray(data?.posts) ? data.posts : [];
+          const hydrated: VybePost[] = serverRows
+            .filter((sp) => !sp.mediaUrl?.startsWith('blob:'))
+            .filter((sp) => !sp.isPrivate || Boolean(activeUid && sp.authorUid === activeUid))
+            .map((sp) => {
+              const seedCreator = SEED_CREATOR_DIRECTORY.find(
+                (c) =>
+                  c.uid === sp.authorUid ||
+                  c.handle.toLowerCase() === (sp.authorHandle || '').toLowerCase()
+              );
+              const handleLower = (sp.authorHandle || '').trim().toLowerCase();
+              const isSeedSameUid = Boolean(seedCreator && seedCreator.uid === sp.authorUid);
+              return {
+                id: sp.id,
+                authorUid: sp.authorUid,
+                authorName: sp.authorName || seedCreator?.name || 'Vybe Creator',
+                handle: sp.authorHandle,
+                avatarInitials: getInitials(sp.authorName || sp.authorHandle),
+                authorAvatarUrl: sp.authorAvatarUrl || seedCreator?.avatarUrl,
+                verified: Boolean(
+                  sp.authorVerified ||
+                    sp.authorIsOfficial ||
+                    isOfficialVybeAccount({ uid: sp.authorUid }) ||
+                    (isSeedSameUid && seedCreator?.verified)
+                ),
+                followed: followsHydratedRef.current
+                  ? followedHandlesRef.current.has(handleLower)
+                  : false,
+                isMine: Boolean(activeUid && sp.authorUid === activeUid),
+                caption: sp.caption,
+                sound: sp.sound || 'Original Sound · Vybe Studio',
+                soundId: sp.soundId,
+                soundStartSec:
+                  typeof sp.soundStartSec === 'number' ? sp.soundStartSec : undefined,
+                soundEndSec:
+                  typeof sp.soundEndSec === 'number' ? sp.soundEndSec : undefined,
+                videoVolume:
+                  typeof sp.videoVolume === 'number' ? sp.videoVolume : undefined,
+                musicVolume:
+                  typeof sp.musicVolume === 'number' ? sp.musicVolume : undefined,
+                category: sp.category || 'Creators',
+                hashtags:
+                  Array.isArray(sp.hashtags) && sp.hashtags.length > 0
+                    ? sp.hashtags
+                    : ['#VybeConnect'],
+                mediaUrl: sp.mediaUrl,
+                posterUrl: sp.posterUrl,
+                mediaType: sp.mediaType,
+                mediaId: sp.mediaId,
+                storagePath: sp.storagePath,
+                originalStoragePath: sp.originalStoragePath,
+                mimeType: sp.mimeType,
+                videoCodec: sp.videoCodec,
+                audioCodec: sp.audioCodec,
+                durationSec: sp.durationSec,
+                fileSizeBytes: sp.fileSizeBytes,
+                videoStatus: sp.videoStatus ?? 'ready',
+                isPrivate: Boolean(sp.isPrivate),
+                visualTag: sp.visualTag || `${sp.category || 'Creators'} · Community`,
+                themeIndex: typeof sp.themeIndex === 'number' ? sp.themeIndex : 0,
+                likes: sp.likes ?? 0,
+                liked: false,
+                saved: false,
+                saves: 0,
+                shares: 0,
+                reposts: sp.reposts ?? 0,
+                views: sp.views ?? 0,
+                watchTimeScore: 90,
+                watchTimeMinutes: 1,
+                publishedAt: sp.createdAt,
+                status: 'published',
+                comments: Array.isArray(sp.comments)
+                  ? sp.comments.map((c) => ({
+                      id: c.id,
+                      user: c.userHandle,
+                      text: c.text,
+                      time: 'Saved',
+                    }))
+                  : [],
+              };
+            });
+
+          const uniqueServer = hydrated.filter((p) => !seedIds.has(p.id));
+          const serverById = new Map(uniqueServer.map((p) => [p.id, p]));
+          currentPool = [...uniqueServer, ...INITIAL_POSTS];
+
           setPosts((prev) => {
-            const existingIds = new Set(prev.map((p) => p.id));
-            const uniqueNew = hydrated.filter((p) => !existingIds.has(p.id));
-            return uniqueNew.length > 0 ? [...uniqueNew, ...prev] : prev;
+            const prevById = new Map(prev.map((p) => [p.id, p]));
+            const mergedServer = uniqueServer.map((srv) => {
+              const prior = prevById.get(srv.id);
+              return prior
+                ? {
+                    ...srv,
+                    liked: prior.liked,
+                    saved: prior.saved,
+                    reposted: prior.reposted,
+                    likes: Math.max(srv.likes, prior.likes),
+                  }
+                : srv;
+            });
+            const preservedFirestoreOnly = prev
+              .filter(
+                (p) =>
+                  !seedIds.has(p.id) &&
+                  !serverById.has(p.id) &&
+                  !p.isPrivate &&
+                  !p.mediaUrl?.startsWith('blob:') &&
+                  Boolean(p.mediaUrl?.startsWith('https://'))
+              )
+              .map((p) => ({
+                ...p,
+                isMine: Boolean(activeUid && p.authorUid === activeUid),
+              }));
+            const refreshedSeeds = INITIAL_POSTS.map((seed) => {
+              const prior = prevById.get(seed.id);
+              return prior
+                ? { ...seed, liked: prior.liked, saved: prior.saved, likes: prior.likes, comments: prior.comments, isMine: false }
+                : { ...seed, isMine: false };
+            });
+            return [...mergedServer, ...preservedFirestoreOnly, ...refreshedSeeds];
           });
         }
-      )
-      .catch(() => {
-        // Keep initial feed if server social posts endpoint is unreachable
-      });
+      } catch {
+        // Keep available feed if server social posts endpoint is temporarily unreachable
+      }
 
-    fetch('/api/recommendations', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        userInterests: INITIAL_USER.interests,
-        videos: INITIAL_POSTS.map((p) => ({
-          id: p.id,
-          category: p.category,
-          watchTimeScore: p.watchTimeScore,
-          likes: p.likes,
-          shares: p.shares,
-          commentsCount: p.comments.length,
-          saves: p.saves,
-        })),
-      }),
-    })
-      .then((r) => r.json())
-      .then((data: { ranked?: { id: string }[] }) => {
+      if (!rankWithRecs || seq !== feedHydrationSeqRef.current) return;
+
+      try {
+        const recRes = await fetch('/api/recommendations', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            userInterests: INITIAL_USER.interests,
+            followedHandles: Array.from(followedHandlesRef.current),
+            videos: currentPool.map((p) => ({
+              id: p.id,
+              category: p.category,
+              handle: p.handle,
+              sound: p.sound,
+              soundId: p.soundId,
+              hashtags: p.hashtags,
+              watchTimeScore: p.watchTimeScore,
+              likes: p.likes,
+              shares: p.shares,
+              commentsCount: p.comments.length,
+              saves: p.saves,
+              reposts: p.reposts ?? 0,
+              views: p.views ?? 0,
+              publishedAt: p.publishedAt,
+            })),
+          }),
+        });
+        if (!recRes.ok || seq !== feedHydrationSeqRef.current) return;
+        const data = (await recRes.json()) as { ranked?: { id: string }[] };
         if (!Array.isArray(data.ranked) || data.ranked.length === 0) return;
         const order = new Map<string, number>();
         data.ranked.forEach((item, idx) => order.set(item.id, idx));
         setPosts((prev) =>
-          [...prev].sort(
-            (a, b) => (order.get(a.id) ?? 999) - (order.get(b.id) ?? 999)
-          )
+          [...prev].sort((a, b) => {
+            const aIsFreshUpload = !seedIds.has(a.id) && Boolean(a.mediaUrl);
+            const bIsFreshUpload = !seedIds.has(b.id) && Boolean(b.mediaUrl);
+            const aRank = order.get(a.id) ?? (aIsFreshUpload ? -1 : 999);
+            const bRank = order.get(b.id) ?? (bIsFreshUpload ? -1 : 999);
+            if (aRank !== bRank) return aRank - bRank;
+            return (b.publishedAt || '').localeCompare(a.publishedAt || '');
+          })
         );
-      })
-      .catch(() => {
-        // Keep default feed order if recommendation service is unreachable
-      });
-  }, []);
+      } catch {
+        // Keep default chronological + seed feed order if recommendation service is unreachable
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
+    void hydrateServerFeed(auth.currentUser, { rankWithRecs: true });
+  }, [hydrateServerFeed]);
 
   // 2. Firebase Auth state & Firestore account hydration
   useEffect(() => {
-    let unsubWallet: (() => void) | undefined;
-
     const unsubAuth = onAuthStateChanged(auth, async (currentUser) => {
+      const syncSeq = ++authSyncSeqRef.current;
       const nextUid = currentUser?.uid ?? null;
       if (prevAuthUidRef.current !== nextUid) {
         prevAuthUidRef.current = nextUid;
         setLoginBiometricUnlocked(false);
+        setThreads(INITIAL_MESSAGES);
+        setPendingInboxThread(null);
+        setActiveInboxThreadId(null);
+        unresolvedPeerKeysRef.current.clear();
       }
+      unsubWalletRef.current?.();
+      unsubWalletRef.current = null;
       setFbUser(currentUser);
       setAuthInitialized(true);
       if (currentUser) {
         setGuestViewingLegal(false);
-      }
-      if (unsubWallet) {
-        unsubWallet();
-        unsubWallet = undefined;
       }
 
       if (!currentUser) {
@@ -1523,6 +2535,10 @@ export default function App() {
           ...INITIAL_USER,
           avatarUrl: getSavedProfileAvatar(INITIAL_USER.uid),
         });
+        setThreads(INITIAL_MESSAGES);
+        setPendingInboxThread(null);
+        setActiveInboxThreadId(null);
+        unresolvedPeerKeysRef.current.clear();
         setWallet(EMPTY_WALLET);
         setEarningsSummary(null);
         setPaymentTransactions([]);
@@ -1537,6 +2553,8 @@ export default function App() {
         setTickets([]);
         setPremiumState(null);
         setPendingFriendRequestsCount(0);
+        setFollowedHandles([]);
+        setFollowsHydrated(false);
         setWatchHistory([]);
         setWatchHistoryTotal(0);
         setContentFeedback([]);
@@ -1555,8 +2573,12 @@ export default function App() {
           searchHistory: [],
           updatedAt: '',
         });
+        void hydrateServerFeed(null, { resetPrivateState: true });
         return;
       }
+
+      // Immediately refresh public + owner's private posts and recompute ownership for the signed-in account
+      void hydrateServerFeed(currentUser, { resetPrivateState: true });
 
       if (!currentUser.emailVerified) {
         setNeedsEmailVerification(true);
@@ -1588,16 +2610,18 @@ export default function App() {
               ageVerified: true,
             }),
           });
-          const [followRes, msgRes, bioStat] = await Promise.all([
+          const [followRes, bioStat] = await Promise.all([
             fetch('/api/social/follows', {
-              headers: { Authorization: `Bearer ${token}` },
-            }),
-            fetch(`/api/social/messages?handle=${encodeURIComponent(fallbackHandle)}`, {
               headers: { Authorization: `Bearer ${token}` },
             }),
             fetchBiometricStatus(token),
           ]);
           setBiometricStatus(bioStat);
+          void initUserE2eeKeys({
+            uid: currentUser.uid,
+            handle: fallbackHandle,
+            getIdToken: async () => currentUser.getIdToken(),
+          });
           if (followRes.ok) {
             const fData = (await followRes.json()) as {
               followedHandles?: string[];
@@ -1607,11 +2631,13 @@ export default function App() {
             };
             if (Array.isArray(fData.followedHandles)) {
               setFollowedHandles(fData.followedHandles);
+              setFollowsHydrated(true);
               const followedSet = new Set(fData.followedHandles.map((h) => h.toLowerCase()));
               setPosts((prev) =>
-                prev.map((p) =>
-                  followedSet.has(p.handle.toLowerCase()) ? { ...p, followed: true } : p
-                )
+                prev.map((p) => ({
+                  ...p,
+                  followed: followedSet.has(p.handle.toLowerCase()),
+                }))
               );
               setUser((prev) => ({
                 ...prev,
@@ -1628,91 +2654,7 @@ export default function App() {
               }));
             }
           }
-          if (msgRes.ok) {
-            const mData = (await msgRes.json()) as {
-              messages?: Array<{
-                id: string;
-                threadId: string;
-                senderUid: string;
-                senderHandle: string;
-                recipientHandle: string;
-                text: string;
-                messageType?: DirectMessageItem['messageType'];
-                mediaUrl?: string;
-                mimeType?: string;
-                fileName?: string;
-                fileSize?: number;
-                durationSec?: number;
-                clientRequestId?: string;
-                createdAt: string;
-              }>;
-            };
-            if (Array.isArray(mData.messages) && mData.messages.length > 0) {
-              const ordered = [...mData.messages].reverse();
-              setThreads((prev) => {
-                const next = prev.map((t) => ({ ...t, messages: [...t.messages] }));
-                for (const m of ordered) {
-                  const mType = m.messageType || 'text';
-                  const previewLabel =
-                    mType === 'voice'
-                      ? `🎤 Voice note${m.durationSec ? ` (${Math.floor(m.durationSec / 60)}:${String(Math.round(m.durationSec % 60)).padStart(2, '0')})` : ''}`
-                      : mType === 'image'
-                      ? m.text && m.text !== '[image]' ? `📷 ${m.text}` : '📷 Photo'
-                      : mType === 'video'
-                      ? m.text && m.text !== '[video]' ? `🎬 ${m.text}` : '🎬 Video'
-                      : mType === 'file'
-                      ? `📎 ${m.fileName || m.text || 'Document'}`
-                      : m.text;
-                  let thread = next.find((t) => t.id === m.threadId);
-                  if (!thread) {
-                    const peerHandle =
-                      m.senderUid === currentUser.uid ? m.recipientHandle : m.senderHandle;
-                    thread = {
-                      id: m.threadId,
-                      handle: peerHandle,
-                      name: peerHandle.replace(/^@/, ''),
-                      initials: getInitials(peerHandle.replace(/^@/, '') || 'VC'),
-                      isGroup: m.threadId.startsWith('grp-'),
-                      preview: previewLabel,
-                      time: 'Saved',
-                      unread: m.senderUid !== currentUser.uid,
-                      messages: [],
-                    };
-                    next.unshift(thread);
-                  }
-                  const duplicate = thread.messages.some(
-                    (existing) =>
-                      existing.id === m.id ||
-                      Boolean(m.clientRequestId && existing.clientRequestId === m.clientRequestId)
-                  );
-                  if (!duplicate) {
-                    thread.messages.push({
-                      id: m.id,
-                      sender: m.senderHandle,
-                      text: m.text,
-                      time: new Date(m.createdAt).toLocaleTimeString([], {
-                        hour: '2-digit',
-                        minute: '2-digit',
-                      }),
-                      isMe: m.senderUid === currentUser.uid,
-                      messageType: mType,
-                      mediaUrl: m.mediaUrl,
-                      mimeType: m.mimeType,
-                      fileName: m.fileName,
-                      fileSize: m.fileSize,
-                      durationSec: m.durationSec,
-                      clientRequestId: m.clientRequestId,
-                      uploadStatus: 'sent',
-                    });
-                    thread.preview = previewLabel;
-                    thread.time = 'Saved';
-                    thread.needsWave = false;
-                  }
-                }
-                return next;
-              });
-            }
-          }
+          await syncMessagesFromServer(currentUser);
         } catch {
           // Server sync optional offline
         }
@@ -1778,37 +2720,44 @@ export default function App() {
           handle: fallbackVerifiedHandle,
         };
 
-        try {
-          const ensured = await ensureUserDocuments(currentUser, '1.0');
-          profilePatch = ensured.profilePatch;
-          resolvedHandle = profilePatch.handle || fallbackVerifiedHandle;
-          setUser((prev) => ({
-            ...prev,
-            ...profilePatch,
-            uid: currentUser.uid,
-            avatarUrl:
-              profilePatch.avatarUrl ||
-              getSavedProfileAvatar(currentUser.uid) ||
-              prev.avatarUrl,
-          }));
-          setWallet(ensured.wallet);
+        const canSyncFirestore = await ensureFirestoreAuthTokenReady(currentUser);
+        if (authSyncSeqRef.current !== syncSeq || auth.currentUser?.uid !== currentUser.uid) {
+          return;
+        }
+        if (canSyncFirestore) {
+          try {
+            const ensured = await ensureUserDocuments(currentUser, '1.0');
+            if (authSyncSeqRef.current !== syncSeq || auth.currentUser?.uid !== currentUser.uid) {
+              return;
+            }
+            profilePatch = ensured.profilePatch;
+            resolvedHandle = profilePatch.handle || fallbackVerifiedHandle;
+            setUser((prev) => ({
+              ...prev,
+              ...profilePatch,
+              uid: currentUser.uid,
+              avatarUrl:
+                profilePatch.avatarUrl ||
+                getSavedProfileAvatar(currentUser.uid) ||
+                prev.avatarUrl,
+            }));
+            setWallet(ensured.wallet);
 
-          unsubWallet = subscribeToUserWallet(currentUser.uid, (nextWallet) => {
-            setWallet(nextWallet);
-          });
-
-          const adminUser =
-            Boolean(currentUser.emailVerified) &&
-            currentUser.email?.toLowerCase() === ADMIN_EMAIL;
-          const [collections, recv] = await Promise.all([
-            loadUserAccountCollections(currentUser.uid, adminUser),
-            loadReceivedGiftsForUser(resolvedHandle),
-          ]);
-          setTransactions(collections.transactions);
-          setWithdrawals(collections.withdrawals);
-          setReports(collections.reports);
-          setTickets(collections.tickets);
-          setReceivedGifts(recv);
+            const adminUser =
+              Boolean(currentUser.emailVerified) &&
+              currentUser.email?.toLowerCase() === ADMIN_EMAIL;
+            const [collections, recv] = await Promise.all([
+              loadUserAccountCollections(currentUser.uid, adminUser),
+              loadReceivedGiftsForUser(resolvedHandle),
+            ]);
+            if (authSyncSeqRef.current !== syncSeq || auth.currentUser?.uid !== currentUser.uid) {
+              return;
+            }
+            setTransactions(collections.transactions);
+            setWithdrawals(collections.withdrawals);
+            setReports(collections.reports);
+            setTickets(collections.tickets);
+            setReceivedGifts(recv);
 
           if (Object.keys(collections.remoteMatches).length > 0) {
             setMatchCandidates((prev) =>
@@ -1826,8 +2775,9 @@ export default function App() {
               const existingIds = new Set(prev.map((p) => p.id));
               const merged = [...prev];
               for (const rv of collections.remoteVideos) {
+                if (rv.mediaUrl?.startsWith('blob:')) continue;
                 if (!existingIds.has(rv.id)) {
-                  merged.unshift(rv);
+                  merged.unshift({ ...rv, isMine: rv.authorUid === currentUser.uid });
                 }
               }
               return merged;
@@ -1844,8 +2794,9 @@ export default function App() {
               return merged;
             });
           }
-        } catch (fsErr) {
-          console.warn('Firestore profile/collections sync skipped offline:', fsErr);
+          } catch (fsErr) {
+            console.warn('Firestore profile/collections sync skipped offline:', fsErr);
+          }
         }
 
         try {
@@ -1866,17 +2817,32 @@ export default function App() {
             const syncData = (await syncRes.json()) as {
               account?: {
                 accountStatus?: 'active' | 'suspended';
+                handle?: string;
+                displayName?: string;
                 avatarUrl?: string;
                 bio?: string;
                 interests?: string[];
+                verified?: boolean;
+                isOfficialAccount?: boolean;
               };
             };
             if (syncData.account) {
+              const serverVerified =
+                typeof syncData.account.verified === 'boolean'
+                  ? syncData.account.verified
+                  : undefined;
+              const serverOfficial = Boolean(syncData.account.isOfficialAccount);
+              if (serverOfficial && currentUser.uid) {
+                setRuntimeOfficialVybeUid(currentUser.uid);
+              }
               setUser((prev) => ({
                 ...prev,
+                handle: serverOfficial && syncData.account?.handle ? syncData.account.handle : prev.handle,
+                name: serverOfficial && syncData.account?.displayName ? syncData.account.displayName : prev.name,
                 accountStatus: syncData.account?.accountStatus ?? prev.accountStatus,
                 avatarUrl: syncData.account?.avatarUrl || prev.avatarUrl,
                 bio: syncData.account?.bio || prev.bio,
+                verified: serverVerified !== undefined ? serverVerified : prev.verified,
                 interests:
                   Array.isArray(syncData.account?.interests) &&
                   syncData.account.interests.length > 0
@@ -1885,16 +2851,18 @@ export default function App() {
               }));
             }
           }
-          const [followRes, msgRes, bioStat] = await Promise.all([
+          const [followRes, bioStat] = await Promise.all([
             fetch('/api/social/follows', {
-              headers: { Authorization: `Bearer ${token}` },
-            }),
-            fetch(`/api/social/messages?handle=${encodeURIComponent(resolvedHandle)}`, {
               headers: { Authorization: `Bearer ${token}` },
             }),
             fetchBiometricStatus(token),
           ]);
           setBiometricStatus(bioStat);
+          void initUserE2eeKeys({
+            uid: currentUser.uid,
+            handle: resolvedHandle,
+            getIdToken: async () => currentUser.getIdToken(),
+          });
           if (followRes.ok) {
             const fData = (await followRes.json()) as {
               followedHandles?: string[];
@@ -1904,11 +2872,13 @@ export default function App() {
             };
             if (Array.isArray(fData.followedHandles)) {
               setFollowedHandles(fData.followedHandles);
+              setFollowsHydrated(true);
               const followedSet = new Set(fData.followedHandles.map((h) => h.toLowerCase()));
               setPosts((prev) =>
-                prev.map((p) =>
-                  followedSet.has(p.handle.toLowerCase()) ? { ...p, followed: true } : p
-                )
+                prev.map((p) => ({
+                  ...p,
+                  followed: followedSet.has(p.handle.toLowerCase()),
+                }))
               );
               setUser((prev) => ({
                 ...prev,
@@ -1925,91 +2895,7 @@ export default function App() {
               }));
             }
           }
-          if (msgRes.ok) {
-            const mData = (await msgRes.json()) as {
-              messages?: Array<{
-                id: string;
-                threadId: string;
-                senderUid: string;
-                senderHandle: string;
-                recipientHandle: string;
-                text: string;
-                messageType?: DirectMessageItem['messageType'];
-                mediaUrl?: string;
-                mimeType?: string;
-                fileName?: string;
-                fileSize?: number;
-                durationSec?: number;
-                clientRequestId?: string;
-                createdAt: string;
-              }>;
-            };
-            if (Array.isArray(mData.messages) && mData.messages.length > 0) {
-              const ordered = [...mData.messages].reverse();
-              setThreads((prev) => {
-                const next = prev.map((t) => ({ ...t, messages: [...t.messages] }));
-                for (const m of ordered) {
-                  const mType = m.messageType || 'text';
-                  const previewLabel =
-                    mType === 'voice'
-                      ? `🎤 Voice note${m.durationSec ? ` (${Math.floor(m.durationSec / 60)}:${String(Math.round(m.durationSec % 60)).padStart(2, '0')})` : ''}`
-                      : mType === 'image'
-                      ? m.text && m.text !== '[image]' ? `📷 ${m.text}` : '📷 Photo'
-                      : mType === 'video'
-                      ? m.text && m.text !== '[video]' ? `🎬 ${m.text}` : '🎬 Video'
-                      : mType === 'file'
-                      ? `📎 ${m.fileName || m.text || 'Document'}`
-                      : m.text;
-                  let thread = next.find((t) => t.id === m.threadId);
-                  if (!thread) {
-                    const peerHandle =
-                      m.senderUid === currentUser.uid ? m.recipientHandle : m.senderHandle;
-                    thread = {
-                      id: m.threadId,
-                      handle: peerHandle,
-                      name: peerHandle.replace(/^@/, ''),
-                      initials: getInitials(peerHandle.replace(/^@/, '') || 'VC'),
-                      isGroup: m.threadId.startsWith('grp-'),
-                      preview: previewLabel,
-                      time: 'Saved',
-                      unread: m.senderUid !== currentUser.uid,
-                      messages: [],
-                    };
-                    next.unshift(thread);
-                  }
-                  const duplicate = thread.messages.some(
-                    (existing) =>
-                      existing.id === m.id ||
-                      Boolean(m.clientRequestId && existing.clientRequestId === m.clientRequestId)
-                  );
-                  if (!duplicate) {
-                    thread.messages.push({
-                      id: m.id,
-                      sender: m.senderHandle,
-                      text: m.text,
-                      time: new Date(m.createdAt).toLocaleTimeString([], {
-                        hour: '2-digit',
-                        minute: '2-digit',
-                      }),
-                      isMe: m.senderUid === currentUser.uid,
-                      messageType: mType,
-                      mediaUrl: m.mediaUrl,
-                      mimeType: m.mimeType,
-                      fileName: m.fileName,
-                      fileSize: m.fileSize,
-                      durationSec: m.durationSec,
-                      clientRequestId: m.clientRequestId,
-                      uploadStatus: 'sent',
-                    });
-                    thread.preview = previewLabel;
-                    thread.time = 'Saved';
-                    thread.needsWave = false;
-                  }
-                }
-                return next;
-              });
-            }
-          }
+          await syncMessagesFromServer(currentUser);
         } catch {
           // Server profile sync optional offline
         }
@@ -2053,7 +2939,8 @@ export default function App() {
 
     return () => {
       unsubAuth();
-      if (unsubWallet) unsubWallet();
+      unsubWalletRef.current?.();
+      unsubWalletRef.current = null;
     };
   }, [
     refreshServerWallet,
@@ -2061,6 +2948,157 @@ export default function App() {
     refreshPendingFriendRequests,
     refreshCreatorGiftDashboard,
     refreshEarningsDashboard,
+    syncMessagesFromServer,
+  ]);
+
+  // 2a. Auth-gated Firestore Wallet real-time listener (cleanly detached before logout/account switch)
+  useEffect(() => {
+    unsubWalletRef.current?.();
+    unsubWalletRef.current = null;
+    if (
+      !authInitialized ||
+      !fbUser ||
+      !fbUser.emailVerified ||
+      auth.currentUser?.uid !== fbUser.uid
+    ) {
+      return;
+    }
+    let active = true;
+    const targetUid = fbUser.uid;
+    void (async () => {
+      const ready = await ensureFirestoreAuthTokenReady(fbUser);
+      if (!active || !ready || auth.currentUser?.uid !== targetUid) return;
+      unsubWalletRef.current?.();
+      unsubWalletRef.current = subscribeToUserWallet(targetUid, (nextWallet) => {
+        if (active && auth.currentUser?.uid === targetUid) {
+          setWallet(nextWallet);
+        }
+      });
+    })();
+    return () => {
+      active = false;
+      unsubWalletRef.current?.();
+      unsubWalletRef.current = null;
+    };
+  }, [authInitialized, fbUser?.uid, fbUser?.emailVerified]);
+
+  // 2b. Real-time Firestore Direct Message Inbox listener + window focus resync
+  useEffect(() => {
+    if (!fbUser) return;
+    let active = true;
+
+    const handleFocusResync = () => {
+      if (!active || document.visibilityState === 'hidden') return;
+      void syncMessagesFromServer(fbUser);
+    };
+    window.addEventListener('focus', handleFocusResync);
+    document.addEventListener('visibilitychange', handleFocusResync);
+
+    let unsubFsMessages: (() => void) | undefined;
+    if (fbUser.emailVerified) {
+      unsubFsMessages = subscribeToUserMessagesInFirestore(
+        fbUser.uid,
+        (fsMessages: FirestoreDirectMessageRecord[]) => {
+          if (!active || fsMessages.length === 0) return;
+          void (async () => {
+            const resolvedTexts = new Map<
+              string,
+              { text: string; encrypted: boolean; failed?: boolean }
+            >();
+            await Promise.all(
+              fsMessages.map(async (m) => {
+                const isEnc = Boolean(m.e2eeVersion && m.text.startsWith('vybe:e2ee:'));
+                if (!isEnc) return;
+                const isMe = m.senderUid === fbUser.uid;
+                const peerHandle = isMe ? m.recipientHandle : m.senderHandle;
+                const peerUid = isMe ? m.recipientUid : m.senderUid;
+                const peerBundle = isMe
+                  ? await fetchPeerE2eeKey(
+                      peerHandle,
+                      async () => fbUser.getIdToken(),
+                      false,
+                      peerUid
+                    )
+                  : null;
+                const dec = await decryptDmTextWithKey({
+                  myUid: fbUser.uid,
+                  cipherText: m.text,
+                  isMe,
+                  e2eeSenderPubJwk: m.e2eeSenderPubJwk,
+                  e2eeIv: m.e2eeIv,
+                  peerPublicKeyJwk: peerBundle?.publicKeyJwk,
+                });
+                resolvedTexts.set(m.id, {
+                  text: dec.text,
+                  encrypted: true,
+                  failed: dec.failed,
+                });
+              })
+            );
+
+            if (!active) return;
+            const normalized: IncomingSyncDirectMessage[] = fsMessages.map((m) => {
+              const decInfo = resolvedTexts.get(m.id);
+              return {
+                id: m.id,
+                threadId: m.threadId,
+                conversationId: m.conversationId,
+                senderUid: m.senderUid,
+                senderHandle: m.senderHandle,
+                recipientUid: m.recipientUid,
+                recipientHandle: m.recipientHandle,
+                text: decInfo ? decInfo.text : m.text,
+                messageType: m.messageType,
+                deliveryStatus: m.deliveryStatus,
+                readStatus: m.readStatus,
+                deliveredAt: m.deliveredAt,
+                readAt: m.readAt,
+                mediaUrl: m.mediaUrl,
+                mimeType: m.mimeType,
+                fileName: m.fileName,
+                fileSize: m.fileSize,
+                durationSec: m.durationSec,
+                clientRequestId: m.clientRequestId,
+                e2eeEncrypted: Boolean(decInfo?.encrypted || m.e2eeVersion),
+                e2eeVersion: m.e2eeVersion,
+                e2eeSenderPubJwk: m.e2eeSenderPubJwk,
+                e2eeIv: m.e2eeIv,
+                e2eeMac: m.e2eeMac,
+                e2eeDecryptFailed: decInfo?.failed,
+                createdAt: m.createdAt,
+                createdAtMs: m.createdAtMs,
+              };
+            });
+
+            mergeDirectMessagesIntoThreads(
+              normalized,
+              fbUser.uid,
+              userHandleRef.current
+            );
+            void enrichMissingThreadProfiles(
+              normalized.map((m) => ({
+                peerUid: m.senderUid === fbUser.uid ? m.recipientUid : m.senderUid,
+                handle: m.senderUid === fbUser.uid ? m.recipientHandle : m.senderHandle,
+              }))
+            );
+            void acknowledgeIncomingMessages(fbUser, normalized);
+          })();
+        }
+      );
+    }
+
+    return () => {
+      active = false;
+      window.removeEventListener('focus', handleFocusResync);
+      document.removeEventListener('visibilitychange', handleFocusResync);
+      if (unsubFsMessages) unsubFsMessages();
+    };
+  }, [
+    fbUser,
+    acknowledgeIncomingMessages,
+    enrichMissingThreadProfiles,
+    mergeDirectMessagesIntoThreads,
+    syncMessagesFromServer,
   ]);
 
   useEffect(() => {
@@ -2107,6 +3145,9 @@ export default function App() {
         let data: {
           verified?: boolean;
           alreadyCredited?: boolean;
+          pendingReview?: boolean;
+          requiresReview?: boolean;
+          pendingVc?: number;
           status?: 'pending' | 'successful' | 'failed' | 'cancelled';
           paymentStatus?: 'pending' | 'successful' | 'failed' | 'cancelled';
           amountKes?: number;
@@ -2230,6 +3271,17 @@ export default function App() {
             amountKes: verifiedKes,
           });
           showToast('Welcome to VYBE+ Premium! All 7 benefits are now active.', '👑');
+        } else if (data.pendingReview || data.requiresReview) {
+          const heldVc = Number(data.pendingVc ?? 0);
+          setPaymentStatusBanner({
+            status: 'pending',
+            provider: 'paystack',
+            reference: data.reference || ref,
+            title: 'High-Value Deposit Under Security Review',
+            message: `Payment of $${verifiedUsd.toFixed(2)} USD confirmed. Your ${heldVc.toLocaleString()} VC credit is held pending Admin review.`,
+            amountKes: verifiedKes,
+          });
+          showToast('Deposit confirmed — held pending Admin review for high-value protection.', '🛡️');
         } else {
           const coinsToCredit = Number(data.purchasedVc ?? meta.coinsVc ?? 0);
           const bonusToCredit = Number(data.bonusVc ?? meta.bonusVc ?? 0);
@@ -2366,6 +3418,9 @@ export default function App() {
         let data: {
           verified?: boolean;
           alreadyCredited?: boolean;
+          pendingReview?: boolean;
+          requiresReview?: boolean;
+          pendingVc?: number;
           status?: 'pending' | 'successful' | 'failed' | 'cancelled';
           paymentStatus?: 'pending' | 'successful' | 'failed' | 'cancelled';
           amountKes?: number;
@@ -2499,6 +3554,18 @@ export default function App() {
             amountKes: verifiedKes,
           });
           showToast('Welcome to VYBE+ Premium! All 7 benefits are active.', '👑');
+        } else if (data.pendingReview || data.requiresReview) {
+          const heldVc = Number(data.pendingVc ?? 0);
+          setPaymentStatusBanner({
+            status: 'pending',
+            provider: 'paypal',
+            reference: data.reference || `PP_${orderId}`,
+            gatewayOrderId: orderId,
+            title: 'High-Value Deposit Under Security Review',
+            message: `PayPal confirmed $${verifiedUsd.toFixed(2)} USD. Your ${heldVc.toLocaleString()} VC credit is held pending Admin security review.`,
+            amountKes: verifiedKes,
+          });
+          showToast('PayPal deposit confirmed — held pending Admin review.', '🛡️');
         } else {
           const coinsToCredit = Number(data.purchasedVc ?? meta.coinsVc ?? 0);
           const bonusToCredit = Number(data.bonusVc ?? meta.bonusVc ?? 0);
@@ -2771,7 +3838,11 @@ export default function App() {
               sub: `${costVc.toLocaleString()} VC 3D Gift`,
               senderHandle: sender,
               recipientHandle,
-              rarity: matchedGift?.rarity ?? ((msg.payload.rarity as GiftTier['rarity']) || 'VIP'),
+              rarity:
+                matchedGift?.rarity ??
+                normalizeGiftRarity(
+                  typeof msg.payload.rarity === 'string' ? msg.payload.rarity : undefined
+                ),
               animationType: animType,
               animationLevel: animLevel,
               quantity,
@@ -2781,7 +3852,7 @@ export default function App() {
               model3dUrl,
               category:
                 matchedGift?.category ||
-                String(msg.payload.category || 'Royal Collection'),
+                String(msg.payload.category || 'Love & Romance'),
               durationMs: duration,
             });
           } else if (msg.type === 'live:gift' && msg.payload) {
@@ -2847,13 +3918,17 @@ export default function App() {
                 sub: `${costVc.toLocaleString()} VC Live Gift`,
                 senderHandle: sender,
                 recipientHandle,
-                rarity: matchedGift?.rarity ?? ((msg.payload.rarity as GiftTier['rarity']) || 'VIP'),
+                rarity:
+                  matchedGift?.rarity ??
+                  normalizeGiftRarity(
+                    typeof msg.payload.rarity === 'string' ? msg.payload.rarity : undefined
+                  ),
                 animationType: animType,
                 animationLevel: animLevel,
                 quantity,
                 artworkUrl: matchedGift?.artworkUrl,
                 model3dUrl: matchedGift?.model3dUrl,
-                category: matchedGift?.category || String(msg.payload.category || 'Royal Collection'),
+                category: matchedGift?.category || String(msg.payload.category || 'Love & Romance'),
                 durationMs: duration,
               });
             }
@@ -2917,16 +3992,75 @@ export default function App() {
               setFeedMode('foryou');
               showToast('You were removed from the current live room by the host.', '🛡️');
             }
+          } else if (msg.type === 'chat:status' && msg.payload) {
+            const updates = Array.isArray(msg.payload.updates)
+              ? (msg.payload.updates as Array<{
+                  messageId?: string;
+                  threadId?: string;
+                  conversationId?: string;
+                  deliveryStatus?: DirectMessageDeliveryStatus;
+                  readStatus?: boolean;
+                  deliveredAt?: string;
+                  readAt?: string;
+                }>)
+              : [];
+            if (updates.length > 0) {
+              const updateMap = new Map(
+                updates
+                  .filter((u) => typeof u.messageId === 'string' && u.messageId)
+                  .map((u) => [u.messageId!, u])
+              );
+              setThreads((prev) =>
+                prev.map((t) => {
+                  let changed = false;
+                  const nextMessages = t.messages.map((m) => {
+                    const u = updateMap.get(m.id);
+                    if (!u) return m;
+                    const best =
+                      maxDmStatus(m.deliveryStatus, u.deliveryStatus) || u.deliveryStatus;
+                    const isRead = Boolean(m.readStatus || u.readStatus || best === 'read');
+                    changed = true;
+                    return {
+                      ...m,
+                      deliveryStatus: isRead ? 'read' : best,
+                      readStatus: isRead,
+                      deliveredAt: u.deliveredAt || m.deliveredAt,
+                      readAt: u.readAt || m.readAt,
+                    };
+                  });
+                  if (!changed) return t;
+                  const hasUnreadIncoming = !t.isGroup
+                    ? nextMessages.some(
+                        (m) => !m.isMe && !m.readStatus && m.deliveryStatus !== 'read'
+                      )
+                    : t.unread;
+                  return { ...t, messages: nextMessages, unread: hasUnreadIncoming };
+                })
+              );
+            }
           } else if (msg.type === 'chat:message' && msg.payload) {
             const p = msg.payload;
-            const threadId = String(p.threadId || '');
+            const threadId = String(p.conversationId || p.threadId || '');
             if (!threadId) return;
             const msgId = String(p.id || `ws-dm-${Date.now()}`);
             const clientReqId = typeof p.clientRequestId === 'string' ? p.clientRequestId : undefined;
             const senderUid = typeof p.senderUid === 'string' ? p.senderUid : '';
             const senderHandle = String(p.senderHandle || p.sender || '@member');
+            const recipientUid = typeof p.recipientUid === 'string' ? p.recipientUid : undefined;
             const recipientHandle = String(p.recipientHandle || '');
-            const text = String(p.text || '');
+            const rawText = String(p.text || '');
+            const rawDelivery = p.deliveryStatus;
+            const deliveryStatus: DirectMessageDeliveryStatus =
+              rawDelivery === 'read' || p.readStatus === true
+                ? 'read'
+                : rawDelivery === 'delivered'
+                ? 'delivered'
+                : 'sent';
+            const e2eeVersion = typeof p.e2eeVersion === 'string' ? p.e2eeVersion : undefined;
+            const e2eeSenderPubJwk =
+              typeof p.e2eeSenderPubJwk === 'string' ? p.e2eeSenderPubJwk : undefined;
+            const e2eeIv = typeof p.e2eeIv === 'string' ? p.e2eeIv : undefined;
+            const e2eeMac = typeof p.e2eeMac === 'string' ? p.e2eeMac : undefined;
             const rawType = p.messageType;
             const mType: DirectMessageItem['messageType'] =
               rawType === 'voice' || rawType === 'image' || rawType === 'video' || rawType === 'file'
@@ -2937,81 +4071,91 @@ export default function App() {
             const fileName = typeof p.fileName === 'string' ? p.fileName : undefined;
             const fileSize = typeof p.fileSize === 'number' ? p.fileSize : undefined;
             const durationSec = typeof p.durationSec === 'number' ? p.durationSec : undefined;
-            const myUid = auth.currentUser?.uid || '';
+            const createdAtIso = p.createdAt ? String(p.createdAt) : new Date().toISOString();
+            const createdAtMs = Date.parse(createdAtIso) || Date.now();
+            const authUser = auth.currentUser;
+            const myUid = authUser?.uid || '';
             const isFromSelf =
               (myUid && senderUid === myUid) ||
-              senderHandle.toLowerCase() === userHandleRef.current.toLowerCase();
+              normalizeHandleValue(senderHandle) === normalizeHandleValue(userHandleRef.current);
 
-            const previewLabel =
-              mType === 'voice'
-                ? `🎤 Voice note${durationSec ? ` (${Math.floor(durationSec / 60)}:${String(Math.round(durationSec % 60)).padStart(2, '0')})` : ''}`
-                : mType === 'image'
-                ? text && text !== '[image]' ? `📷 ${text}` : '📷 Photo'
-                : mType === 'video'
-                ? text && text !== '[video]' ? `🎬 ${text}` : '🎬 Video'
-                : mType === 'file'
-                ? `📎 ${fileName || text || 'Document'}`
-                : text;
+            const isEncryptedEnvelope = Boolean(e2eeVersion && rawText.startsWith('vybe:e2ee:'));
+            const initialDisplayText = isEncryptedEnvelope ? 'Decrypting message...' : rawText;
 
-            setThreads((prev) => {
-              const next = prev.map((t) => ({ ...t, messages: [...t.messages] }));
-              let target = next.find((t) => t.id === threadId);
-              if (!target) {
-                const peerHandle = isFromSelf ? recipientHandle || '@member' : senderHandle;
-                target = {
-                  id: threadId,
-                  handle: peerHandle,
-                  name: peerHandle.replace(/^@/, ''),
-                  initials: getInitials(peerHandle.replace(/^@/, '') || 'VC'),
-                  isGroup: threadId.startsWith('grp-'),
-                  preview: previewLabel,
-                  time: 'Just now',
-                  unread: !isFromSelf,
-                  messages: [],
-                };
-                next.unshift(target);
-              }
-              const existingIdx = target.messages.findIndex(
-                (existing) =>
-                  existing.id === msgId ||
-                  Boolean(clientReqId && existing.clientRequestId === clientReqId)
-              );
-              if (existingIdx >= 0) {
-                const existing = target.messages[existingIdx];
-                target.messages[existingIdx] = {
-                  ...existing,
-                  id: msgId,
-                  mediaUrl: mediaUrl || existing.mediaUrl,
-                  uploadStatus: 'sent',
-                };
-                return next;
-              }
-              target.messages.push({
-                id: msgId,
-                sender: senderHandle,
-                text,
-                time: p.createdAt
-                  ? new Date(String(p.createdAt)).toLocaleTimeString([], {
-                      hour: '2-digit',
-                      minute: '2-digit',
-                    })
-                  : 'Just now',
-                isMe: isFromSelf,
-                messageType: mType,
-                mediaUrl,
-                mimeType,
-                fileName,
-                fileSize,
-                durationSec,
-                clientRequestId: clientReqId,
-                uploadStatus: 'sent',
-              });
-              target.preview = previewLabel;
-              target.time = 'Just now';
-              target.needsWave = false;
-              if (!isFromSelf) target.unread = true;
-              return next;
-            });
+            const wsRecord: IncomingSyncDirectMessage = {
+              id: msgId,
+              threadId,
+              conversationId: threadId,
+              senderUid,
+              senderHandle,
+              recipientUid,
+              recipientHandle,
+              text: initialDisplayText,
+              messageType: mType,
+              deliveryStatus,
+              readStatus: deliveryStatus === 'read',
+              deliveredAt: typeof p.deliveredAt === 'string' ? p.deliveredAt : undefined,
+              readAt: typeof p.readAt === 'string' ? p.readAt : undefined,
+              mediaUrl,
+              mimeType,
+              fileName,
+              fileSize,
+              durationSec,
+              clientRequestId: clientReqId,
+              e2eeEncrypted: Boolean(e2eeVersion),
+              e2eeVersion,
+              e2eeSenderPubJwk,
+              e2eeIv,
+              e2eeMac,
+              createdAt: createdAtIso,
+              createdAtMs,
+            };
+
+            mergeDirectMessagesIntoThreads([wsRecord], myUid, userHandleRef.current);
+            void enrichMissingThreadProfiles([
+              {
+                peerUid: isFromSelf ? recipientUid : senderUid,
+                handle: isFromSelf ? recipientHandle : senderHandle,
+              },
+            ]);
+            if (authUser && !isFromSelf) {
+              void acknowledgeIncomingMessages(authUser, [wsRecord]);
+            }
+
+            if (isEncryptedEnvelope && myUid && authUser) {
+              void (async () => {
+                const peerHandle = isFromSelf ? recipientHandle : senderHandle;
+                const peerUid = isFromSelf ? recipientUid : senderUid;
+                const peerBundle = isFromSelf
+                  ? await fetchPeerE2eeKey(
+                      peerHandle,
+                      async () => authUser.getIdToken(),
+                      false,
+                      peerUid
+                    )
+                  : null;
+                const dec = await decryptDmTextWithKey({
+                  myUid,
+                  cipherText: rawText,
+                  isMe: isFromSelf,
+                  e2eeSenderPubJwk,
+                  e2eeIv,
+                  peerPublicKeyJwk: peerBundle?.publicKeyJwk,
+                });
+                mergeDirectMessagesIntoThreads(
+                  [
+                    {
+                      ...wsRecord,
+                      text: dec.text,
+                      e2eeEncrypted: true,
+                      e2eeDecryptFailed: dec.failed,
+                    },
+                  ],
+                  myUid,
+                  userHandleRef.current
+                );
+              })();
+            }
           }
         } catch {
           // Ignore malformed WS events
@@ -3035,19 +4179,20 @@ export default function App() {
     };
   }, [pushSystemOsNotification, showToast]);
 
+  const registeredThreadKey = threads.map((t) => t.id).join(',');
+
   useEffect(() => {
-    if (!wsSocket || wsSocket.readyState !== WebSocket.OPEN) return;
+    if (!wsSocket || wsSocket.readyState !== WebSocket.OPEN || !fbUser) return;
     let active = true;
     const registerChat = async () => {
-      const token = fbUser ? await fbUser.getIdToken().catch(() => null) : null;
-      if (!active || wsSocket.readyState !== WebSocket.OPEN) return;
+      const token = await fbUser.getIdToken().catch(() => null);
+      if (!active || !token || wsSocket.readyState !== WebSocket.OPEN) return;
       wsSocket.send(
         JSON.stringify({
           type: 'chat:register',
           payload: {
-            handle: user.handle,
-            threadIds: threads.map((t) => t.id),
-            ...(token ? { token } : {}),
+            threadIds: threadsRef.current.map((t) => t.id),
+            token,
           },
         })
       );
@@ -3056,13 +4201,14 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [wsSocket, fbUser, user.handle, threads.length]);
+  }, [wsSocket, fbUser, user.handle, registeredThreadKey]);
 
   // 5. Web Audio Synth Engine & Uploaded Phone Music Sync
   const activePost = useMemo(
     () => posts.find((p) => p.id === activePostId) ?? posts[0],
     [posts, activePostId]
   );
+  const lastAudioPostIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     setActivePhoneAudioUrl(null);
@@ -3070,10 +4216,29 @@ export default function App() {
 
   useEffect(() => {
     const audioEl = phoneAudioRef.current;
+    const postSwitched = lastAudioPostIdRef.current !== activePost?.id;
+    lastAudioPostIdRef.current = activePost?.id ?? null;
+
+    if (postSwitched && audioEl) {
+      audioEl.pause();
+      try {
+        audioEl.currentTime = 0;
+      } catch {
+        // ignore before metadata
+      }
+      vybeSoundEngine.stop();
+    }
+
     const isTabVisible =
       typeof document === 'undefined' || document.visibilityState === 'visible';
     const shouldPlayOnHome =
-      activeSection === 'home' && soundEnabled && feedMode !== 'live' && isTabVisible;
+      activeSection === 'home' &&
+      soundEnabled &&
+      feedMode !== 'live' &&
+      !feedActivePostPaused &&
+      !createModalOpen &&
+      !globalSearchOpen &&
+      isTabVisible;
 
     if (!shouldPlayOnHome) {
       if (audioEl) {
@@ -3090,25 +4255,41 @@ export default function App() {
           s.label === activePost?.sound ||
           s.title === activePost?.sound)
     );
-    const resolvedAudioUrl = activePhoneAudioUrl || matchedStoredSound?.audioUrl || null;
+    const resolvedAudioUrl =
+      activePhoneAudioUrl ||
+      activePost?.soundUrl ||
+      matchedStoredSound?.audioUrl ||
+      (activePost?.soundId ? `/api/sounds/file/${activePost.soundId}` : null) ||
+      null;
+
+    const musicVol = Math.max(
+      0,
+      Math.min(1, typeof activePost?.musicVolume === 'number' ? activePost.musicVolume : 0.85)
+    );
 
     if (resolvedAudioUrl && audioEl) {
       vybeSoundEngine.stop();
       const switchedTrack =
-        audioEl.src !== resolvedAudioUrl && !audioEl.src.endsWith(resolvedAudioUrl);
+        audioEl.src !== resolvedAudioUrl &&
+        (!resolvedAudioUrl.startsWith('blob:') ? !audioEl.src.endsWith(resolvedAudioUrl) : true);
       if (switchedTrack) {
         audioEl.src = resolvedAudioUrl;
-        if (typeof activePost?.soundStartSec === 'number' && activePost.soundStartSec > 0) {
+      }
+      if ((switchedTrack || postSwitched) && typeof activePost?.soundStartSec === 'number' && activePost.soundStartSec > 0) {
+        try {
           audioEl.currentTime = activePost.soundStartSec;
+        } catch {
+          // ignore before metadata
         }
       }
-      audioEl.volume = Math.max(
-        0,
-        Math.min(1, typeof activePost?.musicVolume === 'number' ? activePost.musicVolume : 0.85)
-      );
-      void audioEl.play().catch(() => {
-        // Playback waiting for user gesture
-      });
+      audioEl.volume = musicVol;
+      if (musicVol === 0) {
+        audioEl.pause();
+      } else {
+        void audioEl.play().catch(() => {
+          // Playback waiting for user gesture
+        });
+      }
       return;
     }
 
@@ -3116,16 +4297,29 @@ export default function App() {
       audioEl.pause();
     }
 
-    const themeIdx = activePost?.themeIndex ?? 0;
-    vybeSoundEngine.start(themeIdx);
-    vybeSoundEngine.setTheme(themeIdx);
+    if (musicVol === 0) {
+      vybeSoundEngine.stop();
+      return;
+    }
+
+    const themeIdx = resolveThemeIndexForSound(
+      activePost?.sound,
+      activePost?.themeIndex ?? 0
+    );
+    vybeSoundEngine.setVolume(musicVol);
+    vybeSoundEngine.start(themeIdx, musicVol);
   }, [
     soundEnabled,
     activeSection,
     feedMode,
+    feedActivePostPaused,
+    createModalOpen,
+    globalSearchOpen,
+    activePost?.id,
     activePost?.themeIndex,
     activePost?.sound,
     activePost?.soundId,
+    activePost?.soundUrl,
     activePost?.soundStartSec,
     activePost?.musicVolume,
     activePhoneAudioUrl,
@@ -3217,16 +4411,35 @@ export default function App() {
   }, [contentFeedback]);
 
   const visibleFeedPosts = useMemo(() => {
-    const blockedSet = new Set(blockedHandles);
-    const hiddenSet = new Set(hiddenCreatorHandles);
-    return posts.filter((p) => {
-      if (p.status !== 'published') return false;
-      const h = p.handle.trim().toLowerCase();
-      if (blockedSet.has(h) || hiddenSet.has(h)) return false;
-      if (notInterestedVideoIds.has(p.id)) return false;
-      return true;
-    });
-  }, [posts, blockedHandles, hiddenCreatorHandles, notInterestedVideoIds]);
+    const blockedSet = new Set(blockedHandles.map((h) => h.trim().toLowerCase().replace(/^@+/, '')));
+    const hiddenSet = new Set(hiddenCreatorHandles.map((h) => h.trim().toLowerCase().replace(/^@+/, '')));
+    const followedSet = new Set(
+      followedHandles.map((h) => h.trim().toLowerCase().replace(/^@+/, ''))
+    );
+    const seenIds = new Set<string>();
+    const filtered: VybePost[] = [];
+
+    for (const p of posts) {
+      if (p.status !== 'published' || !p.id || seenIds.has(p.id)) continue;
+      if (p.isPrivate && !p.isMine) continue;
+      const h = p.handle.trim().toLowerCase().replace(/^@+/, '');
+      if (blockedSet.has(h) || hiddenSet.has(h)) continue;
+      if (notInterestedVideoIds.has(p.id)) continue;
+      seenIds.add(p.id);
+      filtered.push(
+        followsHydrated ? { ...p, followed: followedSet.has(h) } : p
+      );
+    }
+
+    return filtered;
+  }, [
+    posts,
+    blockedHandles,
+    hiddenCreatorHandles,
+    notInterestedVideoIds,
+    followsHydrated,
+    followedHandles,
+  ]);
 
   const visibleMatchCandidates = useMemo(() => {
     const blockedSet = new Set(blockedHandles);
@@ -3801,6 +5014,9 @@ export default function App() {
     setAuthError(null);
     try {
       const provider = createPhoneEmailAuthProvider(emailHint);
+      authSyncSeqRef.current += 1;
+      unsubWalletRef.current?.();
+      unsubWalletRef.current = null;
       await signInWithPopup(auth, provider);
       try {
         localStorage.setItem('vybe_terms_accepted_v1', 'true');
@@ -3831,6 +5047,9 @@ export default function App() {
     setAuthLoading(true);
     setAuthError(null);
     try {
+      authSyncSeqRef.current += 1;
+      unsubWalletRef.current?.();
+      unsubWalletRef.current = null;
       await signInWithEmailAndPassword(auth, email, password);
       try {
         localStorage.setItem('vybe_terms_accepted_v1', 'true');
@@ -3846,6 +5065,12 @@ export default function App() {
           ? String((err as { code?: unknown }).code || '')
           : '';
       if (code === 'auth/user-not-found' || code === 'auth/invalid-credential') {
+        if (password.length < 8 || !/[a-zA-Z]/.test(password) || !/\d/.test(password)) {
+          setAuthError(
+            'New accounts require at least 8 characters including both a letter and a number (or verify your password if signing in).'
+          );
+          return;
+        }
         try {
           const cred = await createUserWithEmailAndPassword(auth, email, password);
           try {
@@ -3885,6 +5110,10 @@ export default function App() {
   };
 
   const handleSignOut = async () => {
+    authSyncSeqRef.current += 1;
+    unsubWalletRef.current?.();
+    unsubWalletRef.current = null;
+    setFbUser(null);
     clearWorkspaceAccessToken();
     setBiometricStatus(DEFAULT_BIOMETRIC_STATUS);
     setLoginBiometricUnlocked(false);
@@ -4448,23 +5677,28 @@ export default function App() {
   };
 
   const handleToggleFollowByHandle = (rawHandle: string, explicitDesired?: boolean) => {
-    const cleanHandle = rawHandle.trim();
-    if (!cleanHandle) return;
-    const targetNorm = cleanHandle.toLowerCase();
+    const trimmedHandle = rawHandle.trim();
+    if (!trimmedHandle) return;
+    const cleanHandle = trimmedHandle.startsWith('@') ? trimmedHandle : `@${trimmedHandle}`;
+    const targetNorm = cleanHandle.toLowerCase().replace(/^@+/, '');
     const currentlyFollowed =
-      followedHandles.some((h) => h.toLowerCase() === targetNorm) ||
-      posts.some((p) => p.handle.toLowerCase() === targetNorm && p.followed);
+      followedHandles.some((h) => h.trim().toLowerCase().replace(/^@+/, '') === targetNorm) ||
+      posts.some((p) => p.handle.trim().toLowerCase().replace(/^@+/, '') === targetNorm && p.followed);
     const nextFollowed =
       typeof explicitDesired === 'boolean' ? explicitDesired : !currentlyFollowed;
     const delta = nextFollowed === currentlyFollowed ? 0 : nextFollowed ? 1 : -1;
 
     setPosts((prev) =>
       prev.map((p) =>
-        p.handle.toLowerCase() === targetNorm ? { ...p, followed: nextFollowed } : p
+        p.handle.trim().toLowerCase().replace(/^@+/, '') === targetNorm
+          ? { ...p, followed: nextFollowed }
+          : p
       )
     );
     setFollowedHandles((prev) => {
-      const filtered = prev.filter((h) => h.toLowerCase() !== targetNorm);
+      const filtered = prev.filter(
+        (h) => h.trim().toLowerCase().replace(/^@+/, '') !== targetNorm
+      );
       return nextFollowed ? [...filtered, cleanHandle] : filtered;
     });
     if (delta !== 0) {
@@ -4550,10 +5784,18 @@ export default function App() {
     setPosts((prev) =>
       prev.map((p) => {
         if (p.id !== postId) return p;
+        const isCurrentOfficial = isOfficialVybeAccount({
+          uid: user.uid,
+          email: fbUser?.email,
+          emailVerified: fbUser?.emailVerified,
+        });
         const nextComments = [
           {
             id: `c-${Date.now()}`,
+            uid: user.uid,
             user: user.handle,
+            verified: Boolean(user.verified || isCurrentOfficial),
+            isOfficialAccount: isCurrentOfficial,
             text,
             time: 'Just now',
           },
@@ -4581,13 +5823,18 @@ export default function App() {
     });
   };
 
-  // Virtual Gifting (THE VYBE ANIMAL KINGDOM: Multi-qty, Bonus vs Paid, 70/30 Ledger, Anti-abuse)
+  // Virtual Gifting (Multi-qty, Bonus vs Paid, 70/30 Ledger, Anti-duplicate)
   const executeSendGift = async (
     recipientHandle: string,
     giftId: string,
     isLive: boolean,
     bypassConfirm = false,
-    options?: { quantity?: number; fundingSource?: GiftFundingSource }
+    options?: {
+      quantity?: number;
+      fundingSource?: GiftFundingSource;
+      contextType?: 'video' | 'live' | 'profile' | 'chat';
+      contextId?: string;
+    }
   ) => {
     if (!economyConfig.giftsVisible && !isLive) return;
     if (user.accountStatus === 'suspended') {
@@ -4605,13 +5852,17 @@ export default function App() {
     const fundingSource: GiftFundingSource =
       options?.fundingSource === 'bonus' ? 'bonus' : 'purchased';
     const totalCostVc = Math.round(gift.costVc * quantity);
+    const resolvedContextType: 'video' | 'live' | 'profile' | 'chat' =
+      options?.contextType ?? (isLive ? 'live' : 'video');
+    const resolvedContextId =
+      options?.contextId ?? (isLive ? liveBroadcast.id : activePost?.id || 'profile');
 
     const maxAllowedVc = Math.round(
       (economyConfig.maxGiftUsd * economyConfig.kesPerUsd) /
         Math.max(0.01, economyConfig.coinToKesRate)
     );
     if (gift.costVc < economyConfig.minGiftVc || gift.costVc > maxAllowedVc) {
-      showToast('Gift amount falls outside configured platform limits.', '⚠️');
+      showToast('Gift amount falls outside configured $1–$500 platform limits.', '⚠️');
       return;
     }
 
@@ -4633,7 +5884,7 @@ export default function App() {
       showToast('Daily gift spending safety limit reached. Try again later.', '🛡️');
       return;
     }
-    const monthlyLimit = economyConfig.monthlySpendingLimitVc ?? 10000000;
+    const monthlyLimit = economyConfig.monthlySpendingLimitVc ?? 100000000;
     if (monthlySpentVc + totalCostVc > monthlyLimit) {
       showToast('Monthly gift spending safety limit reached.', '🛡️');
       return;
@@ -4647,9 +5898,17 @@ export default function App() {
         isLive,
         quantity,
         fundingSource,
+        contextType: resolvedContextType,
+        contextId: resolvedContextId,
       });
       return;
     }
+
+    const lockKey = `${recipientHandle.toLowerCase()}:${gift.id}:${quantity}`;
+    if (inFlightGiftSendRef.current === lockKey) {
+      return;
+    }
+    inFlightGiftSendRef.current = lockKey;
 
     const split = calculateGiftCommission({
       unitCostVc: gift.costVc,
@@ -4665,73 +5924,75 @@ export default function App() {
     const clientRequestId = `gift_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     processedGiftIdsRef.current.add(clientRequestId);
     let txRef = `DEMO_${Date.now().toString().slice(-6)}`;
-    if (fbUser) {
-      // Authoritative backend gift validation, 70/30 credit, minor check, and leaderboard sync
-      try {
-        const token = await fbUser.getIdToken();
-        const srvRes = await fetch('/api/economy/gift/send', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({
-            clientRequestId,
-            senderHandle: user.handle,
-            recipientHandle,
-            giftId: gift.id,
-            quantity,
-            fundingSource,
-            contextType: isLive ? 'live' : 'video',
-            contextId: isLive ? liveBroadcast.id : activePost?.id || 'profile',
-          }),
-        });
-        if (!srvRes.ok) {
-          const errJson = (await srvRes.json().catch(() => ({}))) as { error?: string };
-          showToast(errJson.error || 'Gift blocked by server validation.', '🛡️');
+    try {
+      if (fbUser) {
+        // Authoritative backend gift validation, 70/30 credit, minor check, and leaderboard sync
+        try {
+          const token = await fbUser.getIdToken();
+          const srvRes = await fetch('/api/economy/gift/send', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({
+              clientRequestId,
+              senderHandle: user.handle,
+              recipientHandle,
+              giftId: gift.id,
+              quantity,
+              fundingSource,
+              contextType: resolvedContextType,
+              contextId: resolvedContextId,
+            }),
+          });
+          if (!srvRes.ok) {
+            const errJson = (await srvRes.json().catch(() => ({}))) as { error?: string };
+            showToast(errJson.error || 'Gift blocked by server validation.', '🛡️');
+            return;
+          }
+          const srvJson = (await srvRes.json().catch(() => ({}))) as {
+            senderWallet?: WalletState;
+            giftEvent?: { id?: string; reference?: string };
+          };
+          if (srvJson.giftEvent?.id) {
+            processedGiftIdsRef.current.add(srvJson.giftEvent.id);
+          }
+          if (srvJson.giftEvent?.reference) {
+            txRef = srvJson.giftEvent.reference;
+          }
+          if (srvJson.senderWallet) {
+            setWallet(srvJson.senderWallet);
+          }
+        } catch {
+          showToast('Unable to verify gift with server. Please check connection and retry.', '⚠️');
           return;
         }
-        const srvJson = (await srvRes.json().catch(() => ({}))) as {
-          senderWallet?: WalletState;
-          giftEvent?: { id?: string; reference?: string };
-        };
-        if (srvJson.giftEvent?.id) {
-          processedGiftIdsRef.current.add(srvJson.giftEvent.id);
-        }
-        if (srvJson.giftEvent?.reference) {
-          txRef = srvJson.giftEvent.reference;
-        }
-        if (srvJson.senderWallet) {
-          setWallet(srvJson.senderWallet);
-        }
-      } catch {
-        showToast('Unable to verify gift with server. Please check connection and retry.', '⚠️');
-        return;
-      }
 
-      if (fbUser.emailVerified) {
-        const persisted = await persistGiftEventAndWallet({
-          senderUid: fbUser.uid,
-          senderHandle: user.handle,
-          recipientHandle,
-          gift,
-          quantity,
-          fundingSource,
-          contextType: isLive ? 'live' : 'video',
-          contextId: isLive ? liveBroadcast.id : activePost?.id || 'profile',
-          config: economyConfig,
-        });
-
-        if (persisted.ok && persisted.wallet) {
-          setWallet(persisted.wallet);
+        if (fbUser.emailVerified) {
+          void persistGiftEventAndWallet({
+            senderUid: fbUser.uid,
+            senderHandle: user.handle,
+            recipientHandle,
+            gift,
+            quantity,
+            fundingSource,
+            contextType: resolvedContextType,
+            contextId: resolvedContextId,
+            config: economyConfig,
+          })
+            .then((persisted) => {
+              if (persisted.ok && persisted.wallet) {
+                setWallet(persisted.wallet);
+              }
+            })
+            .catch(() => {
+              // Authoritative backend gift ledger already succeeded; Firestore mirror fallback is non-blocking.
+            });
         }
-        if (persisted.reference) {
-          txRef = persisted.reference;
-        }
-      }
-      void refreshServerWallet(fbUser);
-      void refreshCreatorGiftDashboard(fbUser);
-    } else {
+        void refreshServerWallet(fbUser);
+        void refreshCreatorGiftDashboard(fbUser);
+      } else {
       setWallet((prev) => ({
         ...prev,
         purchasedCoins:
@@ -4846,13 +6107,17 @@ export default function App() {
       category: gift.category,
       durationMs: duration,
     });
+    } finally {
+      inFlightGiftSendRef.current = null;
+    }
   };
 
-  // Create Vybe
+  // Create Vybe (verified persistent publish flow)
   const handlePublishVybe = async ({
     caption,
     sound,
     soundId,
+    soundUrl,
     soundStartSec,
     soundEndSec,
     videoVolume,
@@ -4862,11 +6127,23 @@ export default function App() {
     mediaUrl,
     posterUrl,
     mediaType,
+    mediaId,
+    storagePath,
+    originalStoragePath,
+    mimeType,
+    videoCodec,
+    audioCodec,
+    durationSec,
+    fileSizeBytes,
+    videoStatus,
+    isPrivate,
+    clientRequestId,
     asDraft,
   }: {
     caption: string;
     sound: string;
     soundId?: string;
+    soundUrl?: string;
     soundStartSec?: number;
     soundEndSec?: number;
     videoVolume?: number;
@@ -4876,14 +6153,25 @@ export default function App() {
     mediaUrl?: string;
     posterUrl?: string;
     mediaType?: 'image' | 'video';
+    mediaId?: string;
+    storagePath?: string;
+    originalStoragePath?: string;
+    mimeType?: string;
+    videoCodec?: string;
+    audioCodec?: string;
+    durationSec?: number;
+    fileSizeBytes?: number;
+    videoStatus?: 'processing' | 'ready' | 'failed';
+    isPrivate?: boolean;
+    clientRequestId?: string;
     asDraft?: boolean;
-  }) => {
+  }): Promise<{ ok: boolean; error?: string }> => {
     if (asDraft) {
       setCreateModalOpen(false);
       setCreatePrefillTag('');
       setPreselectedStudioSound(null);
       showToast('Vybe draft saved locally in Studio', '💾');
-      return;
+      return { ok: true };
     }
 
     const hashtags = caption
@@ -4891,28 +6179,187 @@ export default function App() {
       .filter((w) => w.startsWith('#') && w.length > 1)
       .slice(0, 6);
 
+    const hasMedia = mediaType === 'video' || mediaType === 'image';
+    if (hasMedia && (!mediaUrl || mediaUrl.startsWith('blob:'))) {
+      const msg = 'Upload has not been verified in persistent storage yet. Please retry upload before publishing.';
+      showToast(msg, '⚠️');
+      return { ok: false, error: msg };
+    }
+
+    if (!fbUser) {
+      setAuthModalOpen(true);
+      const msg = 'Please sign in to publish posts permanently to VYBE CONNECT.';
+      showToast(msg, '🔐');
+      return { ok: false, error: msg };
+    }
+
+    let token: string;
+    try {
+      token = await fbUser.getIdToken();
+      if (!token) throw new Error('Missing auth token');
+    } catch {
+      const msg = 'Session expired. Please sign in again before publishing.';
+      showToast(msg, '🔐');
+      return { ok: false, error: msg };
+    }
+
+    const postId = `v_${Date.now()}`;
+    const safePosterUrl =
+      posterUrl && !posterUrl.startsWith('blob:') && posterUrl.length < 250_000
+        ? posterUrl
+        : undefined;
+    const safeAuthorAvatarUrl =
+      user.avatarUrl && !user.avatarUrl.startsWith('blob:') && user.avatarUrl.length < 250_000
+        ? user.avatarUrl
+        : undefined;
+
+    // Step 5: Persist post & verified video metadata in backend SQLite database
+    type SavedServerPostDto = {
+      id: string;
+      authorUid: string;
+      authorHandle: string;
+      authorName?: string;
+      authorAvatarUrl?: string;
+      authorVerified?: boolean;
+      authorIsOfficial?: boolean;
+      mediaUrl?: string;
+      posterUrl?: string;
+      mediaType?: 'image' | 'video';
+      mediaId?: string;
+      storagePath?: string;
+      originalStoragePath?: string;
+      mimeType?: string;
+      videoCodec?: string;
+      audioCodec?: string;
+      durationSec?: number;
+      fileSizeBytes?: number;
+      videoStatus?: 'processing' | 'ready' | 'failed';
+      isPrivate?: boolean;
+      createdAt?: string;
+    };
+    let savedServerPost: SavedServerPostDto | null = null;
+
+    try {
+      const saveRes = await fetch('/api/social/posts', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          id: postId,
+          authorHandle: user.handle,
+          authorName: user.name,
+          authorAvatarUrl: safeAuthorAvatarUrl,
+          caption,
+          sound,
+          soundId,
+          soundStartSec,
+          soundEndSec,
+          videoVolume,
+          musicVolume,
+          visualTag: `${category} · New Release`,
+          themeIndex,
+          mediaUrl,
+          posterUrl: safePosterUrl,
+          mediaType,
+          mediaId,
+          storagePath,
+          originalStoragePath,
+          mimeType,
+          videoCodec,
+          audioCodec,
+          durationSec,
+          fileSizeBytes,
+          videoStatus: videoStatus ?? 'ready',
+          isPrivate: Boolean(isPrivate),
+          clientRequestId,
+          category,
+          hashtags: hashtags.length > 0 ? hashtags : ['#VybeConnect'],
+        }),
+      });
+      if (!saveRes.ok) {
+        let serverError = `Could not save post to database (HTTP ${saveRes.status}).`;
+        try {
+          const errBody = (await saveRes.json()) as { error?: string };
+          if (errBody?.error) serverError = errBody.error;
+        } catch {
+          // ignore
+        }
+        showToast(serverError, '⚠️');
+        return { ok: false, error: serverError };
+      }
+      const savedData = (await saveRes.json()) as { post?: SavedServerPostDto };
+      if (!savedData?.post?.id) {
+        const msg = 'Server did not return a saved post confirmation. Please retry.';
+        showToast(msg, '⚠️');
+        return { ok: false, error: msg };
+      }
+      savedServerPost = savedData.post;
+    } catch {
+      const msg = 'Network error saving post. Your video upload was preserved — please tap Publish again.';
+      showToast(msg, '⚠️');
+      return { ok: false, error: msg };
+    }
+
+    // Step 6: Re-fetch saved post record from database to confirm permanent linkage before announcing success
+    try {
+      const verifyRes = await fetch(`/api/social/posts/${encodeURIComponent(savedServerPost.id)}`, {
+        headers: { Authorization: `Bearer ${token}` },
+        cache: 'no-store',
+      });
+      if (!verifyRes.ok) {
+        const msg = 'Post verification check failed after saving. Please refresh or retry.';
+        showToast(msg, '⚠️');
+        return { ok: false, error: msg };
+      }
+      const verifiedJson = (await verifyRes.json()) as { post?: SavedServerPostDto };
+      const confirmed = verifiedJson?.post;
+      if (!confirmed || (mediaType === 'video' && (!confirmed.mediaUrl || confirmed.mediaUrl.startsWith('blob:')))) {
+        const msg = 'Saved post is missing its permanent video reference. Please retry upload.';
+        showToast(msg, '⚠️');
+        return { ok: false, error: msg };
+      }
+      savedServerPost = confirmed;
+    } catch {
+      const msg = 'Could not verify saved post from server. Check your connection and retry.';
+      showToast(msg, '⚠️');
+      return { ok: false, error: msg };
+    }
+
     const newPost: VybePost = {
-      id: `v_${Date.now()}`,
-      authorUid: fbUser?.uid || user.uid,
-      authorName: user.name,
-      handle: user.handle,
-      avatarInitials: getInitials(user.name),
-      authorAvatarUrl: user.avatarUrl,
-      verified: user.verified,
+      id: savedServerPost.id,
+      authorUid: fbUser.uid,
+      authorName: savedServerPost.authorName || user.name,
+      handle: savedServerPost.authorHandle || user.handle,
+      avatarInitials: getInitials(savedServerPost.authorName || user.name),
+      authorAvatarUrl: savedServerPost.authorAvatarUrl || user.avatarUrl,
+      verified: Boolean(savedServerPost.authorVerified || savedServerPost.authorIsOfficial || user.verified),
       followed: false,
       isMine: true,
       caption,
       sound,
       soundId,
+      soundUrl,
       soundStartSec,
       soundEndSec,
       videoVolume,
       musicVolume,
       category,
       hashtags: hashtags.length > 0 ? hashtags : ['#VybeConnect'],
-      mediaUrl,
-      posterUrl,
-      mediaType,
+      mediaUrl: savedServerPost.mediaUrl,
+      posterUrl: savedServerPost.posterUrl || safePosterUrl,
+      mediaType: savedServerPost.mediaType || mediaType,
+      mediaId: savedServerPost.mediaId || mediaId,
+      storagePath: savedServerPost.storagePath || storagePath,
+      originalStoragePath: savedServerPost.originalStoragePath || originalStoragePath,
+      mimeType: savedServerPost.mimeType || mimeType,
+      videoCodec: savedServerPost.videoCodec || videoCodec,
+      audioCodec: savedServerPost.audioCodec || audioCodec,
+      durationSec: savedServerPost.durationSec ?? durationSec,
+      fileSizeBytes: savedServerPost.fileSizeBytes ?? fileSizeBytes,
+      videoStatus: savedServerPost.videoStatus ?? 'ready',
+      isPrivate: Boolean(savedServerPost.isPrivate),
       visualTag: `${category} · New Release`,
       themeIndex,
       likes: 1,
@@ -4922,82 +6369,43 @@ export default function App() {
       shares: 0,
       watchTimeScore: 90,
       watchTimeMinutes: 1,
-      publishedAt: new Date().toISOString(),
+      publishedAt: savedServerPost.createdAt || new Date().toISOString(),
       status: 'published',
       comments: [],
     };
 
-    setPosts((prev) => [newPost, ...prev]);
+    // Mirror public posts only to Firestore (never leak private videos into public Firestore docs)
+    if (fbUser.emailVerified && !newPost.isPrivate) {
+      void publishVideoToFirestore(fbUser.uid, newPost).catch(() => {});
+    }
+
+    setPosts((prev) => [newPost, ...prev.filter((p) => p.id !== newPost.id)]);
+    setFeedActivePostPaused(false);
     setActivePostId(newPost.id);
+    if (sound || soundId || soundUrl) {
+      setSoundEnabled(true);
+    }
     setCreateModalOpen(false);
     setCreatePrefillTag('');
     setPreselectedStudioSound(null);
     setActiveSection('home');
     setFeedMode('foryou');
-    showToast('Your Vybe is published to For You!', '🚀');
+    showToast(
+      newPost.isPrivate
+        ? 'Private video saved permanently (visible only to you).'
+        : 'Your Vybe is saved & published to For You!',
+      newPost.isPrivate ? '🔒' : '🚀'
+    );
 
-    if (fbUser) {
-      if (fbUser.emailVerified) {
-        await publishVideoToFirestore(fbUser.uid, newPost);
-      }
-      try {
-        const token = await fbUser.getIdToken();
-        const safeMediaUrl =
-          newPost.mediaUrl &&
-          !newPost.mediaUrl.startsWith('blob:') &&
-          newPost.mediaUrl.length < 400_000
-            ? newPost.mediaUrl
-            : undefined;
-        const safePosterUrl =
-          newPost.posterUrl &&
-          !newPost.posterUrl.startsWith('blob:') &&
-          newPost.posterUrl.length < 250_000
-            ? newPost.posterUrl
-            : undefined;
-        const safeAuthorAvatarUrl =
-          newPost.authorAvatarUrl &&
-          !newPost.authorAvatarUrl.startsWith('blob:') &&
-          newPost.authorAvatarUrl.length < 250_000
-            ? newPost.authorAvatarUrl
-            : undefined;
-        await fetch('/api/social/posts', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({
-            id: newPost.id,
-            authorHandle: newPost.handle,
-            authorName: newPost.authorName,
-            authorAvatarUrl: safeAuthorAvatarUrl,
-            caption: newPost.caption,
-            sound: newPost.sound,
-            soundId: newPost.soundId,
-            soundStartSec: newPost.soundStartSec,
-            soundEndSec: newPost.soundEndSec,
-            videoVolume: newPost.videoVolume,
-            musicVolume: newPost.musicVolume,
-            visualTag: newPost.visualTag,
-            themeIndex: newPost.themeIndex,
-            mediaUrl: safeMediaUrl,
-            posterUrl: safePosterUrl,
-            mediaType: newPost.mediaType,
-            category: newPost.category,
-            hashtags: newPost.hashtags,
-          }),
-        });
-        if (newPost.soundId) {
-          const soundsRes = await fetch('/api/sounds');
-          if (soundsRes.ok) {
-            const sd = (await soundsRes.json()) as { sounds?: StoredPlatformSound[] };
-            if (Array.isArray(sd.sounds)) setStoredSounds(sd.sounds);
-          }
-        }
-      } catch {
-        // Firestore persistence already succeeded
-      }
+    if (newPost.soundId) {
+      void fetch('/api/sounds')
+        .then((r) => (r.ok ? r.json() : null))
+        .then((sd: { sounds?: StoredPlatformSound[] } | null) => {
+          if (Array.isArray(sd?.sounds)) setStoredSounds(sd.sounds);
+        })
+        .catch(() => {});
     }
+    return { ok: true };
   };
 
   const handleSpendDiscoverCoins = async (
@@ -5006,7 +6414,10 @@ export default function App() {
   ): Promise<boolean> => {
     if (!fbUser) {
       setAuthModalOpen(true);
-      showToast('Sign in and top up coins to use live Discovery video calls (5 VC/min).', '🔐');
+      showToast(
+        `Sign in and top up coins for Discovery video calls (${economyConfig.discoverVideoRateVcPerMin ?? 2} VC/min after 30s free).`,
+        '🔐'
+      );
       return false;
     }
 
@@ -5181,16 +6592,110 @@ export default function App() {
     threads.filter((t) => t.unread).length;
 
   const handleMarkAllRead = () => {
+    const authUser = fbUser;
+    const nowIso = new Date().toISOString();
+    const allUnreadIds: string[] = [];
+    for (const t of threadsRef.current) {
+      for (const m of t.messages) {
+        if (!m.isMe && (!m.readStatus || m.deliveryStatus !== 'read')) {
+          allUnreadIds.push(m.id);
+        }
+      }
+    }
     setNotifications((prev) => prev.map((n) => ({ ...n, unread: false })));
-    setThreads((prev) => prev.map((t) => ({ ...t, unread: false })));
+    setThreads((prev) =>
+      prev.map((t) => ({
+        ...t,
+        unread: false,
+        messages: t.messages.map((m) =>
+          !m.isMe
+            ? {
+                ...m,
+                deliveryStatus: 'read',
+                readStatus: true,
+                readAt: m.readAt || nowIso,
+              }
+            : m
+        ),
+      }))
+    );
+    if (authUser && allUnreadIds.length > 0) {
+      void (async () => {
+        const token = await authUser.getIdToken().catch(() => null);
+        if (token) {
+          void fetch('/api/social/messages/mark-read', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({ messageIds: allUnreadIds }),
+          }).catch(() => {});
+        }
+        if (authUser.emailVerified) {
+          void markFirestoreConversationRead(authUser.uid, allUnreadIds);
+        }
+      })();
+    }
     showToast('All notifications marked as read', '✓');
   };
 
-  const handleMarkThreadRead = (threadId: string) => {
-    setThreads((prev) =>
-      prev.map((t) => (t.id === threadId ? { ...t, unread: false } : t))
-    );
-  };
+  const handleMarkThreadRead = useCallback(
+    (threadId: string) => {
+      const targetThread = threadsRef.current.find((t) => t.id === threadId);
+      const unreadMsgIds = targetThread
+        ? targetThread.messages
+            .filter((m) => !m.isMe && (!m.readStatus || m.deliveryStatus !== 'read'))
+            .map((m) => m.id)
+        : [];
+      const nowIso = new Date().toISOString();
+
+      setThreads((prev) =>
+        prev.map((t) =>
+          t.id === threadId
+            ? {
+                ...t,
+                unread: false,
+                messages: t.messages.map((m) =>
+                  !m.isMe
+                    ? {
+                        ...m,
+                        deliveryStatus: 'read',
+                        readStatus: true,
+                        readAt: m.readAt || nowIso,
+                      }
+                    : m
+                ),
+              }
+            : t
+        )
+      );
+
+      if (fbUser && (unreadMsgIds.length > 0 || targetThread?.peerUid)) {
+        void (async () => {
+          const token = await fbUser.getIdToken().catch(() => null);
+          if (token) {
+            void fetch('/api/social/messages/mark-read', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${token}`,
+              },
+              body: JSON.stringify({
+                threadId,
+                senderUid: targetThread?.peerUid,
+                messageIds: unreadMsgIds,
+              }),
+            }).catch(() => {});
+          }
+          if (fbUser.emailVerified && unreadMsgIds.length > 0) {
+            void markFirestoreConversationRead(fbUser.uid, unreadMsgIds);
+          }
+        })();
+      }
+    },
+    [fbUser]
+  );
 
   const handleSendDirectMessage = async (
     threadId: string,
@@ -5203,49 +6708,108 @@ export default function App() {
       fileSize?: number;
       durationSec?: number;
       clientRequestId?: string;
+      e2eeVersion?: string;
+      e2eeSenderPubJwk?: string;
+      e2eeIv?: string;
+      e2eeMac?: string;
     }
   ): Promise<void> => {
-    const thread = threads.find((t) => t.id === threadId);
+    const thread =
+      threadsRef.current.find((t) => t.id === threadId) ||
+      threads.find((t) => t.id === threadId);
     if (!thread) return;
 
     const cleanText = text.trim();
     const resolvedType: NonNullable<DirectMessageItem['messageType']> = messageType || 'text';
     if (!cleanText && !meta?.mediaUrl) return;
 
+    const isGroup = thread.isGroup || isGroupConversationId(threadId);
+    let recipientUid = isLikelyFirebaseUid(thread.peerUid)
+      ? thread.peerUid!.trim()
+      : fbUser && !isGroup
+      ? extractPeerUidFromConversationId(threadId, fbUser.uid)
+      : undefined;
+
+    if (!isGroup && !recipientUid) {
+      const resolved = await resolvePublicUserAccount({ handle: thread.handle });
+      if (resolved?.uid && isLikelyFirebaseUid(resolved.uid)) {
+        recipientUid = resolved.uid;
+      }
+    }
+
+    const canonicalThreadId =
+      fbUser && !isGroup && isLikelyFirebaseUid(recipientUid)
+        ? buildDirectConversationId(fbUser.uid, recipientUid!)
+        : threadId;
+
     const clientRequestId =
       meta?.clientRequestId ||
       `creq_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     const localId = `dm_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-    const previewLabel =
-      resolvedType === 'voice'
-        ? `🎤 Voice note${meta?.durationSec ? ` (${Math.floor(meta.durationSec / 60)}:${String(Math.round(meta.durationSec % 60)).padStart(2, '0')})` : ''}`
-        : resolvedType === 'image'
-        ? cleanText && cleanText !== '[image]' ? `📷 ${cleanText}` : '📷 Photo'
-        : resolvedType === 'video'
-        ? cleanText && cleanText !== '[video]' ? `🎬 ${cleanText}` : '🎬 Video'
-        : resolvedType === 'file'
-        ? `📎 ${meta?.fileName || cleanText || 'Document'}`
-        : cleanText;
+    const nowIso = new Date().toISOString();
+    const nowMs = Date.now();
+    const previewLabel = buildDmPreviewLabel(
+      resolvedType,
+      cleanText,
+      meta?.fileName,
+      meta?.durationSec
+    );
 
     const displayText =
       cleanText || (meta?.fileName ? meta.fileName : `[${resolvedType}]`);
 
+    let wireText = displayText;
+    let e2eeVersion = meta?.e2eeVersion;
+    let e2eeSenderPubJwk = meta?.e2eeSenderPubJwk;
+    let e2eeIv = meta?.e2eeIv;
+    let e2eeMac = meta?.e2eeMac;
+
+    if (fbUser && !isGroup) {
+      try {
+        const peerBundle = await fetchPeerE2eeKey(
+          thread.handle,
+          async () => fbUser.getIdToken(),
+          false,
+          recipientUid
+        );
+        if (peerBundle?.publicKeyJwk) {
+          const enc = await encryptDmTextWithPeerJwk({
+            myUid: fbUser.uid,
+            peerPublicKeyJwk: peerBundle.publicKeyJwk,
+            plaintext: displayText,
+          });
+          wireText = enc.cipherText;
+          e2eeVersion = enc.e2eeVersion;
+          e2eeSenderPubJwk = enc.e2eeSenderPubJwk;
+          e2eeIv = enc.e2eeIv;
+          e2eeMac = enc.e2eeMac;
+        }
+      } catch {
+        // Fallback to server-authenticated transport if E2EE key unavailable
+      }
+    }
+
     setThreads((prev) =>
       prev.map((t) => {
-        if (t.id !== threadId) return t;
+        if (t.id !== threadId && t.id !== canonicalThreadId) return t;
         const exists = t.messages.some((m) => m.clientRequestId === clientRequestId);
         if (exists) return t;
         return {
           ...t,
+          id: canonicalThreadId,
+          peerUid: recipientUid || t.peerUid,
           preview: previewLabel,
           time: 'Just now',
           unread: false,
           needsWave: false,
+          lastActivityMs: nowMs,
           messages: [
             ...t.messages,
             {
               id: localId,
+              conversationId: canonicalThreadId,
               sender: user.handle,
+              recipientUid,
               text: displayText,
               time: 'Just now',
               isMe: true,
@@ -5257,19 +6821,36 @@ export default function App() {
               durationSec: meta?.durationSec,
               clientRequestId,
               uploadStatus: 'sent',
+              deliveryStatus: 'sent',
+              readStatus: false,
+              createdAtIso: nowIso,
+              createdAtMs: nowMs,
+              e2eeEncrypted: Boolean(e2eeVersion),
+              e2eeVersion,
+              e2eeSenderPubJwk,
+              e2eeIv,
+              e2eeMac,
             },
           ],
         };
       })
     );
 
+    if (canonicalThreadId !== threadId && activeInboxThreadIdRef.current === threadId) {
+      setActiveInboxThreadId(canonicalThreadId);
+      setPendingInboxThread({ threadId: canonicalThreadId, seq: Date.now() });
+    }
+
     let persistedOnServer = false;
+    let finalMessageId = localId;
     if (fbUser) {
       try {
         const token = await fbUser.getIdToken();
         const serverSafeMediaUrl =
           meta?.mediaUrl &&
-          (meta.mediaUrl.startsWith('/uploads/') || meta.mediaUrl.startsWith('https://'))
+          (meta.mediaUrl.startsWith('/uploads/') ||
+            meta.mediaUrl.startsWith('/api/media/private/') ||
+            meta.mediaUrl.startsWith('https://'))
             ? meta.mediaUrl
             : undefined;
         const res = await fetch('/api/social/messages', {
@@ -5279,10 +6860,12 @@ export default function App() {
             Authorization: `Bearer ${token}`,
           },
           body: JSON.stringify({
-            threadId,
+            threadId: canonicalThreadId,
+            conversationId: canonicalThreadId,
             senderHandle: user.handle,
+            recipientUid,
             recipientHandle: thread.handle,
-            text: displayText,
+            text: wireText,
             messageType: resolvedType,
             mediaUrl: serverSafeMediaUrl,
             mimeType: meta?.mimeType,
@@ -5290,20 +6873,46 @@ export default function App() {
             fileSize: meta?.fileSize,
             durationSec: meta?.durationSec,
             clientRequestId,
+            ...(e2eeVersion ? { e2eeVersion } : {}),
+            ...(e2eeSenderPubJwk ? { e2eeSenderPubJwk } : {}),
+            ...(e2eeIv ? { e2eeIv } : {}),
+            ...(e2eeMac ? { e2eeMac } : {}),
           }),
         });
         if (res.ok) {
           persistedOnServer = true;
-          const data = (await res.json()) as { message?: { id?: string } };
+          const data = (await res.json()) as {
+            message?: {
+              id?: string;
+              conversationId?: string;
+              recipientUid?: string;
+              deliveryStatus?: DirectMessageDeliveryStatus;
+            };
+          };
           if (data?.message?.id) {
-            const serverId = data.message.id;
+            finalMessageId = data.message.id;
+            const resolvedServerConvId = data.message.conversationId || canonicalThreadId;
+            const resolvedServerPeerUid = data.message.recipientUid || recipientUid;
+            if (resolvedServerPeerUid) recipientUid = resolvedServerPeerUid;
             setThreads((prev) =>
               prev.map((t) =>
-                t.id === threadId
+                t.id === canonicalThreadId || t.id === resolvedServerConvId
                   ? {
                       ...t,
+                      id: resolvedServerConvId,
+                      peerUid: resolvedServerPeerUid || t.peerUid,
                       messages: t.messages.map((m) =>
-                        m.clientRequestId === clientRequestId ? { ...m, id: serverId } : m
+                        m.clientRequestId === clientRequestId
+                          ? {
+                              ...m,
+                              id: finalMessageId,
+                              conversationId: resolvedServerConvId,
+                              recipientUid: resolvedServerPeerUid || m.recipientUid,
+                              deliveryStatus:
+                                maxDmStatus(m.deliveryStatus, data.message?.deliveryStatus) ||
+                                'sent',
+                            }
+                          : m
                       ),
                     }
                   : t
@@ -5316,12 +6925,25 @@ export default function App() {
       }
       if (fbUser.emailVerified) {
         await sendMessageToFirestore({
+          messageId: finalMessageId,
           senderUid: fbUser.uid,
-          threadId,
+          threadId: canonicalThreadId,
+          conversationId: canonicalThreadId,
           senderHandle: user.handle,
+          recipientUid,
           recipientHandle: thread.handle,
-          text: displayText,
+          text: wireText,
           messageType: resolvedType,
+          mediaUrl: meta?.mediaUrl,
+          mimeType: meta?.mimeType,
+          fileName: meta?.fileName,
+          fileSize: meta?.fileSize,
+          durationSec: meta?.durationSec,
+          clientRequestId,
+          e2eeVersion,
+          e2eeSenderPubJwk,
+          e2eeIv,
+          e2eeMac,
         });
       }
     }
@@ -5330,13 +6952,17 @@ export default function App() {
       wsRef.current.send(
         JSON.stringify({
           type: 'chat:message',
-          roomId: threadId,
+          roomId: canonicalThreadId,
           payload: {
-            id: localId,
+            id: finalMessageId,
+            threadId: canonicalThreadId,
+            conversationId: canonicalThreadId,
+            senderUid: fbUser?.uid,
             sender: user.handle,
             senderHandle: user.handle,
+            recipientUid,
             recipientHandle: thread.handle,
-            text: displayText,
+            text: wireText,
             messageType: resolvedType,
             mediaUrl: meta?.mediaUrl,
             mimeType: meta?.mimeType,
@@ -5344,6 +6970,12 @@ export default function App() {
             fileSize: meta?.fileSize,
             durationSec: meta?.durationSec,
             clientRequestId,
+            deliveryStatus: 'sent',
+            createdAt: nowIso,
+            ...(e2eeVersion ? { e2eeVersion } : {}),
+            ...(e2eeSenderPubJwk ? { e2eeSenderPubJwk } : {}),
+            ...(e2eeIv ? { e2eeIv } : {}),
+            ...(e2eeMac ? { e2eeMac } : {}),
           },
         })
       );
@@ -5713,11 +7345,12 @@ export default function App() {
     bankName,
     accountName,
     clientRequestId,
-  }: WithdrawalSubmitPayload): Promise<boolean> => {
+  }: WithdrawalSubmitPayload): Promise<WithdrawalSubmitResult> => {
     if (!fbUser) {
       setAuthModalOpen(true);
-      showToast('Sign in to submit creator withdrawal requests.', '🔐');
-      return false;
+      const error = 'Sign in to submit creator withdrawal requests.';
+      showToast(error, '🔐');
+      return { ok: false, error };
     }
 
     const effectiveKes = Math.round(amountKes * 100) / 100;
@@ -5726,16 +7359,19 @@ export default function App() {
         ? Math.round(amountUsd * 100) / 100
         : Math.round((effectiveKes / Math.max(1, economyConfig.kesPerUsd)) * 100) / 100;
 
-    if (effectiveKes > wallet.availableEarningsKes + 0.001) {
-      showToast(
-        'Insufficient available creator earnings (KES) for this withdrawal request.',
-        '⚠️'
-      );
-      return false;
+    const liveAvailableKes = Math.max(
+      wallet.availableEarningsKes,
+      earningsDashboard?.wallet?.availableEarningsKes ?? 0
+    );
+    if (effectiveKes > liveAvailableKes + 0.001) {
+      const error = 'Insufficient available creator earnings (KES) for this withdrawal request.';
+      showToast(error, '⚠️');
+      return { ok: false, error };
     }
 
     let createdReceipt: WithdrawalRecord | null = null;
     let serverWallet: WalletState | null = null;
+    let serverDispatchNote: string | undefined;
     let resolvedRef = `WD_${Date.now().toString().slice(-6)}`;
     let resolvedDestination = destination.trim();
     try {
@@ -5748,8 +7384,9 @@ export default function App() {
           `Verify biometrics or Security PIN before requesting KES ${effectiveKes.toLocaleString()} payout via ${channel.toUpperCase()}.`
         );
         if (!biometricProof) {
-          showToast('Withdrawal cancelled — biometric verification required.', '🛡️');
-          return false;
+          const error = 'Withdrawal cancelled — biometric verification required.';
+          showToast(error, '🛡️');
+          return { ok: false, error };
         }
       }
 
@@ -5795,15 +7432,17 @@ export default function App() {
           `Biometric verification is required before requesting KES ${effectiveKes.toLocaleString()} via ${channel.toUpperCase()}.`
         );
         if (!retryProof) {
-          showToast('Withdrawal cancelled — biometric verification required.', '🛡️');
-          return false;
+          const error = 'Withdrawal cancelled — biometric verification required.';
+          showToast(error, '🛡️');
+          return { ok: false, error };
         }
         ({ res, json } = await runWithdrawRequest(retryProof));
       }
 
       if (!res.ok) {
-        showToast(json.error || 'Payout validation failed.', '⚠️');
-        return false;
+        const error = json.error || 'Payout validation failed.';
+        showToast(error, '⚠️');
+        return { ok: false, error };
       }
       if (json.receipt) {
         createdReceipt = {
@@ -5819,11 +7458,24 @@ export default function App() {
       if (json.duplicate) {
         showToast(`Existing withdrawal ${resolvedRef} preserved (duplicate blocked).`, '🛡️');
         await Promise.all([refreshServerWallet(fbUser), refreshEarningsDashboard(fbUser)]);
-        return true;
+        return {
+          ok: true,
+          duplicate: true,
+          reference: resolvedRef,
+          status: createdReceipt?.status ?? 'pending',
+          amountKes: createdReceipt?.amountKes ?? effectiveKes,
+          feeKes: createdReceipt?.feeKes,
+          netAmountKes: createdReceipt?.netAmountKes,
+          dispatchNote: json.dispatchNote,
+        };
+      }
+      if (json.dispatchNote) {
+        serverDispatchNote = json.dispatchNote;
       }
     } catch {
-      showToast('Unable to reach payout verification service. Try again shortly.', '⚠️');
-      return false;
+      const error = 'Unable to reach payout verification service. Try again shortly.';
+      showToast(error, '⚠️');
+      return { ok: false, error };
     }
 
     const nextWallet: WalletState = serverWallet ?? {
@@ -5859,7 +7511,15 @@ export default function App() {
       nextWallet,
     });
     await Promise.all([refreshServerWallet(fbUser), refreshEarningsDashboard(fbUser)]);
-    return true;
+    return {
+      ok: true,
+      reference: resolvedRef,
+      status: receiptToInsert.status,
+      amountKes: receiptToInsert.amountKes,
+      feeKes: receiptToInsert.feeKes,
+      netAmountKes: receiptToInsert.netAmountKes,
+      dispatchNote: serverDispatchNote,
+    };
   };
 
   // Safety Reports & Support Tickets
@@ -6208,8 +7868,14 @@ export default function App() {
         localPosts.some((p) => p.followed) ||
         Boolean(post.followed);
 
+      const knownUid = isLikelyFirebaseUid(post.authorUid)
+        ? post.authorUid.trim()
+        : isLikelyFirebaseUid(seedMeta?.uid)
+        ? seedMeta!.uid
+        : '';
+
       const initialProfile: CreatorProfileData = {
-        uid: post.authorUid || seedMeta?.uid || cleanHandle,
+        uid: knownUid,
         handle: cleanHandle,
         name: initialName,
         bio:
@@ -6242,12 +7908,12 @@ export default function App() {
         if (typeof window !== 'undefined' && window.history?.pushState) {
           if (!window.history.state?.vybeCreatorUid) {
             window.history.pushState(
-              { ...(window.history.state || {}), vybeCreatorUid: initialProfile.uid },
+              { ...(window.history.state || {}), vybeCreatorUid: initialProfile.uid || cleanHandle },
               ''
             );
           } else {
             window.history.replaceState(
-              { ...(window.history.state || {}), vybeCreatorUid: initialProfile.uid },
+              { ...(window.history.state || {}), vybeCreatorUid: initialProfile.uid || cleanHandle },
               ''
             );
           }
@@ -6258,16 +7924,23 @@ export default function App() {
 
       try {
         const token = fbUser ? await fbUser.getIdToken().catch(() => null) : null;
+        const resolvedDirectoryUser = knownUid
+          ? null
+          : await resolvePublicUserAccount({ handle: cleanHandle });
+        const lookupUid = knownUid || resolvedDirectoryUser?.uid || '';
+
         const [srvRes, fsCreator] = await Promise.all([
           fetch(
             `/api/creators/profile?uid=${encodeURIComponent(
-              initialProfile.uid
+              lookupUid
             )}&handle=${encodeURIComponent(cleanHandle)}`,
             token ? { headers: { Authorization: `Bearer ${token}` } } : undefined
           )
             .then((r) => (r.ok ? r.json() : null))
             .catch(() => null),
-          fetchPublicCreatorProfileFromFirestore(initialProfile.uid),
+          lookupUid
+            ? fetchPublicCreatorProfileFromFirestore(lookupUid)
+            : Promise.resolve(null),
         ]);
 
         if (creatorLoadSeqRef.current !== reqSeq) return;
@@ -6363,14 +8036,16 @@ export default function App() {
             if (!mergedPostsMap.has(sp.id)) mergedPostsMap.set(sp.id, sp);
           }
 
+          const finalUid =
+            fsCreator?.uid || srvProfile?.uid || lookupUid || prev.uid;
           const resolvedName =
-            fsCreator?.name || srvProfile?.displayName || prev.name;
+            fsCreator?.name || srvProfile?.displayName || resolvedDirectoryUser?.name || prev.name;
           const resolvedHandle =
-            fsCreator?.handle || srvProfile?.handle || prev.handle;
+            fsCreator?.handle || srvProfile?.handle || resolvedDirectoryUser?.handle || prev.handle;
           const resolvedBio =
             fsCreator?.bio || srvProfile?.bio || prev.bio;
           const resolvedAvatar =
-            srvProfile?.avatarUrl || prev.avatarUrl;
+            srvProfile?.avatarUrl || resolvedDirectoryUser?.avatarUrl || prev.avatarUrl;
           const resolvedInterests =
             fsCreator?.interests && fsCreator.interests.length > 0
               ? fsCreator.interests
@@ -6380,14 +8055,27 @@ export default function App() {
 
           return {
             ...prev,
-            uid: fsCreator?.uid || srvProfile?.uid || prev.uid,
+            uid: finalUid,
             handle: resolvedHandle,
             name: resolvedName,
             bio: resolvedBio,
             avatarUrl: resolvedAvatar,
             avatarInitials:
               fsCreator?.avatarInitials || getInitials(resolvedName) || prev.avatarInitials,
-            verified: Boolean(fsCreator?.verified || srvProfile?.verified || prev.verified),
+            verified:
+              srvProfile && typeof srvProfile.verified === 'boolean'
+                ? Boolean(
+                    srvProfile.verified ||
+                      fsCreator?.verified ||
+                      resolvedDirectoryUser?.verified ||
+                      isOfficialVybeAccount({ uid: finalUid })
+                  )
+                : Boolean(
+                    fsCreator?.verified ||
+                      resolvedDirectoryUser?.verified ||
+                      prev.verified ||
+                      isOfficialVybeAccount({ uid: finalUid })
+                  ),
             interests: resolvedInterests,
             followersCount:
               typeof fsCreator?.followersCount === 'number' && fsCreator.followersCount > 0
@@ -6423,19 +8111,26 @@ export default function App() {
       followedHandles,
       matchCandidates,
       posts,
+      resolvePublicUserAccount,
       threads,
       user.uid,
     ]
   );
 
   const openCreatorProfileByHandle = useCallback(
-    (rawHandle: string) => {
+    (rawHandle: string, userMeta?: Partial<SearchUserSelectionMeta>) => {
       const cleanHandle = rawHandle.startsWith('@') ? rawHandle : `@${rawHandle}`;
       const matchingPost = posts.find(
-        (p) => p.handle.toLowerCase() === cleanHandle.toLowerCase()
+        (p) =>
+          (userMeta?.uid && isLikelyFirebaseUid(userMeta.uid) && p.authorUid === userMeta.uid) ||
+          p.handle.toLowerCase() === cleanHandle.toLowerCase()
       );
       if (matchingPost) {
-        void handleOpenCreatorProfile(matchingPost);
+        void handleOpenCreatorProfile(
+          userMeta?.uid && isLikelyFirebaseUid(userMeta.uid) && !matchingPost.authorUid
+            ? { ...matchingPost, authorUid: userMeta.uid }
+            : matchingPost
+        );
         return;
       }
       const seedCreator = SEED_CREATOR_DIRECTORY.find(
@@ -6446,17 +8141,26 @@ export default function App() {
       );
       void handleOpenCreatorProfile({
         id: `profile_${cleanHandle}`,
-        authorUid: seedCreator?.uid || '',
+        authorUid:
+          (userMeta?.uid && isLikelyFirebaseUid(userMeta.uid) ? userMeta.uid : '') ||
+          seedCreator?.uid ||
+          '',
         authorName:
-          seedCreator?.name || matchCand?.name || cleanHandle.replace(/^@/, ''),
+          userMeta?.name ||
+          seedCreator?.name ||
+          matchCand?.name ||
+          cleanHandle.replace(/^@/, ''),
         handle: cleanHandle,
         avatarInitials: getInitials(
-          seedCreator?.name || matchCand?.name || cleanHandle
+          userMeta?.name || seedCreator?.name || matchCand?.name || cleanHandle
         ),
         authorAvatarUrl:
+          userMeta?.avatarUrl ||
           seedCreator?.avatarUrl ||
           (matchCand as (MatchCandidate & { avatarUrl?: string }) | undefined)?.avatarUrl,
-        verified: Boolean(seedCreator?.verified),
+        verified: Boolean(
+          userMeta?.verified || userMeta?.isOfficialAccount || seedCreator?.verified
+        ),
         followed: followedHandles.some(
           (h) => h.toLowerCase() === cleanHandle.toLowerCase()
         ),
@@ -6640,19 +8344,35 @@ export default function App() {
         </div>
       </div>
 
-      {/* Tiered 3D Video-Style Gift Celebration Overlay (Starter -> Ultra-Exclusive) */}
+      {/* Tiered 3D Video-Style Gift Celebration Overlay (Starter -> Legendary) */}
       {celebration && (
         <Suspense fallback={null}>
           <LazyGiftCelebrationOverlay
             celebration={celebration}
             queueCount={queuedCelebrationCount}
+            onDismiss={dismissCelebration}
           />
         </Suspense>
       )}
       <OfflineIndicator />
 
       {/* Hidden HTML5 Audio Player for Direct Phone Music Uploads */}
-      <audio ref={phoneAudioRef} loop className="hidden" />
+      <audio
+        ref={phoneAudioRef}
+        loop
+        preload="auto"
+        onTimeUpdate={(e) => {
+          const el = e.currentTarget;
+          const startSec = activePost?.soundStartSec ?? 0;
+          const endSec = activePost?.soundEndSec ?? 0;
+          if (startSec > 0 && el.currentTime < startSec) {
+            el.currentTime = startSec;
+          } else if (endSec > startSec && el.currentTime >= endSec) {
+            el.currentTime = startSec;
+          }
+        }}
+        className="hidden"
+      />
 
       {/* Desktop Left Navigation Rail */}
       <DesktopSidebar
@@ -6700,7 +8420,10 @@ export default function App() {
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
-              onClick={() => setGlobalSearchOpen((s) => !s)}
+              onClick={() => {
+                setSearchInitialFilter('all');
+                setGlobalSearchOpen((s) => !s);
+              }}
               aria-label="Toggle platform search"
               aria-expanded={globalSearchOpen}
               className={`min-h-[36px] px-3.5 py-1.5 rounded-xl border text-xs font-semibold inline-flex items-center gap-2 transition cursor-pointer ${
@@ -6713,28 +8436,30 @@ export default function App() {
               <span>Search users, #hashtags, communities...</span>
             </button>
 
-            <button
-              type="button"
-              onClick={() => setActiveSection('friends')}
-              aria-label={
-                pendingFriendRequestsCount > 0
-                  ? `Open Friends (${pendingFriendRequestsCount} pending friend requests)`
-                  : 'Open Friends'
-              }
-              title="Friends"
-              className={`relative w-9 h-9 rounded-xl border flex items-center justify-center transition cursor-pointer ${
-                activeSection === 'friends'
-                  ? 'bg-vybeCyan/15 border-vybeCyan/50 text-vybeCyan'
-                  : 'bg-[#1C1C2B] border-white/10 hover:border-vybeCyan/50 text-zinc-200 hover:text-vybeCyan'
-              }`}
-            >
-              <UserPlus className="w-4 h-4" />
-              {pendingFriendRequestsCount > 0 && (
-                <span className="absolute -top-1 -right-1 min-w-[17px] h-[17px] px-1 rounded-full bg-vybePink text-white text-[10px] font-extrabold flex items-center justify-center leading-none border-2 border-[#10101B] font-mono tabular-nums">
-                  {pendingFriendRequestsCount > 9 ? '9+' : pendingFriendRequestsCount}
-                </span>
-              )}
-            </button>
+            {activeSection !== 'giftstore' && activeSection !== 'discover' && (
+              <button
+                type="button"
+                onClick={() => setActiveSection('friends')}
+                aria-label={
+                  pendingFriendRequestsCount > 0
+                    ? `Open Friends (${pendingFriendRequestsCount} pending friend requests)`
+                    : 'Open Friends'
+                }
+                title="Friends"
+                className={`relative w-9 h-9 rounded-xl border flex items-center justify-center transition cursor-pointer ${
+                  activeSection === 'friends'
+                    ? 'bg-vybeCyan/15 border-vybeCyan/50 text-vybeCyan'
+                    : 'bg-[#1C1C2B] border-white/10 hover:border-vybeCyan/50 text-zinc-200 hover:text-vybeCyan'
+                }`}
+              >
+                <UserPlus className="w-4 h-4" />
+                {pendingFriendRequestsCount > 0 && (
+                  <span className="absolute -top-1 -right-1 min-w-[17px] h-[17px] px-1 rounded-full bg-vybePink text-white text-[10px] font-extrabold flex items-center justify-center leading-none border-2 border-[#10101B] font-mono tabular-nums">
+                    {pendingFriendRequestsCount > 9 ? '9+' : pendingFriendRequestsCount}
+                  </span>
+                )}
+              </button>
+            )}
           </div>
         </header>
 
@@ -6806,43 +8531,50 @@ export default function App() {
             <div className="flex items-center gap-1">
               <button
                 type="button"
-                onClick={() => setGlobalSearchOpen((s) => !s)}
+                onClick={() => {
+                  setSearchInitialFilter('all');
+                  setGlobalSearchOpen((s) => !s);
+                }}
                 aria-label="Toggle platform search"
                 aria-expanded={globalSearchOpen}
                 className="w-9 h-9 rounded-full hover:bg-white/10 flex items-center justify-center text-zinc-200 hover:text-vybeCyan cursor-pointer"
               >
                 <Search className="w-4.5 h-4.5" />
               </button>
-              <button
-                type="button"
-                onClick={() => setMobileHubOpen(true)}
-                aria-label="Open platform sections menu"
-                className="w-9 h-9 rounded-full hover:bg-white/10 flex items-center justify-center text-zinc-200 hover:text-vybeCyan cursor-pointer"
-              >
-                <LayoutGrid className="w-4.5 h-4.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveSection('friends')}
-                aria-label={
-                  pendingFriendRequestsCount > 0
-                    ? `Open Friends (${pendingFriendRequestsCount} pending friend requests)`
-                    : 'Open Friends'
-                }
-                title="Friends"
-                className={`relative w-9 h-9 rounded-full hover:bg-white/10 flex items-center justify-center cursor-pointer transition ${
-                  activeSection === 'friends'
-                    ? 'text-vybeCyan'
-                    : 'text-zinc-200 hover:text-vybeCyan'
-                }`}
-              >
-                <UserPlus className="w-4.5 h-4.5" />
-                {pendingFriendRequestsCount > 0 && (
-                  <span className="absolute -top-0.5 -right-0.5 min-w-[16px] h-[16px] px-1 rounded-full bg-vybePink text-white text-[9px] font-extrabold flex items-center justify-center leading-none border-2 border-[#10101B] font-mono tabular-nums">
-                    {pendingFriendRequestsCount > 9 ? '9+' : pendingFriendRequestsCount}
-                  </span>
-                )}
-              </button>
+              {activeSection !== 'giftstore' && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setMobileHubOpen(true)}
+                    aria-label="Open platform sections menu"
+                    className="w-9 h-9 rounded-full hover:bg-white/10 flex items-center justify-center text-zinc-200 hover:text-vybeCyan cursor-pointer"
+                  >
+                    <LayoutGrid className="w-4.5 h-4.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveSection('friends')}
+                    aria-label={
+                      pendingFriendRequestsCount > 0
+                        ? `Open Friends (${pendingFriendRequestsCount} pending friend requests)`
+                        : 'Open Friends'
+                    }
+                    title="Friends"
+                    className={`relative w-9 h-9 rounded-full hover:bg-white/10 flex items-center justify-center cursor-pointer transition ${
+                      activeSection === 'friends'
+                        ? 'text-vybeCyan'
+                        : 'text-zinc-200 hover:text-vybeCyan'
+                    }`}
+                  >
+                    <UserPlus className="w-4.5 h-4.5" />
+                    {pendingFriendRequestsCount > 0 && (
+                      <span className="absolute -top-0.5 -right-0.5 min-w-[16px] h-[16px] px-1 rounded-full bg-vybePink text-white text-[9px] font-extrabold flex items-center justify-center leading-none border-2 border-[#10101B] font-mono tabular-nums">
+                        {pendingFriendRequestsCount > 9 ? '9+' : pendingFriendRequestsCount}
+                      </span>
+                    )}
+                  </button>
+                </>
+              )}
             </div>
           </div>
         )}
@@ -6858,8 +8590,14 @@ export default function App() {
                   soundEnabled={soundEnabled}
                   unreadCount={unreadNotificationsCount}
                   pendingFriendRequestsCount={pendingFriendRequestsCount}
+                  followedHandles={followedHandles}
+                  liveHostUid={liveBroadcast.hostUid}
                   liveHostHandle={liveBroadcast.hostHandle}
                   liveHostInitials={liveBroadcast.hostInitials}
+                  liveHostVerified={Boolean(
+                    liveBroadcast.hostVerified ||
+                      isOfficialVybeAccount({ uid: liveBroadcast.hostUid })
+                  )}
                   liveTitle={liveBroadcast.title}
                   liveCategory={liveBroadcast.category}
                   liveAllowGifts={liveBroadcast.allowGifts}
@@ -6878,6 +8616,8 @@ export default function App() {
                   onRegisterView={handleRegisterView}
                   onSwitchFeedMode={setFeedMode}
                   onActivePostChange={setActivePostId}
+                  onActivePostPausedChange={setFeedActivePostPaused}
+                  externalPaused={createModalOpen || globalSearchOpen}
                   onToggleSound={() => setSoundEnabled((s) => !s)}
                   onToggleLike={handleToggleLike}
                   onDoubleTapLike={handleDoubleTapLike}
@@ -6906,13 +8646,16 @@ export default function App() {
                   loadingMoreForYou={loadingMoreForYou}
                   onLoadMoreForYou={() => void handleLoadMoreForYou()}
                   onHashtagClick={handleHashtagClick}
-                  onOpenDiscover={() => setGlobalSearchOpen((s) => !s)}
+                  onOpenDiscover={() => {
+                    setSearchInitialFilter('users');
+                    setGlobalSearchOpen(true);
+                  }}
                   onOpenFriends={() => setActiveSection('friends')}
                   onOpenNotifications={handleOpenSystemNotifications}
                   onOpenHub={() => setMobileHubOpen(true)}
                   onToggleLiveFollow={() => setLiveFollowed((f) => !f)}
                   onUploadPhoneMusic={(file) => {
-                    void handleUploadPhoneMusic(file);
+                    void handleUploadPhoneMusic(file, undefined, true);
                   }}
                   onPromoteVideo={() => setActiveSection('creator')}
                   onOpenMusicDiscover={() => {
@@ -6962,12 +8705,14 @@ export default function App() {
               termsAccepted={Boolean(fbUser && user.ageVerified)}
               userUid={fbUser?.uid}
               availableCoins={fbUser ? wallet.purchasedCoins + (wallet.bonusCoins ?? 0) : 0}
+              economyConfig={economyConfig}
               premiumState={premiumState}
               initialSearchQuery={discoverQuery}
               followedHandles={followedHandles}
               blockedHandles={blockedHandles}
               hiddenHandles={hiddenCreatorHandles}
               getAuthToken={getAuthToken}
+              onWalletSync={(w) => setWallet(w)}
               onConsumeDiscoverBoost={handleConsumeDiscoverBoost}
               onOpenPremium={() => setActiveSection('premium')}
               onSpendDiscoverCoins={handleSpendDiscoverCoins}
@@ -7008,6 +8753,8 @@ export default function App() {
           {activeSection === 'friends' && (
             <FriendsView
               user={user}
+              userPhoneNumber={fbUser?.phoneNumber ?? undefined}
+              followedHandles={followedHandles}
               premiumState={premiumState}
               getAuthToken={getAuthToken}
               onUpdatePremiumPreferences={(patch) =>
@@ -7016,32 +8763,11 @@ export default function App() {
               onOpenPremium={() => setActiveSection('premium')}
               onShowToast={showToast}
               onPendingRequestsChange={setPendingFriendRequestsCount}
+              onToggleFollowHandle={(handle) => handleToggleFollowByHandle(handle)}
+              onOpenCreatorProfileByHandle={openCreatorProfileByHandle}
               onReportUser={(handle) => setReportTarget({ type: 'user', id: handle })}
               onOpenChatWithUser={(target) => {
-                const cleanHandle = target.handle.startsWith('@')
-                  ? target.handle
-                  : `@${target.handle}`;
-                setThreads((prev) => {
-                  const exists = prev.some(
-                    (t) => t.handle.toLowerCase() === cleanHandle.toLowerCase()
-                  );
-                  if (exists) return prev;
-                  return [
-                    {
-                      id: `dm-${cleanHandle.replace(/[^a-zA-Z0-9]/g, '').toLowerCase()}`,
-                      handle: cleanHandle,
-                      name: target.name || cleanHandle.replace(/^@/, ''),
-                      initials: getInitials(target.name || cleanHandle.replace(/^@/, '') || 'VC'),
-                      needsWave: true,
-                      preview: `Say hi to ${cleanHandle}`,
-                      time: 'Just now',
-                      unread: false,
-                      messages: [],
-                    },
-                    ...prev,
-                  ];
-                });
-                handleOpenChatInbox();
+                void openOrCreateDirectThread(target);
               }}
             />
           )}
@@ -7155,14 +8881,19 @@ export default function App() {
               notifications={visibleNotifications}
               threads={threads}
               giftsVisible={economyConfig.giftsVisible}
+              wallet={wallet}
+              economyConfig={economyConfig}
               premiumState={premiumState}
               getAuthToken={getAuthToken}
+              onWalletSync={(w) => setWallet(w)}
+              onOpenWallet={() => setActiveSection('wallet')}
               onShowToast={showToast}
               onOpenPremium={() => setActiveSection('premium')}
               onNavigateSection={setActiveSection}
               onMarkAllRead={handleMarkAllRead}
               onSendDirectMessage={handleSendDirectMessage}
               onMarkThreadRead={handleMarkThreadRead}
+              onActiveThreadChange={setActiveInboxThreadId}
               onBlockThread={(threadId) => {
                 setThreads((prev) => prev.filter((t) => t.id !== threadId));
                 showToast('Conversation blocked and removed', '🛡️');
@@ -7177,6 +8908,23 @@ export default function App() {
               }}
               onOpenMatch={() => setActiveSection('match')}
               requestedDrawerMode={inboxDrawerRequest}
+              requestedThreadTarget={pendingInboxThread}
+              onSendGiftToUser={(recipient) => {
+                if (!economyConfig.giftsVisible) return;
+                const matchedThreadId =
+                  threadsRef.current.find(
+                    (t) =>
+                      normalizeHandleValue(t.handle) ===
+                      normalizeHandleValue(recipient.handle)
+                  )?.id ||
+                  `dm-${recipient.handle.replace(/[^a-zA-Z0-9]/g, '').toLowerCase()}`;
+                setGiftTarget({
+                  handle: recipient.handle,
+                  isLive: false,
+                  contextType: 'chat',
+                  contextId: matchedThreadId,
+                });
+              }}
               systemPermission={systemNotifPermission}
               onSyncSystemNotifications={() => void syncSystemNotifications(true)}
             />
@@ -7218,7 +8966,10 @@ export default function App() {
               onOpenWatchHistory={handleOpenWatchHistoryModal}
               watchHistoryCount={watchHistoryTotal}
               onOpenHub={() => setMobileHubOpen(true)}
-              onOpenSearch={() => setGlobalSearchOpen((s) => !s)}
+              onOpenSearch={() => {
+                setSearchInitialFilter('all');
+                setGlobalSearchOpen((s) => !s);
+              }}
               onJumpToPost={(postId) => {
                 setActivePostId(postId);
                 setActiveSection('home');
@@ -7239,36 +8990,29 @@ export default function App() {
               onBack={handleCloseCreatorProfile}
               onToggleFollowHandle={(handle) => handleToggleFollowByHandle(handle)}
               onMessageCreator={(target) => {
-                const cleanHandle = target.handle.startsWith('@')
-                  ? target.handle
-                  : `@${target.handle}`;
-                setThreads((prev) => {
-                  const exists = prev.some(
-                    (t) => t.handle.toLowerCase() === cleanHandle.toLowerCase()
-                  );
-                  if (exists) return prev;
-                  return [
-                    {
-                      id: `dm-${cleanHandle.replace(/[^a-zA-Z0-9]/g, '').toLowerCase()}`,
-                      handle: cleanHandle,
-                      name: target.name || cleanHandle.replace(/^@/, ''),
-                      initials: getInitials(
-                        target.name || cleanHandle.replace(/^@/, '') || 'VC'
-                      ),
-                      avatarUrl: target.avatarUrl,
-                      needsWave: true,
-                      preview: `Say hi to ${cleanHandle}`,
-                      time: 'Just now',
-                      unread: false,
-                      messages: [],
-                    },
-                    ...prev,
-                  ];
+                const resolvedUid = isLikelyFirebaseUid(target.uid)
+                  ? target.uid
+                  : viewedCreator?.uid;
+                void openOrCreateDirectThread({
+                  uid: resolvedUid,
+                  handle: target.handle,
+                  name: target.name,
+                  avatarUrl: target.avatarUrl || viewedCreator?.avatarUrl,
+                  verified: Boolean(target.verified || viewedCreator?.verified),
+                  isOfficialAccount: Boolean(
+                    resolvedUid && isOfficialVybeAccount({ uid: resolvedUid })
+                  ),
                 });
-                handleOpenChatInbox();
               }}
               onSendGift={(handle) => {
-                if (economyConfig.giftsVisible) setGiftTarget({ handle, isLive: false });
+                if (economyConfig.giftsVisible) {
+                  setGiftTarget({
+                    handle,
+                    isLive: false,
+                    contextType: 'profile',
+                    contextId: viewedCreator.uid || handle,
+                  });
+                }
               }}
               onReportCreator={(handle) => setReportTarget({ type: 'user', id: handle })}
               onHideCreator={(handle, name) => {
@@ -7297,6 +9041,9 @@ export default function App() {
               earningsDashboard={earningsDashboard}
               paymentTransactions={paymentTransactions}
               walletTransactions={walletTransactions}
+              walletLedger={walletLedger}
+              vipLimitRequests={vipLimitRequests}
+              vipDepositLimitUsd={vipDepositLimitUsd}
               transactions={transactions}
               withdrawals={withdrawals}
               receivedGifts={receivedGifts}
@@ -7312,6 +9059,26 @@ export default function App() {
               getAuthToken={getAuthToken}
               onRetryPaymentVerification={(ref) => void handleRetryPaymentVerification(ref)}
               onDismissPaymentBanner={() => setPaymentStatusBanner(null)}
+              onRequestVipLimit={async (requestedMaxUsd, reason) => {
+                if (!fbUser) return { ok: false, error: 'Sign in required.' };
+                try {
+                  const token = await fbUser.getIdToken();
+                  const res = await fetch('/api/wallet/vip-limit-request', {
+                    method: 'POST',
+                    headers: {
+                      'Content-Type': 'application/json',
+                      Authorization: `Bearer ${token}`,
+                    },
+                    body: JSON.stringify({ requestedMaxUsd, reason }),
+                  });
+                  const d = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+                  if (!res.ok) return { ok: false, error: d.error || 'Request failed.' };
+                  await refreshServerWallet(fbUser);
+                  return { ok: true };
+                } catch {
+                  return { ok: false, error: 'Network error submitting request.' };
+                }
+              }}
               onBack={() => setActiveSection(lastNonWalletSectionRef.current || 'home')}
               onStartCheckout={(pkgId, kind, provider, opts) =>
                 void handleStartCheckout(pkgId, kind, provider, opts)
@@ -7425,6 +9192,67 @@ export default function App() {
               onResetRecommendations={() => void handleResetRecommendations()}
               watchHistoryPaused={discoveryPrefs.watchHistoryPaused}
               blockedAccountsCount={blockedHandles.length + hiddenCreatorHandles.length}
+              onExportPrivacyData={async () => {
+                if (!fbUser) return;
+                try {
+                  const token = await fbUser.getIdToken();
+                  const res = await fetch('/api/account/privacy-export', {
+                    headers: { Authorization: `Bearer ${token}` },
+                  });
+                  if (!res.ok) throw new Error('Unable to export privacy archive.');
+                  const payload = await res.json();
+                  const blob = new Blob([JSON.stringify(payload.exportData, null, 2)], {
+                    type: 'application/json',
+                  });
+                  const url = URL.createObjectURL(blob);
+                  const a = document.createElement('a');
+                  a.href = url;
+                  a.download = `vybe-privacy-export-${Date.now()}.json`;
+                  document.body.appendChild(a);
+                  a.click();
+                  a.remove();
+                  URL.revokeObjectURL(url);
+                  showToast('Account privacy data exported', '📦');
+                } catch (err) {
+                  showToast(err instanceof Error ? err.message : 'Export failed.', '⚠️');
+                }
+              }}
+              onDeleteAccount={async () => {
+                if (!fbUser) return;
+                try {
+                  let proof: string | null = null;
+                  if (biometricStatus.enabled) {
+                    proof = await requestBiometricProof(
+                      'manage',
+                      'Confirm Account Deletion',
+                      'Verify your passkey, PIN, or 2FA before deleting your account.'
+                    );
+                    if (!proof) return;
+                  }
+                  const token = await fbUser.getIdToken();
+                  const res = await fetch('/api/account', {
+                    method: 'DELETE',
+                    headers: {
+                      Authorization: `Bearer ${token}`,
+                      ...(proof ? { 'X-Biometric-Proof': proof } : {}),
+                    },
+                  });
+                  const data = (await res.json()) as { error?: string };
+                  if (!res.ok) throw new Error(data.error || 'Account deletion failed.');
+                  authSyncSeqRef.current += 1;
+                  unsubWalletRef.current?.();
+                  unsubWalletRef.current = null;
+                  try {
+                    await deleteUser(fbUser);
+                  } catch {
+                    // Server account already deleted/anonymized; proceed to sign out client
+                  }
+                  await handleSignOut();
+                  showToast('Account & personal data permanently deleted.', '🗑️');
+                } catch (err) {
+                  showToast(err instanceof Error ? err.message : 'Deletion failed.', '⚠️');
+                }
+              }}
               onOpenAuth={() => setAuthModalOpen(true)}
               onSignOut={() => void handleSignOut()}
             />
@@ -7475,7 +9303,7 @@ export default function App() {
         {/* Compact 5-Destination Mobile Bottom Navigation Bar */}
         <nav
           aria-label="Mobile navigation"
-          className="lg:hidden relative z-40 h-[58px] bg-[#10101B]/95 backdrop-blur-xl border-t border-white/8 px-1 sm:px-2 grid grid-cols-5 items-center shrink-0"
+          className="lg:hidden relative z-40 min-h-[58px] pt-1 pb-[max(4px,env(safe-area-inset-bottom))] bg-[#10101B]/95 backdrop-blur-xl border-t border-white/8 px-1 sm:px-2 grid grid-cols-5 items-center shrink-0"
         >
           <button
             type="button"
@@ -7521,7 +9349,7 @@ export default function App() {
 
           <button
             type="button"
-            onClick={handleOpenChatInbox}
+            onClick={() => handleOpenChatInbox()}
             className={`relative flex flex-col items-center justify-center gap-0.5 min-w-0 w-full min-h-[44px] transition cursor-pointer ${
               activeSection === 'inbox'
                 ? 'text-vybeCyan'
@@ -7595,8 +9423,12 @@ export default function App() {
               giftTarget.handle,
               giftId,
               giftTarget.isLive,
-              false,
-              options
+              true,
+              {
+                ...options,
+                contextType: giftTarget.contextType,
+                contextId: giftTarget.contextId,
+              }
             );
           }
         }}
@@ -7668,6 +9500,8 @@ export default function App() {
                     {
                       quantity: confirmGiftPending.quantity,
                       fundingSource: confirmGiftPending.fundingSource,
+                      contextType: confirmGiftPending.contextType,
+                      contextId: confirmGiftPending.contextId,
                     }
                   )
                 }
@@ -7723,7 +9557,9 @@ export default function App() {
           void executeSendGift(handle, giftId, isLive)
         }
         onOpenTopUp={() => setTopUpOpen(true)}
-        onUploadPhoneMusic={handleUploadPhoneMusic}
+        onUploadPhoneMusic={(file, onResolved) =>
+          handleUploadPhoneMusic(file, onResolved, false)
+        }
         customSounds={customSounds}
         preselectedSound={preselectedStudioSound}
         storedSounds={storedSounds}
@@ -7749,10 +9585,18 @@ export default function App() {
         onGoLiveStart={(title, cat, allowGifts) => {
           const streamId = `live_${Date.now()}`;
           const hostInitials = getInitials(user.name);
+          const isHostOfficial = isOfficialVybeAccount({
+            uid: user.uid,
+            email: fbUser?.email,
+            emailVerified: fbUser?.emailVerified,
+          });
           setLiveBroadcast({
             id: streamId,
+            hostUid: user.uid,
             hostHandle: user.handle,
             hostInitials,
+            hostVerified: Boolean(user.verified || isHostOfficial),
+            isOfficialAccount: isHostOfficial,
             title,
             category: cat,
             allowGifts,
@@ -7763,7 +9607,10 @@ export default function App() {
             ...prev.slice(-25),
             {
               id: `live-start-${Date.now()}`,
+              uid: user.uid,
               user: user.handle,
+              verified: Boolean(user.verified || isHostOfficial),
+              isOfficialAccount: isHostOfficial,
               text: `started a LIVE ${cat} stream: ${title}`,
             },
           ]);
@@ -7822,7 +9669,7 @@ export default function App() {
           setCreatePrefillTag('');
           setPreselectedStudioSound(null);
         }}
-        onPublish={(payload) => void handlePublishVybe(payload)}
+        onPublish={(payload) => handlePublishVybe(payload)}
       />
 
       <EditProfileModal
@@ -7834,6 +9681,17 @@ export default function App() {
           const nextHandle = payload.handle.startsWith('@')
             ? payload.handle
             : `@${payload.handle}`;
+          const isCurrentOfficial = isOfficialVybeAccount({
+            uid: fbUser?.uid || user.uid,
+            email: fbUser?.email,
+            emailVerified: fbUser?.emailVerified,
+          });
+          if (isReservedOfficialHandle(nextHandle) && !isCurrentOfficial) {
+            return {
+              ok: false,
+              error: 'That username is reserved for the official Vybe Connect account.',
+            };
+          }
           let nextAvatarUrl = user.avatarUrl;
           let nextCoverUrl = payload.coverRemoved ? undefined : user.coverUrl;
           if (payload.avatarFile) {
@@ -7887,7 +9745,7 @@ export default function App() {
             });
             try {
               const token = await fbUser.getIdToken();
-              await fetch('/api/economy/profile-sync', {
+              const syncRes = await fetch('/api/economy/profile-sync', {
                 method: 'POST',
                 headers: {
                   'Content-Type': 'application/json',
@@ -7895,12 +9753,28 @@ export default function App() {
                 },
                 body: JSON.stringify({
                   handle: nextHandle,
+                  explicitUsernameUpdate: nextHandle.toLowerCase() !== user.handle.toLowerCase(),
                   displayName: nextName,
                   bio: payload.bio,
                   interests: payload.interests,
                   avatarUrl: nextAvatarUrl,
                 }),
               });
+              if (syncRes.ok) {
+                const syncData = (await syncRes.json()) as {
+                  account?: { verified?: boolean; handle?: string };
+                };
+                if (syncData.account) {
+                  setUser((prev) => ({
+                    ...prev,
+                    handle: syncData.account?.handle || prev.handle,
+                    verified:
+                      typeof syncData.account?.verified === 'boolean'
+                        ? syncData.account.verified
+                        : prev.verified,
+                  }));
+                }
+              }
             } catch {
               // Non-blocking backend profile metadata sync
             }
@@ -7989,6 +9863,8 @@ export default function App() {
       <GlobalSearchBar
         open={globalSearchOpen}
         query={discoverQuery}
+        initialFilter={searchInitialFilter}
+        currentUserUid={fbUser?.uid ?? null}
         onQueryChange={setDiscoverQuery}
         onClose={() => setGlobalSearchOpen(false)}
         posts={visibleFeedPosts}
@@ -7996,13 +9872,19 @@ export default function App() {
         candidates={visibleMatchCandidates}
         storedSounds={storedSounds}
         blockedHandles={blockedHandles}
+        followedHandles={followedHandles}
+        getAuthToken={getAuthToken}
         onRecordSearchQuery={handleRecordSearchQuery}
         onSelectMusic={(musicQuery) => {
           setDiscoverQuery(musicQuery);
           setActiveSection('sounds');
         }}
-        onSelectUser={(handle) => {
-          openCreatorProfileByHandle(handle);
+        onSelectUser={(handle, userMeta) => {
+          openCreatorProfileByHandle(handle, userMeta);
+        }}
+        onToggleFollowHandle={(handle) => handleToggleFollowByHandle(handle)}
+        onOpenChatWithUser={(target) => {
+          void openOrCreateDirectThread(target);
         }}
         onSelectHashtag={(tag) => {
           setDiscoverQuery(tag);

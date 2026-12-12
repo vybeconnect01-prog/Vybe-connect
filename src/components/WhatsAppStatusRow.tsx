@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { VerifiedBadge } from './VerifiedBadge';
 
 const TWENTY_FOUR_HOURS = 24 * 60 * 60 * 1000;
 
@@ -17,6 +18,8 @@ export interface StatusCreator {
   name: string;
   handle?: string;
   avatar: string;
+  verified?: boolean;
+  isOfficialAccount?: boolean;
   slides: StatusSlide[];
 }
 
@@ -374,8 +377,11 @@ export function WhatsAppStatusRow({
                 />
                 {hasAudio && <WaveformBadge />}
               </div>
-              <span className="mt-1.5 text-xs text-gray-200 max-w-[72px] truncate">
-                {creator.name}
+              <span className="mt-1.5 inline-flex items-center justify-center gap-0.5 text-xs text-gray-200 max-w-[78px]">
+                <span className="truncate">{creator.name}</span>
+                {creator.verified && (
+                  <VerifiedBadge size="xs" isOfficial={Boolean(creator.isOfficialAccount)} />
+                )}
               </span>
             </button>
           );
@@ -415,7 +421,18 @@ export function WhatsAppStatusRow({
             </div>
 
             <div className="flex items-center justify-between text-white">
-              <span className="font-semibold text-sm">{currentViewerGroup.name}</span>
+              <span className="inline-flex items-center gap-1 font-semibold text-sm min-w-0">
+                <span className="truncate">{currentViewerGroup.name}</span>
+                {'verified' in currentViewerGroup && currentViewerGroup.verified && (
+                  <VerifiedBadge
+                    size="xs"
+                    isOfficial={Boolean(
+                      'isOfficialAccount' in currentViewerGroup &&
+                        currentViewerGroup.isOfficialAccount
+                    )}
+                  />
+                )}
+              </span>
               <button
                 type="button"
                 onClick={(e) => {

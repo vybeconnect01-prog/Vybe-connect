@@ -2,10 +2,12 @@ import React from 'react';
 import {
   AppSection,
   CommunityItem,
+  EconomyConfig,
   MatchCandidate,
   UserProfile,
   UserSubscriptionState,
   VybePost,
+  WalletState,
 } from '../types/vybe';
 import { DiscoverVideoLounge } from './DiscoverVideoLounge';
 import { RecommendationsView } from './RecommendationsView';
@@ -24,8 +26,14 @@ interface DiscoverViewProps {
   termsAccepted?: boolean;
   userUid?: string;
   availableCoins?: number;
+  economyConfig?: EconomyConfig;
   premiumState?: UserSubscriptionState | null;
+  initialSearchQuery?: string;
+  followedHandles?: string[];
+  blockedHandles?: string[];
+  hiddenHandles?: string[];
   getAuthToken?: () => Promise<string | null>;
+  onWalletSync?: (wallet: WalletState) => void;
   onConsumeDiscoverBoost?: (opts: {
     sessionId?: string;
     targetFilter?: string;
@@ -48,11 +56,18 @@ interface DiscoverViewProps {
   onOpenNotifications?: () => void;
   onJumpToPost: (postId: string) => void;
   onToggleFollowPost: (postId: string) => void;
+  onToggleFollowByHandle?: (handle: string) => void;
   onToggleJoinCommunity: (communityId: string) => void;
   onOpenCommunity: (communityId: string) => void;
   onJoinChallenge: (tag: string) => void;
   onTuneInterests: () => void;
   onSearchCreator: (handle: string) => void;
+  onNotInterestedPost?: (post: VybePost) => void;
+  onHideCreatorHandle?: (handle: string, name?: string) => void;
+  onBlockHandle?: (handle: string, name?: string) => void;
+  onOpenWatchHistory?: () => void;
+  onOpenDiscoveryPreferences?: () => void;
+  onRecordSearchQuery?: (query: string) => void;
 }
 
 export function DiscoverView({
@@ -69,8 +84,14 @@ export function DiscoverView({
   termsAccepted = false,
   userUid,
   availableCoins = 0,
+  economyConfig,
   premiumState = null,
+  initialSearchQuery = '',
+  followedHandles = [],
+  blockedHandles = [],
+  hiddenHandles = [],
   getAuthToken,
+  onWalletSync,
   onConsumeDiscoverBoost,
   onOpenPremium,
   onSpendDiscoverCoins,
@@ -81,11 +102,18 @@ export function DiscoverView({
   onOpenNotifications,
   onJumpToPost,
   onToggleFollowPost,
+  onToggleFollowByHandle,
   onToggleJoinCommunity,
   onOpenCommunity,
   onJoinChallenge,
   onTuneInterests,
   onSearchCreator,
+  onNotInterestedPost,
+  onHideCreatorHandle,
+  onBlockHandle,
+  onOpenWatchHistory,
+  onOpenDiscoveryPreferences,
+  onRecordSearchQuery,
 }: DiscoverViewProps) {
   return (
     <section
@@ -101,14 +129,26 @@ export function DiscoverView({
           matchCandidates={matchCandidates}
           communities={communities}
           giftsVisible={giftsVisible}
+          initialSearchQuery={initialSearchQuery}
+          followedHandles={followedHandles}
+          blockedHandles={blockedHandles}
+          hiddenHandles={hiddenHandles}
+          getAuthToken={getAuthToken}
           onJumpToPost={onJumpToPost}
           onToggleFollowPost={onToggleFollowPost}
+          onToggleFollowByHandle={onToggleFollowByHandle}
           onMatchConnect={onMatchConnect}
           onToggleJoinCommunity={onToggleJoinCommunity}
           onOpenCommunity={onOpenCommunity}
           onJoinChallenge={onJoinChallenge}
           onTuneInterests={onTuneInterests}
           onSearchCreator={onSearchCreator}
+          onNotInterestedPost={onNotInterestedPost}
+          onHideCreatorHandle={onHideCreatorHandle}
+          onBlockHandle={onBlockHandle}
+          onOpenWatchHistory={onOpenWatchHistory}
+          onOpenDiscoveryPreferences={onOpenDiscoveryPreferences}
+          onRecordSearchQuery={onRecordSearchQuery}
         />
       ) : (
         <DiscoverVideoLounge
@@ -122,8 +162,10 @@ export function DiscoverView({
           termsAccepted={termsAccepted}
           userUid={userUid}
           availableCoins={availableCoins}
+          economyConfig={economyConfig}
           premiumState={premiumState}
           getAuthToken={getAuthToken}
+          onWalletSync={onWalletSync}
           onConsumeDiscoverBoost={onConsumeDiscoverBoost}
           onOpenPremium={onOpenPremium}
           onSpendDiscoverCoins={onSpendDiscoverCoins}

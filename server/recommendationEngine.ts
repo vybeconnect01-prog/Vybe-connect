@@ -1371,7 +1371,11 @@ export function getDiscoverCreators(params: {
       viewsCount: existing?.viewsCount ?? 0,
       postsCount: existing?.postsCount ?? 0,
       tracksCount: existing?.tracksCount ?? 0,
-      verified: Boolean(asBool(row.verified) || existing?.verified),
+      verified: Boolean(
+        asBool(row.verified) ||
+          asStr(row.uid) === 'official-vybeconnect01' ||
+          (existing?.uid && existing.uid === asStr(row.uid) && existing.verified)
+      ),
       isNewCreator: Boolean(existing?.isNewCreator || (createdAt && createdAt >= thirtyDaysAgoIso)),
       isMusicCreator: Boolean(existing?.isMusicCreator),
       createdAt,

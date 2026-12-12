@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   Bell,
   Camera,
+  Check,
   CheckCheck,
   ChevronDown,
   ChevronRight,
@@ -12,8 +13,10 @@ import {
   Film,
   Flag,
   FolderOpen,
+  Gift,
   Image as ImageIcon,
   Loader2,
+  Lock,
   Mic,
   MicOff,
   Pause,
@@ -33,14 +36,23 @@ import {
   Volume2,
   X,
   Zap,
+  Coins,
+  Crown,
+  Sparkles,
 } from 'lucide-react';
+import { VerifiedBadge } from './VerifiedBadge';
+import { isOfficialVybeAccount } from '../utils/verification';
+import { DEFAULT_ECONOMY_CONFIG, formatVc, vcToUsd } from '../data/giftCatalogue';
 import {
   AppSection,
+  CallMode,
   DirectMessageItem,
   DirectMessageThread,
+  EconomyConfig,
   InboxNotification,
   UserProfile,
   UserSubscriptionState,
+  WalletState,
 } from '../types/vybe';
 import { getInitials } from '../utils/formatters';
 import { CREATOR_MEDIA } from '../assets/creatorMedia';
@@ -49,6 +61,14 @@ import {
   formatFileSize,
   uploadMediaWithFallback,
 } from '../lib/mediaUpload';
+import {
+  computeSharedSafetyNumber,
+  decryptDmBinaryAttachment,
+  E2EE_VERSION,
+  encryptDmBinaryAttachment,
+  fetchPeerE2eeKey,
+  PeerE2eeKeyBundle,
+} from '../lib/e2ee';
 import { VybePremiumBadge } from './VybePremiumBadge';
 import { StatusCreator, WhatsAppStatusRow } from './WhatsAppStatusRow';
 
@@ -59,6 +79,10 @@ export interface ChatMessageAttachmentMeta {
   fileSize?: number;
   durationSec?: number;
   clientRequestId?: string;
+  e2eeVersion?: string;
+  e2eeSenderPubJwk?: string;
+  e2eeIv?: string;
+  e2eeMac?: string;
 }
 
 interface PendingChatAttachment {
@@ -83,6 +107,7 @@ function getSafeMediaHref(url?: string): string | null {
   const trimmed = url.trim();
   if (
     trimmed.startsWith('/uploads/') ||
+    trimmed.startsWith('/api/media/private/') ||
     trimmed.startsWith('https://') ||
     trimmed.startsWith('blob:') ||
     trimmed.startsWith('data:image/') ||
@@ -92,6 +117,227 @@ function getSafeMediaHref(url?: string): string | null {
     return trimmed;
   }
   return null;
+}
+
+function useResolvedPrivateMedia(params: {
+  mediaUrl?: string;
+  uid?: string | null;
+  isMe: boolean;
+  e2eeSenderPubJwk?: string;
+  peerPublicKeyJwk?: string;
+  getAuthToken?: () => Promise<string | null>;
+}): { resolvedUrl: string | null; loading: boolean; error: boolean } {
+  const { mediaUrl, uid, isMe, e2eeSenderPubJwk, peerPublicKeyJwk, getAuthToken } = params;
+  const safeHref = getSafeMediaHref(mediaUrl);
+  const isPrivateApi = Boolean(safeHref && safeHref.startsWith('/api/media/private/'));
+  const [objectUrl, setObjectUrl] = useState<string | null>(null);
+  const [loading, setLoading] = useState<boolean>(isPrivateApi);
+  const [error, setError] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (!isPrivateApi || !safeHref) {
+      setObjectUrl(null);
+      setLoading(false);
+      setError(false);
+      return;
+    }
+    let active = true;
+    let createdUrl: string | null = null;
+    setLoading(true);
+    setError(false);
+
+    void (async () => {
+      try {
+        const token = getAuthToken ? await getAuthToken() : null;
+        if (!token) throw new Error('Auth required');
+        const res = await fetch(safeHref, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!res.ok) throw new Error('Access denied');
+        const isE2ee = res.headers.get('x-e2ee-encrypted') === '1';
+        const rawBuf = await res.arrayBuffer();
+        let finalBlob: Blob;
+        if (isE2ee && uid) {
+          const dec = await decryptDmBinaryAttachment({
+            myUid: uid,
+            encryptedBytes: rawBuf,
+            isMe,
+            e2eeSenderPubJwk,
+            peerPublicKeyJwk,
+          });
+          finalBlob = new Blob([dec.bytes as unknown as BlobPart], { type: dec.mimeType });
+        } else {
+          finalBlob = new Blob([rawBuf], {
+            type: res.headers.get('content-type') || 'application/octet-stream',
+          });
+        }
+        createdUrl = URL.createObjectURL(finalBlob);
+        if (active) {
+          setObjectUrl(createdUrl);
+          setLoading(false);
+        } else {
+          URL.revokeObjectURL(createdUrl);
+        }
+      } catch {
+        if (active) {
+          setError(true);
+          setLoading(false);
+        }
+      }
+    })();
+
+    return () => {
+      active = false;
+      if (createdUrl) URL.revokeObjectURL(createdUrl);
+    };
+  }, [isPrivateApi, safeHref, uid, isMe, e2eeSenderPubJwk, peerPublicKeyJwk, getAuthToken]);
+
+  return {
+    resolvedUrl: isPrivateApi ? objectUrl : safeHref,
+    loading,
+    error,
+  };
+}
+
+function ResolvedMediaContent({
+  msg,
+  uid,
+  peerPublicKeyJwk,
+  getAuthToken,
+  onOpenImage,
+}: {
+  msg: DirectMessageItem;
+  uid?: string | null;
+  peerPublicKeyJwk?: string;
+  getAuthToken?: () => Promise<string | null>;
+  onOpenImage: (info: { url: string; caption?: string }) => void;
+}) {
+  const { resolvedUrl, loading, error } = useResolvedPrivateMedia({
+    mediaUrl: msg.mediaUrl,
+    uid,
+    isMe: msg.isMe,
+    e2eeSenderPubJwk: msg.e2eeSenderPubJwk,
+    peerPublicKeyJwk,
+    getAuthToken,
+  });
+
+  if (msg.messageType === 'voice') {
+    if (loading) {
+      return (
+        <div className="flex items-center gap-2 text-xs opacity-80">
+          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+          <span>Decrypting voice note...</span>
+        </div>
+      );
+    }
+    return (
+      <VoiceMessagePlayer
+        mediaUrl={resolvedUrl || undefined}
+        durationSec={msg.durationSec}
+        fallbackText={error ? 'Encrypted voice note (key unavailable)' : msg.text}
+        isMe={msg.isMe}
+      />
+    );
+  }
+
+  if (loading) {
+    return (
+      <div className="flex items-center gap-2 text-xs opacity-80 py-1">
+        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+        <span>Decrypting media...</span>
+      </div>
+    );
+  }
+
+  if (error || !resolvedUrl) {
+    return (
+      <div className="text-xs opacity-80">
+        {error ? '[Encrypted attachment — peer key changed]' : msg.fileName || msg.text}
+      </div>
+    );
+  }
+
+  if (msg.messageType === 'image') {
+    return (
+      <div className="space-y-1.5">
+        <button
+          type="button"
+          onClick={() =>
+            onOpenImage({
+              url: resolvedUrl,
+              caption: msg.text && msg.text !== '[image]' ? msg.text : undefined,
+            })
+          }
+          aria-label="View full image"
+          className="block rounded-xl overflow-hidden bg-black/30 cursor-pointer hover:opacity-95 transition"
+        >
+          <img
+            src={resolvedUrl}
+            alt={msg.fileName || 'Shared photo'}
+            loading="lazy"
+            className="max-h-64 w-full object-cover rounded-xl"
+          />
+        </button>
+        {msg.text && msg.text !== '[image]' && (
+          <p className="text-xs leading-snug">{msg.text}</p>
+        )}
+      </div>
+    );
+  }
+
+  if (msg.messageType === 'video') {
+    return (
+      <div className="space-y-1.5">
+        <video
+          src={resolvedUrl}
+          controls
+          playsInline
+          preload="metadata"
+          className="rounded-xl max-h-64 w-full bg-black"
+        />
+        {msg.text && msg.text !== '[video]' && (
+          <p className="text-xs leading-snug">{msg.text}</p>
+        )}
+      </div>
+    );
+  }
+
+  const extBadge = (msg.fileName || msg.text || '')
+    .split('.')
+    .pop()
+    ?.toUpperCase()
+    .slice(0, 6);
+
+  return (
+    <div className="space-y-1.5">
+      <a
+        href={resolvedUrl}
+        target="_blank"
+        rel="noopener noreferrer"
+        download={msg.fileName || 'attachment'}
+        className={`flex items-center gap-2.5 p-2 rounded-xl transition ${
+          msg.isMe
+            ? 'bg-black/25 hover:bg-black/35 text-white'
+            : 'bg-surface hover:bg-white/10 text-zinc-100'
+        }`}
+      >
+        <div className="w-9 h-9 rounded-lg bg-vybePink/20 text-vybePink flex items-center justify-center shrink-0">
+          <FileText className="w-4 h-4" />
+        </div>
+        <div className="min-w-0 flex-1">
+          <div className="text-xs font-bold truncate">{msg.fileName || msg.text}</div>
+          <div className="text-[10px] opacity-80 flex items-center gap-1.5">
+            {extBadge && <span>{extBadge}</span>}
+            {msg.fileSize ? <span>· {formatFileSize(msg.fileSize)}</span> : null}
+          </div>
+        </div>
+        <Download className="w-4 h-4 shrink-0 opacity-80" />
+      </a>
+      {msg.text && msg.fileName && msg.text !== msg.fileName && (
+        <p className="text-xs leading-snug">{msg.text}</p>
+      )}
+    </div>
+  );
 }
 
 function formatDurationClock(sec?: number): string {
@@ -233,8 +479,12 @@ interface InboxViewProps {
   notifications: InboxNotification[];
   threads: DirectMessageThread[];
   giftsVisible?: boolean;
+  wallet?: WalletState;
+  economyConfig?: EconomyConfig;
   premiumState?: UserSubscriptionState | null;
   getAuthToken?: () => Promise<string | null>;
+  onWalletSync?: (wallet: WalletState) => void;
+  onOpenWallet?: () => void;
   onShowToast?: (message: string, icon?: string) => void;
   onOpenPremium?: () => void;
   onNavigateSection?: (section: AppSection) => void;
@@ -246,12 +496,15 @@ interface InboxViewProps {
     meta?: ChatMessageAttachmentMeta
   ) => void | Promise<void>;
   onMarkThreadRead: (threadId: string) => void;
+  onActiveThreadChange?: (threadId: string | null) => void;
   onBlockThread: (threadId: string) => void;
   onDeleteThread: (threadId: string) => void;
   onReportThread: (handle: string) => void;
   onOpenCreate: () => void;
   onOpenMatch: () => void;
   requestedDrawerMode?: { mode: 'none' | 'activity' | 'system'; seq: number };
+  requestedThreadTarget?: { threadId: string; seq: number } | null;
+  onSendGiftToUser?: (target: { handle: string; name?: string }) => void;
   systemPermission?: NotificationPermission | 'unsupported';
   onSyncSystemNotifications?: () => void;
 }
@@ -263,6 +516,7 @@ const INITIAL_STATUS_CREATORS: StatusCreator[] = [
     name: 'Zuri Decks',
     handle: '@zuri_decks',
     avatar: CREATOR_MEDIA.zuriRooftop,
+    verified: true,
     slides: [
       {
         id: 'slide-zuri-1',
@@ -280,6 +534,7 @@ const INITIAL_STATUS_CREATORS: StatusCreator[] = [
     name: 'DJ Kairo',
     handle: '@dj_kairo_nbo',
     avatar: CREATOR_MEDIA.nairobiSkyline,
+    verified: true,
     slides: [
       {
         id: 'slide-kairo-1',
@@ -297,6 +552,7 @@ const INITIAL_STATUS_CREATORS: StatusCreator[] = [
     name: 'Tobi Waves',
     handle: '@tobiwaves',
     avatar: CREATOR_MEDIA.tobiStudio,
+    verified: true,
     slides: [
       {
         id: 'slide-tobi-1',
@@ -333,40 +589,64 @@ export function InboxView({
   notifications,
   threads,
   giftsVisible = false,
+  wallet,
+  economyConfig = DEFAULT_ECONOMY_CONFIG,
   premiumState = null,
   getAuthToken,
+  onWalletSync,
+  onOpenWallet,
   onShowToast,
   onOpenPremium,
   onNavigateSection,
   onMarkAllRead,
   onSendDirectMessage,
   onMarkThreadRead,
+  onActiveThreadChange,
   onBlockThread,
   onDeleteThread,
   onReportThread,
   onOpenCreate,
   onOpenMatch,
   requestedDrawerMode,
+  requestedThreadTarget = null,
+  onSendGiftToUser,
   systemPermission = 'default',
   onSyncSystemNotifications,
 }: InboxViewProps) {
   const isPremiumActive = Boolean(premiumState?.entitlements?.isActive);
   const showPremiumBadge =
     isPremiumActive && premiumState?.preferences?.showBadge !== false;
-  const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
+  const [selectedThreadId, setSelectedThreadId] = useState<string | null>(
+    () => requestedThreadTarget?.threadId ?? null
+  );
   const [deleteTargetThread, setDeleteTargetThread] =
     useState<DirectMessageThread | null>(null);
   const longPressTimerRef = useRef<number | null>(null);
   const longPressTriggeredRef = useRef(false);
-  const [drawerMode, setDrawerMode] = useState<'none' | 'activity' | 'system'>(
-    requestedDrawerMode?.mode ?? 'none'
+  const [drawerMode, setDrawerMode] = useState<'none' | 'activity' | 'system'>(() =>
+    requestedThreadTarget?.threadId ? 'none' : requestedDrawerMode?.mode ?? 'none'
   );
 
   useEffect(() => {
     if (!requestedDrawerMode) return;
+    if (requestedThreadTarget?.threadId && requestedDrawerMode.mode === 'none') {
+      return;
+    }
     setSelectedThreadId(null);
     setDrawerMode(requestedDrawerMode.mode);
-  }, [requestedDrawerMode?.seq, requestedDrawerMode?.mode]);
+  }, [requestedDrawerMode?.seq, requestedDrawerMode?.mode, requestedThreadTarget?.threadId]);
+
+  useEffect(() => {
+    onActiveThreadChange?.(selectedThreadId);
+  }, [selectedThreadId, onActiveThreadChange]);
+
+  useEffect(() => {
+    if (!requestedThreadTarget?.threadId) return;
+    setDrawerMode('none');
+    setSelectedThreadId(requestedThreadTarget.threadId);
+    onMarkThreadRead(requestedThreadTarget.threadId);
+  }, [requestedThreadTarget?.seq, requestedThreadTarget?.threadId]);
+
   const [threadFilter, setThreadFilter] = useState<'all' | 'groups' | 'requests'>(
     'all'
   );
@@ -398,6 +678,16 @@ export function InboxView({
   const videoRecordInputRef = useRef<HTMLInputElement | null>(null);
   const documentPickerInputRef = useRef<HTMLInputElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const messageInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!selectedThreadId) return;
+    const timer = window.setTimeout(() => {
+      messageInputRef.current?.focus();
+      messagesEndRef.current?.scrollIntoView({ behavior: 'auto', block: 'end' });
+    }, 60);
+    return () => window.clearTimeout(timer);
+  }, [selectedThreadId]);
 
   // Voice Note Long-Press Recording & Preview State
   const [isRecordingVoice, setIsRecordingVoice] = useState(false);
@@ -422,8 +712,20 @@ export function InboxView({
   const draftAudioRef = useRef<HTMLAudioElement | null>(null);
 
   const [callMenuOpen, setCallMenuOpen] = useState(false);
+  const [pendingCallConsent, setPendingCallConsent] = useState<{
+    callType: Exclude<CallMode, 'discover_video'>;
+    label: string;
+    rateVcPerMin: number;
+    thread: DirectMessageThread;
+  } | null>(null);
+  const [callStarting, setCallStarting] = useState(false);
   const [activeCall, setActiveCall] = useState<{
     mode: 'audio' | 'video';
+    callType: Exclude<CallMode, 'discover_video'>;
+    label: string;
+    rateVcPerMin: number;
+    sessionId: string | null;
+    vcCharged: number;
     thread: DirectMessageThread;
     status: 'calling' | 'connected';
     durationSec: number;
@@ -434,6 +736,50 @@ export function InboxView({
   const [callHasVideoStream, setCallHasVideoStream] = useState(false);
   const callStreamRef = useRef<MediaStream | null>(null);
   const localCallVideoRef = useRef<HTMLVideoElement | null>(null);
+  const callSessionIdRef = useRef<string | null>(null);
+  const lastCallHeartbeatSecRef = useRef<number>(0);
+  const callHeartbeatInFlightRef = useRef<boolean>(false);
+
+  const availableBalanceVc = wallet
+    ? wallet.purchasedCoins + (wallet.bonusCoins ?? 0)
+    : 0;
+
+  const inboxCallTiers: {
+    callType: Exclude<CallMode, 'discover_video'>;
+    mode: 'audio' | 'video';
+    label: string;
+    subtitle: string;
+    rateVcPerMin: number;
+  }[] = [
+    {
+      callType: 'voice',
+      mode: 'audio',
+      label: 'Voice Call',
+      subtitle: 'Crystal audio · 70% creator share',
+      rateVcPerMin: economyConfig.voiceCallRateVcPerMin ?? 0.5,
+    },
+    {
+      callType: 'video_standard',
+      mode: 'video',
+      label: 'Standard Video',
+      subtitle: '720p HD 1-on-1 · 70% creator share',
+      rateVcPerMin: economyConfig.standardVideoRateVcPerMin ?? 2,
+    },
+    {
+      callType: 'video_premium',
+      mode: 'video',
+      label: 'Premium Video (HD)',
+      subtitle: '1080p Studio · 70% creator share',
+      rateVcPerMin: economyConfig.premiumVideoRateVcPerMin ?? 3,
+    },
+    {
+      callType: 'video_vip',
+      mode: 'video',
+      label: 'VIP Video (Ultra HD)',
+      subtitle: 'Priority 4K link · 70% creator share',
+      rateVcPerMin: economyConfig.vipVideoRateVcPerMin ?? 5,
+    },
+  ];
 
   const stopCallMedia = () => {
     if (callStreamRef.current) {
@@ -464,14 +810,27 @@ export function InboxView({
   }, []);
 
   useEffect(() => {
-    if (!activeCall) return;
+    if (!activeCall || activeCall.status !== 'calling') return;
+    const sid = activeCall.sessionId;
     const connectTimer = window.setTimeout(() => {
+      if (sid && getAuthToken) {
+        void getAuthToken().then(async (token) => {
+          if (!token) return;
+          await fetch(`/api/calls/${encodeURIComponent(sid)}/accept`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+          }).catch(() => {});
+        });
+      }
       setActiveCall((prev) =>
         prev ? { ...prev, status: 'connected' } : prev
       );
     }, 1600);
     return () => window.clearTimeout(connectTimer);
-  }, [activeCall?.thread.id, activeCall?.mode]);
+  }, [activeCall?.thread.id, activeCall?.callType, activeCall?.status, activeCall?.sessionId, getAuthToken]);
 
   useEffect(() => {
     if (!activeCall || activeCall.status !== 'connected') return;
@@ -485,6 +844,62 @@ export function InboxView({
     return () => window.clearInterval(interval);
   }, [activeCall?.status]);
 
+  // Progressive server-authoritative heartbeat billing every 5s when connected
+  useEffect(() => {
+    if (!activeCall || activeCall.status !== 'connected') return;
+    const sid = activeCall.sessionId;
+    if (!sid || !getAuthToken) return;
+    const elapsed = activeCall.durationSec;
+    if (elapsed <= 0 || elapsed - lastCallHeartbeatSecRef.current < 5 || callHeartbeatInFlightRef.current) {
+      return;
+    }
+    callHeartbeatInFlightRef.current = true;
+    void getAuthToken()
+      .then(async (token) => {
+        if (!token || callSessionIdRef.current !== sid) return;
+        const res = await fetch(`/api/calls/${encodeURIComponent(sid)}/heartbeat`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            elapsedSeconds: elapsed,
+            idempotencyKey: `${sid}_hb_${elapsed}`,
+          }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          insufficientBalance?: boolean;
+          session?: { totalChargedVc?: number };
+          wallet?: WalletState;
+          error?: string;
+        };
+        if (data.wallet && onWalletSync) {
+          onWalletSync(data.wallet);
+        }
+        lastCallHeartbeatSecRef.current = elapsed;
+        if (!res.ok || data.insufficientBalance) {
+          stopCallMedia();
+          callSessionIdRef.current = null;
+          setActiveCall(null);
+          onShowToast?.(
+            data.error || 'Call automatically ended at 0 VC balance.',
+            '🪙'
+          );
+          return;
+        }
+        if (typeof data.session?.totalChargedVc === 'number') {
+          setActiveCall((prev) =>
+            prev ? { ...prev, vcCharged: data.session!.totalChargedVc! } : prev
+          );
+        }
+      })
+      .finally(() => {
+        callHeartbeatInFlightRef.current = false;
+      });
+  }, [activeCall?.status, activeCall?.durationSec, activeCall?.sessionId, getAuthToken, onWalletSync, onShowToast]);
+
   useEffect(() => {
     if (
       activeCall?.mode === 'video' &&
@@ -496,16 +911,90 @@ export function InboxView({
     }
   }, [activeCall?.mode, callCameraOn, callHasVideoStream]);
 
-  const startCall = async (
-    mode: 'audio' | 'video',
+  const requestCallWithConsent = (
+    callType: Exclude<CallMode, 'discover_video'>,
     thread: DirectMessageThread
   ) => {
     setCallMenuOpen(false);
+    const tier =
+      inboxCallTiers.find((t) => t.callType === callType) ?? inboxCallTiers[0];
+    setPendingCallConsent({
+      callType: tier.callType,
+      label: tier.label,
+      rateVcPerMin: tier.rateVcPerMin,
+      thread,
+    });
+  };
+
+  const startCall = async (
+    callType: Exclude<CallMode, 'discover_video'>,
+    thread: DirectMessageThread
+  ) => {
+    const tier =
+      inboxCallTiers.find((t) => t.callType === callType) ?? inboxCallTiers[0];
+    const mode = tier.mode;
+    setCallMenuOpen(false);
+    setPendingCallConsent(null);
+
+    if (wallet && availableBalanceVc <= 0) {
+      onShowToast?.(
+        `Your balance is 0 VC. Top up Vybe Coins to start a ${tier.label}.`,
+        '🪙'
+      );
+      return;
+    }
+
+    setCallStarting(true);
+    let sessionId: string | null = null;
+    try {
+      if (getAuthToken) {
+        const token = await getAuthToken();
+        if (token) {
+          const res = await fetch('/api/calls/start', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({
+              callType: tier.callType,
+              recipientHandle: thread.handle,
+              autoConnect: false,
+              consentConfirmed: true,
+            }),
+          });
+          const data = (await res.json().catch(() => ({}))) as {
+            ok?: boolean;
+            session?: { id: string };
+            wallet?: WalletState;
+            error?: string;
+          };
+          if (!res.ok) {
+            onShowToast?.(data.error || 'Unable to start paid call.', '🪙');
+            if (data.wallet && onWalletSync) onWalletSync(data.wallet);
+            return;
+          }
+          sessionId = data.session?.id ?? null;
+          if (data.wallet && onWalletSync) onWalletSync(data.wallet);
+        }
+      }
+    } finally {
+      setCallStarting(false);
+    }
+
+    callSessionIdRef.current = sessionId;
+    lastCallHeartbeatSecRef.current = 0;
+    callHeartbeatInFlightRef.current = false;
     setCallMuted(false);
     setCallCameraOn(mode === 'video');
     setCallSpeakerOn(true);
     setActiveCall({
       mode,
+      callType: tier.callType,
+      label: tier.label,
+      rateVcPerMin: tier.rateVcPerMin,
+      sessionId,
+      vcCharged: 0,
       thread,
       status: 'calling',
       durationSec: 0,
@@ -553,7 +1042,7 @@ export function InboxView({
   const toggleCallCamera = async () => {
     if (!activeCall) return;
     if (activeCall.mode === 'audio') {
-      await startCall('video', activeCall.thread);
+      requestCallWithConsent('video_standard', activeCall.thread);
       return;
     }
     setCallCameraOn((prev) => {
@@ -567,19 +1056,81 @@ export function InboxView({
 
   const endCall = () => {
     if (!activeCall) return;
-    const { mode, thread, durationSec, status } = activeCall;
+    const { mode, label, sessionId, thread, durationSec, status } = activeCall;
     stopCallMedia();
+    callSessionIdRef.current = null;
     setActiveCall(null);
+
+    if (sessionId && getAuthToken) {
+      const finalStatus = status === 'connected' ? 'ended' : 'unanswered';
+      void getAuthToken().then(async (token) => {
+        if (!token) return;
+        const res = await fetch(`/api/calls/${encodeURIComponent(sessionId)}/end`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            status: finalStatus,
+            elapsedSeconds: durationSec,
+            idempotencyKey: `${sessionId}_end_${finalStatus}_${durationSec}`,
+          }),
+        }).catch(() => null);
+        if (res && res.ok) {
+          const data = (await res.json()) as { wallet?: WalletState };
+          if (data.wallet && onWalletSync) {
+            onWalletSync(data.wallet);
+          }
+        }
+      });
+    }
+
     const mins = Math.floor(durationSec / 60);
     const secs = String(durationSec % 60).padStart(2, '0');
     const summary =
       status === 'connected'
-        ? `${mode === 'video' ? '📹 Video call' : '📞 Audio call'} · ${mins}:${secs}`
-        : `${mode === 'video' ? '📹 Video call' : '📞 Audio call'} ended`;
+        ? `${mode === 'video' ? '📹' : '📞'} ${label} · ${mins}:${secs}`
+        : `${mode === 'video' ? '📹' : '📞'} ${label} unanswered (0 VC charged)`;
     onSendDirectMessage(thread.id, summary, 'text');
   };
 
   const activeThread = threads.find((t) => t.id === selectedThreadId) ?? null;
+
+  const [peerKeyBundle, setPeerKeyBundle] = useState<PeerE2eeKeyBundle | null>(null);
+  const [safetyNumber, setSafetyNumber] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!activeThread || activeThread.isGroup || !uid || !getAuthToken) {
+      setPeerKeyBundle(null);
+      setSafetyNumber(null);
+      return;
+    }
+    let active = true;
+    void (async () => {
+      const bundle = await fetchPeerE2eeKey(
+        activeThread.handle,
+        getAuthToken,
+        false,
+        activeThread.peerUid
+      );
+      if (!active) return;
+      setPeerKeyBundle(bundle);
+      if (bundle?.publicKeyJwk) {
+        try {
+          const sn = await computeSharedSafetyNumber(uid, bundle.publicKeyJwk);
+          if (active) setSafetyNumber(sn);
+        } catch {
+          if (active) setSafetyNumber(null);
+        }
+      } else {
+        setSafetyNumber(null);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [activeThread?.id, activeThread?.peerUid, activeThread?.handle, activeThread?.isGroup, uid, getAuthToken]);
 
   const socialActivity = notifications.filter(
     (n) => n.category === 'social' || (giftsVisible && n.category === 'gift')
@@ -906,24 +1457,54 @@ export function InboxView({
         ? 'ogg'
         : 'webm';
       const uploadName = `voice_note_${Date.now()}.${ext}`;
+      let uploadBlob: Blob = voiceDraft.blob;
+      let e2eeMeta: Partial<ChatMessageAttachmentMeta> = {};
+      let e2eeEncrypted = false;
+
+      if (!activeThread.isGroup && uid && peerKeyBundle?.publicKeyJwk) {
+        const enc = await encryptDmBinaryAttachment({
+          myUid: uid,
+          peerPublicKeyJwk: peerKeyBundle.publicKeyJwk,
+          fileOrBlob: voiceDraft.blob,
+          fileName: uploadName,
+          mimeType: voiceDraft.mimeType,
+        });
+        uploadBlob = enc.encryptedBlob;
+        e2eeEncrypted = true;
+        e2eeMeta = {
+          e2eeVersion: E2EE_VERSION,
+          e2eeSenderPubJwk: enc.e2eeSenderPubJwk,
+          e2eeIv: enc.e2eeIv,
+        };
+      }
+
       const uploaded = await uploadMediaWithFallback({
-        file: voiceDraft.blob,
+        file: uploadBlob,
         folder: 'audio',
         uid,
         fileName: uploadName,
         getAuthToken,
         preferServerUpload: true,
         throwOnServerError: true,
+        visibility: 'private',
+        threadId: activeThread.id,
+        recipientHandle: activeThread.handle,
+        e2eeEncrypted,
         onProgress: (pct) =>
-          setUploadingState({ active: true, progress: pct, label: 'Uploading voice note...' }),
+          setUploadingState({
+            active: true,
+            progress: pct,
+            label: e2eeEncrypted ? 'Encrypting & uploading voice note...' : 'Uploading voice note...',
+          }),
       });
 
       await onSendDirectMessage(activeThread.id, 'Voice note', 'voice', {
         mediaUrl: uploaded.url,
-        mimeType: uploaded.mimeType || voiceDraft.mimeType,
+        mimeType: voiceDraft.mimeType,
         fileName: uploaded.fileName || uploadName,
-        fileSize: uploaded.fileSize ?? voiceDraft.blob.size,
+        fileSize: voiceDraft.blob.size,
         durationSec: voiceDraft.durationSec,
+        ...e2eeMeta,
       });
 
       discardVoiceDraft();
@@ -989,19 +1570,46 @@ export function InboxView({
                 : item.kind === 'voice'
                 ? 'audio'
                 : 'documents';
+            let uploadPayload: File | Blob = item.file;
+            let e2eeMeta: Partial<ChatMessageAttachmentMeta> = {};
+            let e2eeEncrypted = false;
+
+            if (!activeThread.isGroup && uid && peerKeyBundle?.publicKeyJwk) {
+              const enc = await encryptDmBinaryAttachment({
+                myUid: uid,
+                peerPublicKeyJwk: peerKeyBundle.publicKeyJwk,
+                fileOrBlob: item.file,
+                fileName: item.fileName,
+                mimeType: item.mimeType,
+              });
+              uploadPayload = enc.encryptedBlob;
+              e2eeEncrypted = true;
+              e2eeMeta = {
+                e2eeVersion: E2EE_VERSION,
+                e2eeSenderPubJwk: enc.e2eeSenderPubJwk,
+                e2eeIv: enc.e2eeIv,
+              };
+            }
+
             const uploaded = await uploadMediaWithFallback({
-              file: item.file,
+              file: uploadPayload,
               folder,
               uid,
               fileName: item.fileName,
               getAuthToken,
               preferServerUpload: true,
               throwOnServerError: true,
+              visibility: 'private',
+              threadId: activeThread.id,
+              recipientHandle: activeThread.handle,
+              e2eeEncrypted,
               onProgress: (pct) =>
                 setUploadingState({
                   active: true,
                   progress: pct,
-                  label: `Uploading ${i + 1}/${attachmentsToSend.length}: ${item.fileName}`,
+                  label: e2eeEncrypted
+                    ? `Encrypting & uploading ${i + 1}/${attachmentsToSend.length}: ${item.fileName}`
+                    : `Uploading ${i + 1}/${attachmentsToSend.length}: ${item.fileName}`,
                 }),
             });
 
@@ -1019,10 +1627,11 @@ export function InboxView({
 
             await onSendDirectMessage(activeThread.id, msgText, item.kind, {
               mediaUrl: uploaded.url,
-              mimeType: uploaded.mimeType || item.mimeType,
+              mimeType: item.mimeType,
               fileName: uploaded.fileName || item.fileName,
-              fileSize: uploaded.fileSize ?? item.fileSize,
+              fileSize: item.fileSize,
               durationSec: uploaded.durationSec,
+              ...e2eeMeta,
             });
             removePendingAttachment(item.id);
           } catch (uploadErr) {
@@ -1087,17 +1696,72 @@ export function InboxView({
               </div>
 
               <div className="min-w-0">
-                <div className="text-sm font-bold text-white truncate">
-                  {activeThread.name}
+                <div className="flex items-center gap-1 min-w-0">
+                  <span className="text-sm font-bold text-white truncate">
+                    {activeThread.name}
+                  </span>
+                  {!activeThread.isGroup &&
+                    (activeThread.verified ||
+                      activeThread.isOfficialAccount ||
+                      isOfficialVybeAccount({ uid: activeThread.peerUid })) && (
+                      <VerifiedBadge
+                        size="sm"
+                        isOfficial={Boolean(
+                          activeThread.isOfficialAccount ||
+                            isOfficialVybeAccount({ uid: activeThread.peerUid })
+                        )}
+                      />
+                    )}
                 </div>
-                <div className="text-[11px] text-zinc-400 truncate">
-                  {activeThread.isOnline ? 'Active now · ' : ''}
-                  {activeThread.handle}
+                <div className="flex items-center gap-1 text-[11px] text-zinc-400 truncate">
+                  <span className="truncate">
+                    {activeThread.isOnline ? 'Active now · ' : ''}
+                    {activeThread.handle}
+                  </span>
+                  {!activeThread.isGroup &&
+                    (activeThread.isOfficialAccount ||
+                      isOfficialVybeAccount({ uid: activeThread.peerUid })) && (
+                      <VerifiedBadge size="xs" isOfficial />
+                    )}
+                </div>
+                <div className="text-[10px] flex items-center gap-1 mt-0.5 truncate">
+                  <Lock
+                    className={`w-2.5 h-2.5 shrink-0 ${
+                      !activeThread.isGroup && safetyNumber ? 'text-emerald-400' : 'text-zinc-400'
+                    }`}
+                  />
+                  {activeThread.isGroup ? (
+                    <span className="text-zinc-400">
+                      Group chat · Transport encrypted (not E2EE)
+                    </span>
+                  ) : safetyNumber ? (
+                    <span className="text-emerald-300 font-semibold">
+                      End-to-End Encrypted · Safety #{safetyNumber}
+                    </span>
+                  ) : (
+                    <span className="text-zinc-400">
+                      Server-encrypted private media · Peer E2EE key pending
+                    </span>
+                  )}
                 </div>
               </div>
             </div>
 
             <div className="relative flex items-center gap-1 shrink-0">
+              {giftsVisible && onSendGiftToUser && !activeThread.isGroup && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onSendGiftToUser({ handle: activeThread.handle, name: activeThread.name })
+                  }
+                  aria-label={`Send virtual gift to ${activeThread.handle}`}
+                  title="Send Gift"
+                  className="w-9 h-9 rounded-full hover:bg-vybePink/15 flex items-center justify-center text-vybePink hover:brightness-110 transition cursor-pointer"
+                >
+                  <Gift className="w-4.5 h-4.5" />
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={() => setCallMenuOpen((o) => !o)}
@@ -1119,27 +1783,48 @@ export function InboxView({
                     onClick={() => setCallMenuOpen(false)}
                     aria-hidden="true"
                   />
-                  <div className="absolute right-0 top-11 z-40 w-48 rounded-2xl bg-surface border border-white/15 shadow-2xl p-1.5 space-y-1">
-                    <button
-                      type="button"
-                      onClick={() => void startCall('audio', activeThread)}
-                      className="w-full px-3 py-2.5 rounded-xl hover:bg-white/10 flex items-center gap-2.5 text-left text-xs font-bold text-white cursor-pointer transition"
-                    >
-                      <span className="w-7 h-7 rounded-full bg-vybeCyan/15 text-vybeCyan flex items-center justify-center shrink-0">
-                        <Phone className="w-3.5 h-3.5" />
-                      </span>
-                      <span>Audio Call</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void startCall('video', activeThread)}
-                      className="w-full px-3 py-2.5 rounded-xl hover:bg-white/10 flex items-center gap-2.5 text-left text-xs font-bold text-white cursor-pointer transition"
-                    >
-                      <span className="w-7 h-7 rounded-full bg-vybeCyan/15 text-vybeCyan flex items-center justify-center shrink-0">
-                        <Video className="w-3.5 h-3.5" />
-                      </span>
-                      <span>Video Call</span>
-                    </button>
+                  <div className="absolute right-0 top-11 z-40 w-64 rounded-2xl bg-surface border border-white/15 shadow-2xl p-2 space-y-1">
+                    <div className="px-2 py-1 text-[10px] font-bold uppercase tracking-wider text-zinc-400">
+                      Creator Calls (70% Creator Share)
+                    </div>
+                    {inboxCallTiers.map((tier) => (
+                      <button
+                        key={tier.callType}
+                        type="button"
+                        onClick={() => requestCallWithConsent(tier.callType, activeThread)}
+                        className="w-full px-2.5 py-2 rounded-xl hover:bg-white/10 flex items-center justify-between gap-2 text-left cursor-pointer transition"
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="w-7 h-7 rounded-full bg-vybeCyan/15 text-vybeCyan flex items-center justify-center shrink-0">
+                            {tier.callType === 'voice' ? (
+                              <Phone className="w-3.5 h-3.5" />
+                            ) : tier.callType === 'video_vip' ? (
+                              <Crown className="w-3.5 h-3.5 text-amber-300" />
+                            ) : tier.callType === 'video_premium' ? (
+                              <Sparkles className="w-3.5 h-3.5 text-vybePurple" />
+                            ) : (
+                              <Video className="w-3.5 h-3.5" />
+                            )}
+                          </span>
+                          <div className="min-w-0">
+                            <div className="text-xs font-bold text-white truncate">
+                              {tier.label}
+                            </div>
+                            <div className="text-[10px] text-zinc-400 truncate">
+                              {tier.subtitle}
+                            </div>
+                          </div>
+                        </div>
+                        <div className="text-right shrink-0 font-mono">
+                          <div className="text-[11px] font-extrabold text-vybeCyan">
+                            {tier.rateVcPerMin} VC/m
+                          </div>
+                          <div className="text-[9px] text-zinc-400">
+                            ${vcToUsd(tier.rateVcPerMin, economyConfig).toFixed(3)}
+                          </div>
+                        </div>
+                      </button>
+                    ))}
                   </div>
                 </>
               )}
@@ -1182,13 +1867,6 @@ export function InboxView({
               </div>
             ) : (
               activeThread.messages.map((msg) => {
-                const safeMediaUrl = getSafeMediaHref(msg.mediaUrl);
-                const extBadge = (msg.fileName || msg.text || '')
-                  .split('.')
-                  .pop()
-                  ?.toUpperCase()
-                  .slice(0, 6);
-
                 return (
                   <div
                     key={msg.id}
@@ -1204,104 +1882,58 @@ export function InboxView({
                       }`}
                     >
                       {activeThread.isGroup && !msg.isMe && (
-                        <div className="text-[10px] font-bold text-vybeCyan mb-1">
-                          {msg.sender}
+                        <div className="inline-flex items-center gap-1 text-[10px] font-bold text-vybeCyan mb-1">
+                          <span>{msg.sender}</span>
+                          {(msg.senderVerified ||
+                            isOfficialVybeAccount({ uid: msg.senderUid })) && (
+                            <VerifiedBadge
+                              size="xs"
+                              isOfficial={isOfficialVybeAccount({ uid: msg.senderUid })}
+                            />
+                          )}
                         </div>
                       )}
 
-                      {msg.messageType === 'voice' ? (
-                        <VoiceMessagePlayer
-                          mediaUrl={msg.mediaUrl}
-                          durationSec={msg.durationSec}
-                          fallbackText={msg.text}
-                          isMe={msg.isMe}
+                      {msg.messageType === 'voice' ||
+                      msg.messageType === 'image' ||
+                      msg.messageType === 'video' ||
+                      msg.messageType === 'file' ? (
+                        <ResolvedMediaContent
+                          msg={msg}
+                          uid={uid}
+                          peerPublicKeyJwk={peerKeyBundle?.publicKeyJwk}
+                          getAuthToken={getAuthToken}
+                          onOpenImage={setLightboxImage}
                         />
-                      ) : msg.messageType === 'image' && safeMediaUrl ? (
-                        <div className="space-y-1.5">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setLightboxImage({
-                                url: safeMediaUrl,
-                                caption:
-                                  msg.text && msg.text !== '[image]' ? msg.text : undefined,
-                              })
-                            }
-                            aria-label="View full image"
-                            className="block rounded-xl overflow-hidden bg-black/30 cursor-pointer hover:opacity-95 transition"
-                          >
-                            <img
-                              src={safeMediaUrl}
-                              alt={msg.fileName || 'Shared photo'}
-                              loading="lazy"
-                              className="max-h-64 w-full object-cover rounded-xl"
-                            />
-                          </button>
-                          {msg.text && msg.text !== '[image]' && (
-                            <p className="text-xs leading-snug">{msg.text}</p>
-                          )}
-                        </div>
-                      ) : msg.messageType === 'video' && safeMediaUrl ? (
-                        <div className="space-y-1.5">
-                          <video
-                            src={safeMediaUrl}
-                            controls
-                            playsInline
-                            preload="metadata"
-                            className="rounded-xl max-h-64 w-full bg-black"
-                          />
-                          {msg.text && msg.text !== '[video]' && (
-                            <p className="text-xs leading-snug">{msg.text}</p>
-                          )}
-                        </div>
-                      ) : msg.messageType === 'file' ? (
-                        safeMediaUrl ? (
-                          <div className="space-y-1.5">
-                            <a
-                              href={safeMediaUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              download={msg.fileName || undefined}
-                              className={`flex items-center gap-2.5 p-2 rounded-xl transition ${
-                                msg.isMe
-                                  ? 'bg-black/25 hover:bg-black/35 text-white'
-                                  : 'bg-surface hover:bg-white/10 text-zinc-100'
-                              }`}
-                            >
-                              <div className="w-9 h-9 rounded-lg bg-vybePink/20 text-vybePink flex items-center justify-center shrink-0">
-                                <FileText className="w-4 h-4" />
-                              </div>
-                              <div className="min-w-0 flex-1">
-                                <div className="text-xs font-bold truncate">
-                                  {msg.fileName || msg.text}
-                                </div>
-                                <div className="text-[10px] opacity-80 flex items-center gap-1.5">
-                                  {extBadge && <span>{extBadge}</span>}
-                                  {msg.fileSize ? (
-                                    <span>· {formatFileSize(msg.fileSize)}</span>
-                                  ) : null}
-                                </div>
-                              </div>
-                              <Download className="w-4 h-4 shrink-0 opacity-80" />
-                            </a>
-                            {msg.text &&
-                              msg.fileName &&
-                              msg.text !== msg.fileName && (
-                                <p className="text-xs leading-snug">{msg.text}</p>
-                              )}
-                          </div>
-                        ) : (
-                          <span className="inline-flex items-center gap-1.5">
-                            <FileText className="w-3.5 h-3.5 shrink-0" />
-                            <span>{msg.fileName || msg.text}</span>
-                          </span>
-                        )
                       ) : (
                         <span>{msg.text}</span>
                       )}
                     </div>
-                    <span className="text-[10px] text-zinc-500 mt-1 px-1">
-                      {msg.time}
+                    <span className="text-[10px] text-zinc-500 mt-1 px-1 inline-flex items-center gap-1">
+                      {msg.e2eeEncrypted && <Lock className="w-2.5 h-2.5 text-emerald-400" />}
+                      <span>{msg.time}</span>
+                      {msg.isMe && (
+                        msg.uploadStatus === 'uploading' ? (
+                          <Loader2 className="w-3 h-3 animate-spin text-zinc-400" aria-label="Sending" />
+                        ) : msg.uploadStatus === 'failed' ? (
+                          <span className="text-rose-400 font-semibold">Failed</span>
+                        ) : msg.deliveryStatus === 'read' || msg.readStatus ? (
+                          <span className="inline-flex items-center gap-0.5 text-vybeCyan font-semibold" title="Read">
+                            <CheckCheck className="w-3 h-3" />
+                            <span>Read</span>
+                          </span>
+                        ) : msg.deliveryStatus === 'delivered' ? (
+                          <span className="inline-flex items-center gap-0.5 text-zinc-300" title="Delivered">
+                            <CheckCheck className="w-3 h-3" />
+                            <span>Delivered</span>
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-0.5 text-zinc-500" title="Sent">
+                            <Check className="w-3 h-3" />
+                            <span>Sent</span>
+                          </span>
+                        )
+                      )}
                     </span>
                   </div>
                 );
@@ -1598,6 +2230,7 @@ export function InboxView({
               </button>
 
               <input
+                ref={messageInputRef}
                 type="text"
                 value={replyText}
                 onChange={(e) => setReplyText(e.target.value)}
@@ -1802,15 +2435,121 @@ export function InboxView({
           </div>
         )}
 
+        {/* Pre-Call Rate & Explicit Consent Modal */}
+        {pendingCallConsent && (
+          <div
+            className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Confirm Paid Call Rate"
+          >
+            <div className="max-w-sm w-full rounded-2xl bg-surface border border-white/15 p-5 space-y-4 shadow-2xl">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Coins className="w-5 h-5 text-vybeCyan shrink-0" />
+                  <h3 className="font-display font-extrabold text-base text-white">
+                    {pendingCallConsent.label}
+                  </h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setPendingCallConsent(null)}
+                  className="w-8 h-8 rounded-full hover:bg-white/10 flex items-center justify-center text-zinc-400 hover:text-white cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="rounded-xl bg-obsidian border border-white/10 p-3.5 space-y-1.5 text-xs">
+                <div className="flex justify-between">
+                  <span className="text-zinc-400">Calling:</span>
+                  <strong className="text-white">{pendingCallConsent.thread.handle}</strong>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-zinc-400">Caller Rate:</span>
+                  <strong className="text-vybeCyan font-mono">
+                    {pendingCallConsent.rateVcPerMin} VC/min ($
+                    {vcToUsd(pendingCallConsent.rateVcPerMin, economyConfig).toFixed(3)}/min)
+                  </strong>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-zinc-400">Creator Revenue Share:</span>
+                  <strong className="text-emerald-300">70% Creator / 30% Vybe</strong>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-zinc-400">Your Coin Balance:</span>
+                  <strong className="text-white font-mono">
+                    {formatVc(availableBalanceVc)} VC
+                  </strong>
+                </div>
+              </div>
+
+              <p className="text-[11px] text-zinc-300 leading-relaxed">
+                Billing starts only after {pendingCallConsent.thread.name} answers. Unanswered,
+                rejected, or failed calls cost 0 VC, and the recipient pays nothing. Call
+                auto-stops cleanly if your balance hits 0 VC.
+              </p>
+
+              {wallet && availableBalanceVc <= 0 ? (
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPendingCallConsent(null);
+                      if (onOpenWallet) onOpenWallet();
+                      else onNavigateSection?.('wallet');
+                    }}
+                    className="flex-1 min-h-[40px] px-4 py-2 rounded-xl bg-amber-400 text-obsidian font-extrabold text-xs cursor-pointer"
+                  >
+                    Deposit Coins in Wallet →
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPendingCallConsent(null)}
+                    className="min-h-[40px] px-4 py-2 rounded-xl bg-white/10 text-white font-bold text-xs cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              ) : (
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={callStarting}
+                    onClick={() =>
+                      void startCall(
+                        pendingCallConsent.callType,
+                        pendingCallConsent.thread
+                      )
+                    }
+                    className="flex-1 min-h-[40px] px-4 py-2 rounded-xl bg-vybePurple text-white font-extrabold text-xs hover:brightness-110 disabled:opacity-60 cursor-pointer"
+                  >
+                    {callStarting
+                      ? 'Connecting...'
+                      : `Agree & Call (${pendingCallConsent.rateVcPerMin} VC/min)`}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPendingCallConsent(null)}
+                    className="min-h-[40px] px-4 py-2 rounded-xl bg-white/10 text-white font-bold text-xs cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
         {/* Active Audio / Video Call Overlay */}
         {activeCall && (
           <div
             className="fixed inset-0 z-50 bg-obsidian/95 backdrop-blur-xl flex flex-col justify-between p-6"
             role="dialog"
             aria-modal="true"
-            aria-label={`${activeCall.mode === 'video' ? 'Video' : 'Audio'} call with ${activeCall.thread.name}`}
+            aria-label={`${activeCall.label} with ${activeCall.thread.name}`}
           >
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-card border border-white/10 text-[11px] font-bold text-vybeCyan">
                 {activeCall.mode === 'video' ? (
                   <Video className="w-3.5 h-3.5" />
@@ -1818,15 +2557,15 @@ export function InboxView({
                   <Phone className="w-3.5 h-3.5" />
                 )}
                 <span>
-                  {activeCall.mode === 'video' ? 'Video Call' : 'Audio Call'}
+                  {activeCall.label} · {activeCall.rateVcPerMin} VC/min
                 </span>
               </span>
               <span className="text-xs font-mono tabular-nums text-zinc-300">
                 {activeCall.status === 'calling'
-                  ? 'Ringing...'
+                  ? 'Ringing (0 VC)...'
                   : `${Math.floor(activeCall.durationSec / 60)}:${String(
                       activeCall.durationSec % 60
-                    ).padStart(2, '0')}`}
+                    ).padStart(2, '0')} · -${formatVc(activeCall.vcCharged)} VC`}
               </span>
             </div>
 
@@ -1856,8 +2595,8 @@ export function InboxView({
               </h2>
               <p className="text-xs text-zinc-400 mt-1">
                 {activeCall.status === 'calling'
-                  ? `Connecting ${activeCall.mode} call...`
-                  : `${activeCall.thread.handle} · Encrypted Vybe Call`}
+                  ? `Ringing ${activeCall.thread.handle} · Billing starts only if answered`
+                  : `${activeCall.thread.handle} · ${activeCall.rateVcPerMin} VC/min · ${formatVc(availableBalanceVc)} VC left`}
               </p>
 
               {/* Local Self-View PIP during Video Call */}
@@ -2313,7 +3052,7 @@ export function InboxView({
 
                   {/* Contact Name & Preview */}
                   <div className="min-w-0">
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-1.5 min-w-0">
                       <span
                         className={`text-[15px] truncate ${
                           thread.unread
@@ -2323,6 +3062,18 @@ export function InboxView({
                       >
                         {thread.name}
                       </span>
+                      {!thread.isGroup &&
+                        (thread.verified ||
+                          thread.isOfficialAccount ||
+                          isOfficialVybeAccount({ uid: thread.peerUid })) && (
+                          <VerifiedBadge
+                            size="sm"
+                            isOfficial={Boolean(
+                              thread.isOfficialAccount ||
+                                isOfficialVybeAccount({ uid: thread.peerUid })
+                            )}
+                          />
+                        )}
                       {thread.isGroup && (
                         <span className="text-[10px] text-vybeCyan font-semibold">
                           Group

@@ -3,6 +3,8 @@ import { Gift, MessageCircle, Send, Sparkles } from 'lucide-react';
 import { TRENDING_HASHTAGS } from '../data/seedData';
 import { INITIAL_GIFT_CATALOGUE } from '../data/giftCatalogue';
 import { FeedMode, GiftTier, VybePost } from '../types/vybe';
+import { VerifiedBadge } from './VerifiedBadge';
+import { isOfficialVybeAccount } from '../utils/verification';
 
 interface DesktopCompanionPanelProps {
   feedMode: FeedMode;
@@ -21,7 +23,7 @@ export function DesktopCompanionPanel({
   feedMode,
   liveHostHandle,
   activePost,
-  coins,
+  coins = 0,
   giftsVisible = false,
   giftCatalog = INITIAL_GIFT_CATALOGUE,
   onAddComment,
@@ -57,7 +59,7 @@ export function DesktopCompanionPanel({
               onClick={onOpenTopUp}
               className="text-[11px] font-bold text-vybeCyan hover:underline font-mono tabular-nums cursor-pointer"
             >
-              {coins.toLocaleString()} VC +
+              {Number(coins ?? 0).toLocaleString()} VC +
             </button>
           </div>
 
@@ -96,8 +98,14 @@ export function DesktopCompanionPanel({
                 Comments ({activePost.comments.length})
               </h3>
             </div>
-            <span className="text-[11px] text-zinc-400 truncate max-w-[110px]">
-              {activePost.handle}
+            <span className="inline-flex items-center gap-1 text-[11px] text-zinc-400 max-w-[130px] min-w-0">
+              <span className="truncate">{activePost.handle}</span>
+              {activePost.verified && (
+                <VerifiedBadge
+                  size="xs"
+                  isOfficial={isOfficialVybeAccount({ uid: activePost.authorUid })}
+                />
+              )}
             </span>
           </div>
 
@@ -113,11 +121,19 @@ export function DesktopCompanionPanel({
                     {c.user.replace('@', '').slice(0, 2).toUpperCase()}
                   </div>
                   <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex items-center gap-1 min-w-0">
                       <span className="text-[11px] font-bold text-zinc-300 truncate">
                         {c.user}
                       </span>
-                      <span className="text-[10px] text-zinc-500">{c.time}</span>
+                      {(c.verified || isOfficialVybeAccount({ uid: c.uid })) && (
+                        <VerifiedBadge
+                          size="xs"
+                          isOfficial={Boolean(
+                            c.isOfficialAccount || isOfficialVybeAccount({ uid: c.uid })
+                          )}
+                        />
+                      )}
+                      <span className="text-[10px] text-zinc-500 shrink-0">{c.time}</span>
                     </div>
                     <p className="text-xs text-white mt-0.5 leading-snug">{c.text}</p>
                   </div>

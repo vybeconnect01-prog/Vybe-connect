@@ -66,9 +66,14 @@ export function isFirestoreOfflineError(error: unknown): boolean {
   ).toLowerCase();
   return (
     code === 'unavailable' ||
+    code === 'auth/network-request-failed' ||
     msg.includes('client is offline') ||
     msg.includes('failed to get document because the client is offline') ||
     msg.includes('could not reach cloud firestore backend') ||
-    msg.includes('network-request-failed')
+    msg.includes('fetching auth token failed') ||
+    msg.includes('auth/network-request-failed') ||
+    msg.includes('network-request-failed') ||
+    msg.includes('failed to fetch') ||
+    msg.includes('networkerror')
   );
 }

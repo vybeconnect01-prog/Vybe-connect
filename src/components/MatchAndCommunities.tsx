@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   Calendar,
   Crown,
+  EyeOff,
   Flag,
   Globe,
   Lock,
@@ -10,6 +11,7 @@ import {
   Plus,
   Send,
   ShieldBan,
+  SkipForward,
   SlidersHorizontal,
   Sparkles,
   UserCheck,
@@ -21,6 +23,7 @@ import { COMMUNITY_CATEGORIES } from '../data/seedData';
 import {
   AppSection,
   CommunityItem,
+  DiscoveryPreferencesState,
   MatchCandidate,
   UserSubscriptionState,
 } from '../types/vybe';
@@ -29,6 +32,12 @@ import {
 interface MatchViewProps {
   candidates: MatchCandidate[];
   userInterests: string[];
+  userCountry?: string;
+  userLanguage?: string;
+  followedHandles?: string[];
+  blockedHandles?: string[];
+  joinedCommunityCategories?: string[];
+  discoveryPreferences?: DiscoveryPreferencesState;
   embedded?: boolean;
   premiumState?: UserSubscriptionState | null;
   getAuthToken?: () => Promise<string | null>;
@@ -43,13 +52,24 @@ interface MatchViewProps {
   onOpenSection?: (section: AppSection) => void;
   onConnect: (id: string) => void;
   onBlock: (id: string) => void;
+  onSkip?: (candidate: MatchCandidate) => void;
+  onHideCreator?: (handle: string, name?: string) => void;
+  onToggleFollowHandle?: (handle: string) => void;
+  onOpenCreatorProfileByHandle?: (handle: string) => void;
   onReport: (handle: string) => void;
   onOpenPrivacySettings: () => void;
+  onOpenDiscoveryPreferences?: () => void;
 }
 
 export function MatchView({
   candidates,
   userInterests,
+  userCountry = '',
+  userLanguage = '',
+  followedHandles = [],
+  blockedHandles = [],
+  joinedCommunityCategories = [],
+  discoveryPreferences,
   embedded = false,
   premiumState = null,
   getAuthToken,
@@ -58,8 +78,13 @@ export function MatchView({
   onOpenSection,
   onConnect,
   onBlock,
+  onSkip,
+  onHideCreator,
+  onToggleFollowHandle,
+  onOpenCreatorProfileByHandle,
   onReport,
   onOpenPrivacySettings,
+  onOpenDiscoveryPreferences,
 }: MatchViewProps) {
   const [selectedInterest, setSelectedInterest] = useState<string>('All');
   const [languageFilter, setLanguageFilter] = useState<string>('All');
@@ -87,10 +112,23 @@ export function MatchView({
     premiumState?.preferences?.discoveryPreferences?.verifiedOnly,
   ]);
 
+  const [skippedIds, setSkippedIds] = useState<string[]>([]);
+
+  const blockedSet = useMemo(
+    () => new Set(blockedHandles.map((h) => h.trim().toLowerCase())),
+    [blockedHandles]
+  );
+  const followedSet = useMemo(
+    () => new Set(followedHandles.map((h) => h.trim().toLowerCase())),
+    [followedHandles]
+  );
+
   const visible = useMemo(() => {
     const cityNeedle = isConnectionPremium ? preferredCity.trim().toLowerCase() : '';
     const base = candidates.filter((c) => {
       if (c.status === 'blocked') return false;
+      if (skippedIds.includes(c.id)) return false;
+      if (blockedSet.has(c.handle.trim().toLowerCase())) return false;
       const matchInterest =
         selectedInterest === 'All' || c.interests.includes(selectedInterest);
       const matchLang =
@@ -104,7 +142,28 @@ export function MatchView({
       return matchInterest && matchLang && matchCity && matchTrusted;
     });
 
-    if (!isConnectionPremium) return base;
+    const prefInterests = discoveryPreferences?.preferredTopics ?? [];
+    const prefLangs = discoveryPreferences?.preferredLanguages ?? [];
+
+    const scoreCandidate = (c: MatchCandidate) => {
+      let score = c.interests.filter((i) => userInterests.includes(i)).length * 3;
+      score += c.interests.filter((i) => joinedCommunityCategories.includes(i)).length * 2;
+      score += c.interests.filter((i) => prefInterests.includes(i)).length * 2;
+      if (userCountry && c.country && c.country.toLowerCase() === userCountry.toLowerCase()) {
+        score += 2;
+      }
+      if (
+        (userLanguage && c.language.toLowerCase().includes(userLanguage.toLowerCase())) ||
+        prefLangs.some((l) => c.language.toLowerCase().includes(l.toLowerCase()))
+      ) {
+        score += 1.5;
+      }
+      return score;
+    };
+
+    if (!isConnectionPremium) {
+      return [...base].sort((a, b) => scoreCandidate(b) - scoreCandidate(a));
+    }
 
     return [...base].sort((a, b) => {
       if (sortMode === 'shared_interests') {
@@ -120,19 +179,23 @@ export function MatchView({
       const bCityBoost =
         cityNeedle && b.city.toLowerCase().includes(cityNeedle) ? 1 : 0;
       if (bCityBoost !== aCityBoost) return bCityBoost - aCityBoost;
-      return (
-        b.interests.filter((i) => userInterests.includes(i)).length -
-        a.interests.filter((i) => userInterests.includes(i)).length
-      );
+      return scoreCandidate(b) - scoreCandidate(a);
     });
   }, [
+    blockedSet,
     candidates,
+    discoveryPreferences?.preferredLanguages,
+    discoveryPreferences?.preferredTopics,
     isConnectionPremium,
+    joinedCommunityCategories,
     languageFilter,
-    sortMode,
     preferredCity,
     selectedInterest,
+    skippedIds,
+    sortMode,
+    userCountry,
     userInterests,
+    userLanguage,
     verifiedOnly,
   ]);
 
@@ -167,13 +230,25 @@ export function MatchView({
               18+ mutual-consent creator &amp; friend discovery · No forced conversations
             </p>
           </div>
-          <button
-            type="button"
-            onClick={onOpenPrivacySettings}
-            className="min-h-[32px] px-3 py-1 rounded-lg bg-white/[0.05] hover:bg-white/10 text-[11px] font-semibold text-zinc-200 hover:text-white cursor-pointer"
-          >
-            Privacy Controls
-          </button>
+          <div className="flex items-center gap-1.5">
+            {onOpenDiscoveryPreferences && (
+              <button
+                type="button"
+                onClick={onOpenDiscoveryPreferences}
+                className="min-h-[32px] px-3 py-1 rounded-lg bg-white/[0.05] hover:bg-white/10 text-[11px] font-semibold text-zinc-200 hover:text-vybeCyan inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5" />
+                <span>Preferences</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onOpenPrivacySettings}
+              className="min-h-[32px] px-3 py-1 rounded-lg bg-white/[0.05] hover:bg-white/10 text-[11px] font-semibold text-zinc-200 hover:text-white cursor-pointer"
+            >
+              Privacy Controls
+            </button>
+          </div>
         </div>
 
         {/* Filters */}
@@ -295,21 +370,55 @@ export function MatchView({
                 >
                   <div>
                     <div className="flex items-start justify-between gap-3">
-                      <div className="flex items-center gap-3 min-w-0">
+                      <button
+                        type="button"
+                        onClick={() => onOpenCreatorProfileByHandle?.(c.handle)}
+                        className={`flex items-center gap-3 min-w-0 text-left ${
+                          onOpenCreatorProfileByHandle ? 'cursor-pointer group' : 'cursor-default'
+                        }`}
+                      >
                         <div className="w-12 h-12 rounded-full vybe-gradient-bg p-0.5 shrink-0">
                           <div className="w-full h-full rounded-full bg-zinc-900 flex items-center justify-center font-display font-bold text-sm text-white">
                             {c.initials}
                           </div>
                         </div>
                         <div className="min-w-0">
-                          <h2 className="font-display font-bold text-sm text-white truncate">
+                          <h2 className="font-display font-bold text-sm text-white truncate group-hover:text-vybeCyan transition">
                             {c.name}
                           </h2>
                           <p className="text-xs text-vybeCyan truncate">{c.handle}</p>
                         </div>
-                      </div>
+                      </button>
 
                       <div className="flex items-center gap-1 shrink-0">
+                        {onSkip && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSkippedIds((prev) => [...prev, c.id]);
+                              onSkip(c);
+                            }}
+                            aria-label={`Skip ${c.handle}`}
+                            title="Skip profile"
+                            className="w-8 h-8 rounded-lg hover:bg-white/10 flex items-center justify-center text-zinc-400 hover:text-white cursor-pointer"
+                          >
+                            <SkipForward className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                        {onHideCreator && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSkippedIds((prev) => [...prev, c.id]);
+                              onHideCreator(c.handle, c.name);
+                            }}
+                            aria-label={`Hide ${c.handle}`}
+                            title="Hide creator"
+                            className="w-8 h-8 rounded-lg hover:bg-white/10 flex items-center justify-center text-zinc-400 hover:text-amber-300 cursor-pointer"
+                          >
+                            <EyeOff className="w-3.5 h-3.5" />
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => onReport(c.handle)}
@@ -363,31 +472,46 @@ export function MatchView({
                     </div>
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={() => onConnect(c.id)}
-                    className={`w-full py-2.5 min-h-[42px] rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 transition cursor-pointer ${
-                      c.status === 'accepted'
-                        ? 'bg-vybeCyan/15 text-vybeCyan border border-vybeCyan/30'
-                        : c.status === 'pending'
-                        ? 'bg-white/10 text-zinc-200'
-                        : 'bg-vybePurple text-white hover:brightness-110'
-                    }`}
-                  >
-                    {c.status === 'accepted' ? (
-                      <>
-                        <UserCheck className="w-4 h-4" />
-                        <span>Connected</span>
-                      </>
-                    ) : c.status === 'pending' ? (
-                      <span>Connection Request Sent</span>
-                    ) : (
-                      <>
-                        <UserPlus className="w-4 h-4" />
-                        <span>Send Mutual Connect Request</span>
-                      </>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => onConnect(c.id)}
+                      className={`flex-1 py-2.5 min-h-[42px] rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 transition cursor-pointer ${
+                        c.status === 'accepted'
+                          ? 'bg-vybeCyan/15 text-vybeCyan border border-vybeCyan/30'
+                          : c.status === 'pending'
+                          ? 'bg-white/10 text-zinc-200'
+                          : 'bg-vybePurple text-white hover:brightness-110'
+                      }`}
+                    >
+                      {c.status === 'accepted' ? (
+                        <>
+                          <UserCheck className="w-4 h-4" />
+                          <span>Connected</span>
+                        </>
+                      ) : c.status === 'pending' ? (
+                        <span>Connection Request Sent</span>
+                      ) : (
+                        <>
+                          <UserPlus className="w-4 h-4" />
+                          <span>Connect</span>
+                        </>
+                      )}
+                    </button>
+                    {onToggleFollowHandle && (
+                      <button
+                        type="button"
+                        onClick={() => onToggleFollowHandle(c.handle)}
+                        className={`px-3 py-2.5 min-h-[42px] rounded-xl text-xs font-bold border transition cursor-pointer ${
+                          followedSet.has(c.handle.trim().toLowerCase())
+                            ? 'bg-white/10 border-white/15 text-vybeCyan'
+                            : 'bg-white/5 border-white/10 text-zinc-200 hover:border-vybeCyan/40 hover:text-white'
+                        }`}
+                      >
+                        {followedSet.has(c.handle.trim().toLowerCase()) ? 'Following' : 'Follow'}
+                      </button>
                     )}
-                  </button>
+                  </div>
                 </div>
               );
             })}

@@ -10,6 +10,7 @@ import {
   Globe,
   Grid3X3,
   Heart,
+  History,
   Image as ImageIcon,
   Link2,
   Lock,
@@ -20,13 +21,14 @@ import {
   Search,
   Settings,
   Share2,
-  ShieldCheck,
   Trash2,
   UserCheck,
   UserPlus,
   Users,
   X,
 } from 'lucide-react';
+import { VerifiedBadge } from './VerifiedBadge';
+import { isOfficialVybeAccount } from '../utils/verification';
 import { VIBE_THEMES } from '../data/seedData';
 import { PREMIUM_PROFILE_THEMES } from '../data/premiumConfig';
 import {
@@ -84,6 +86,8 @@ interface ProfileViewProps {
   onToggleProfileViewHistory?: (enabled: boolean) => void;
   onSwitchProfileTab: (tab: ProfileTab) => void;
   onOpenEditProfile: () => void;
+  onOpenWatchHistory?: () => void;
+  watchHistoryCount?: number;
   onOpenHub: () => void;
   onOpenSearch: () => void;
   onJumpToPost: (postId: string) => void;
@@ -112,6 +116,8 @@ export function ProfileView({
   onToggleProfileViewHistory,
   onSwitchProfileTab,
   onOpenEditProfile,
+  onOpenWatchHistory,
+  watchHistoryCount = 0,
   onOpenHub,
   onOpenSearch,
   onJumpToPost,
@@ -290,9 +296,9 @@ export function ProfileView({
             {user.name}
           </span>
           {user.verified && (
-            <ShieldCheck
-              className="w-4 h-4 text-vybeCyan shrink-0"
-              aria-label="Verified creator"
+            <VerifiedBadge
+              size="sm"
+              isOfficial={isOfficialVybeAccount({ uid: user.uid })}
             />
           )}
           {showPremiumBadge && (
@@ -520,17 +526,20 @@ export function ProfileView({
                   {user.name}
                 </h1>
                 {user.verified && (
-                  <ShieldCheck
-                    className="w-4.5 h-4.5 text-vybeCyan shrink-0"
-                    aria-label="Verified creator"
+                  <VerifiedBadge
+                    size="lg"
+                    isOfficial={isOfficialVybeAccount({ uid: user.uid })}
                   />
                 )}
                 {showPremiumBadge && (
                   <VybePremiumBadge active={isPremiumActive} showBadge size="xs" />
                 )}
               </div>
-              <div className="text-xs font-bold text-vybeCyan mt-0.5">
-                {user.handle}
+              <div className="inline-flex items-center gap-1 text-xs font-bold text-vybeCyan mt-0.5">
+                <span>{user.handle}</span>
+                {user.verified && isOfficialVybeAccount({ uid: user.uid }) && (
+                  <VerifiedBadge size="xs" isOfficial />
+                )}
               </div>
             </div>
 
@@ -711,6 +720,33 @@ export function ProfileView({
             </div>
           </div>
 
+          {/* Watch History access cleanly located inside Videos tab */}
+          {profileTab === 'videos' && onOpenWatchHistory && (
+            <div className="mt-3 flex items-center justify-between gap-3 rounded-2xl bg-card border border-white/10 px-3.5 py-2.5">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <span className="w-8 h-8 rounded-xl bg-vybeCyan/10 border border-vybeCyan/25 flex items-center justify-center text-vybeCyan shrink-0">
+                  <History className="w-4 h-4" />
+                </span>
+                <div className="min-w-0">
+                  <div className="text-xs font-bold text-white truncate">Watch History</div>
+                  <div className="text-[11px] text-zinc-400 truncate">
+                    {watchHistoryCount > 0
+                      ? `${watchHistoryCount} recently watched video${watchHistoryCount === 1 ? '' : 's'}`
+                      : 'View videos you recently watched'}
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={onOpenWatchHistory}
+                aria-label="Open watch history"
+                className="px-3 py-1.5 min-h-[34px] rounded-xl bg-white/8 hover:bg-white/15 border border-white/10 hover:border-vybeCyan/40 text-xs font-bold text-vybeCyan shrink-0 cursor-pointer transition"
+              >
+                Open{watchHistoryCount > 0 ? ` (${watchHistoryCount})` : ''}
+              </button>
+            </div>
+          )}
+
           {/* Media Grid */}
           {visibleItems.length === 0 ? (
             <div className="py-14 text-center space-y-1.5">
@@ -786,20 +822,36 @@ export function ProfileView({
                     style={{ background: theme.gradient }}
                   >
                     {post.mediaUrl &&
+                      !post.mediaUrl.startsWith('/api/media/private/') &&
+                      !post.mediaUrl.startsWith('blob:') &&
                       (post.mediaType === 'video' ? (
-                        <video
-                          src={post.mediaUrl}
-                          poster={post.posterUrl}
-                          muted
-                          playsInline
-                          preload="metadata"
-                          className="absolute inset-0 w-full h-full object-cover group-hover:scale-105 transition duration-500"
-                        />
+                        post.posterUrl && !post.posterUrl.startsWith('/api/media/private/') ? (
+                          <img
+                            src={post.posterUrl}
+                            alt={post.visualTag}
+                            loading="lazy"
+                            decoding="async"
+                            draggable={false}
+                            className="absolute inset-0 w-full h-full object-cover pointer-events-none group-hover:scale-105 transition duration-500"
+                          />
+                        ) : (
+                          <video
+                            src={post.mediaUrl}
+                            muted
+                            playsInline
+                            preload="metadata"
+                            draggable={false}
+                            className="absolute inset-0 w-full h-full object-cover pointer-events-none group-hover:scale-105 transition duration-500"
+                          />
+                        )
                       ) : (
                         <img
                           src={post.mediaUrl}
                           alt={post.visualTag}
-                          className="absolute inset-0 w-full h-full object-cover group-hover:scale-105 transition duration-500"
+                          loading="lazy"
+                          decoding="async"
+                          draggable={false}
+                          className="absolute inset-0 w-full h-full object-cover pointer-events-none group-hover:scale-105 transition duration-500"
                         />
                       ))}
                     <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/15 to-black/25" />

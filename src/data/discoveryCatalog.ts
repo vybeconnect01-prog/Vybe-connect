@@ -1,3 +1,9 @@
+import {
+  OFFICIAL_VYBE_HANDLE,
+  OFFICIAL_VYBE_NAME,
+  OFFICIAL_VYBE_UID,
+} from '../utils/verification';
+
 export interface BaselineCreatorRecord {
   uid: string;
   handle: string;
@@ -18,6 +24,23 @@ export interface BaselineCreatorRecord {
 }
 
 export const BASELINE_CREATORS: BaselineCreatorRecord[] = [
+  {
+    uid: OFFICIAL_VYBE_UID,
+    handle: OFFICIAL_VYBE_HANDLE,
+    name: OFFICIAL_VYBE_NAME,
+    initials: 'VC',
+    bio: 'Official Vybe Connect account · Platform updates, creator spotlights, safety announcements & community highlights.',
+    city: 'Nairobi, KE',
+    country: 'Kenya',
+    language: 'English / Swahili',
+    specialty: 'Official Vybe Connect Updates',
+    interests: ['Music', 'Technology', 'Creativity', 'Entertainment', 'Business'],
+    followersCountNum: 250000,
+    followersDisplay: '250K',
+    viewsCountNum: 12400000,
+    verified: true,
+    isMusicCreator: false,
+  },
   {
     uid: 'creator-zuri',
     handle: '@zuri_decks',

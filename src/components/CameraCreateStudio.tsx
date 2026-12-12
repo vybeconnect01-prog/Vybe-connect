@@ -41,21 +41,29 @@ import {
 } from '../data/seedData';
 import { INITIAL_GIFT_CATALOGUE } from '../data/giftCatalogue';
 import { useLiveWebRTC } from '../hooks/useLiveWebRTC';
-import { uploadMediaWithFallback } from '../lib/mediaUpload';
+import {
+  MediaUploadResult,
+  MediaUploadStage,
+  classifyStudioMedia,
+  getFileExtension,
+  uploadMediaWithFallback,
+} from '../lib/mediaUpload';
 import { GiftTier, LiveChatMessage, LivePoll, StoredPlatformSound } from '../types/vybe';
+import { resolveThemeIndexForSound, vybeSoundEngine } from '../utils/synthAudio';
 import { HashtagSelector } from './HashtagSelector';
 import { MotionCanvas } from './MotionCanvas';
 import { VybeLiveArcade } from './VybeLiveArcade';
 
 type CaptureDurationMode = '10m' | '60s' | '15s' | 'PHOTO' | 'TEXT';
 
-interface SelectedStudioSound {
+export interface SelectedStudioSound {
   id?: string;
   title: string;
   label: string;
   artist?: string;
   audioUrl?: string;
   durationSec?: number;
+  themeIndex?: number;
 }
 
 interface CameraCreateStudioProps {
@@ -81,7 +89,10 @@ interface CameraCreateStudioProps {
   onOpenGiftTray?: (recipientHandle: string, isLive: boolean) => void;
   onSendQuickGift?: (recipientHandle: string, giftId: string, isLive: boolean) => void;
   onOpenTopUp?: () => void;
-  onUploadPhoneMusic?: (file: File) => string | undefined;
+  onUploadPhoneMusic?: (
+    file: File,
+    onResolved?: (sound: SelectedStudioSound) => void
+  ) => string | undefined;
   customSounds?: string[];
   createPremiumTools?: boolean;
   onOpenPremium?: () => void;
@@ -90,6 +101,7 @@ interface CameraCreateStudioProps {
     caption: string;
     sound: string;
     soundId?: string;
+    soundUrl?: string;
     soundStartSec?: number;
     soundEndSec?: number;
     videoVolume?: number;
@@ -99,8 +111,19 @@ interface CameraCreateStudioProps {
     mediaUrl?: string;
     posterUrl?: string;
     mediaType?: 'image' | 'video';
+    mediaId?: string;
+    storagePath?: string;
+    originalStoragePath?: string;
+    mimeType?: string;
+    videoCodec?: string;
+    audioCodec?: string;
+    durationSec?: number;
+    fileSizeBytes?: number;
+    videoStatus?: 'processing' | 'ready' | 'failed';
+    isPrivate?: boolean;
+    clientRequestId?: string;
     asDraft?: boolean;
-  }) => void;
+  }) => Promise<{ ok: boolean; error?: string } | void> | void;
 }
 
 const FILTER_PRESETS = VISUAL_FILTER_PRESETS;
@@ -200,12 +223,28 @@ export function CameraCreateStudio({
   const [capturedPosterUrl, setCapturedPosterUrl] = useState<string | undefined>(
     undefined
   );
+  const [videoLoading, setVideoLoading] = useState(false);
+  const [videoError, setVideoError] = useState<string | null>(null);
+  const [videoPlaying, setVideoPlaying] = useState(false);
+  const [videoDurationSec, setVideoDurationSec] = useState(0);
+  const [videoCurrentSec, setVideoCurrentSec] = useState(0);
+  const [previewingSoundKey, setPreviewingSoundKey] = useState<string | null>(null);
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
+  const [uploadStage, setUploadStage] = useState<MediaUploadStage | 'publishing'>('idle');
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [isPublishing, setIsPublishing] = useState(false);
+  const [postVisibility, setPostVisibility] = useState<'public' | 'private'>('public');
   const [autoUploadReady, setAutoUploadReady] = useState(false);
   const [autoPublishAfterUpload, setAutoPublishAfterUpload] = useState(false);
   const autoPublishRef = useRef(false);
-  const autoUploadPromiseRef = useRef<Promise<{ url: string; posterUrl?: string; storageBacked: boolean } | null> | null>(null);
-  const autoUploadedResultRef = useRef<{ url: string; posterUrl?: string; storageBacked: boolean } | null>(null);
+  const uploadSeqRef = useRef(0);
+  const publishLockRef = useRef(false);
+  const clientRequestIdRef = useRef<string>(`req_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`);
+  const uploadedVisibilityRef = useRef<'public' | 'private'>('public');
+  const previewBlobUrlRef = useRef<string | null>(null);
+  const audioBlobUrlRef = useRef<string | null>(null);
+  const autoUploadPromiseRef = useRef<Promise<MediaUploadResult | null> | null>(null);
+  const autoUploadedResultRef = useRef<MediaUploadResult | null>(null);
   const [capturedKind, setCapturedKind] = useState<'photo' | 'video' | 'text' | null>(
     null
   );
@@ -249,6 +288,43 @@ export function CameraCreateStudio({
     return () => ws.removeEventListener('message', onMsg);
   }, [ws, open]);
 
+  const revokePreviewBlobUrl = () => {
+    if (previewBlobUrlRef.current) {
+      try {
+        URL.revokeObjectURL(previewBlobUrlRef.current);
+      } catch {
+        // ignore
+      }
+      previewBlobUrlRef.current = null;
+    }
+  };
+
+  const revokeAudioBlobUrl = () => {
+    if (audioBlobUrlRef.current) {
+      try {
+        URL.revokeObjectURL(audioBlobUrlRef.current);
+      } catch {
+        // ignore
+      }
+      audioBlobUrlRef.current = null;
+    }
+  };
+
+  const releaseComposerVideo = () => {
+    const vid = composerVideoRef.current;
+    if (vid) {
+      try {
+        vid.pause();
+        vid.removeAttribute('src');
+        vid.load();
+      } catch {
+        // ignore
+      }
+    }
+    setVideoPlaying(false);
+    setVideoLoading(false);
+  };
+
   const stopStudioAudio = () => {
     const audio = studioAudioRef.current;
     if (audio) {
@@ -261,7 +337,75 @@ export function CameraCreateStudio({
         // ignore
       }
     }
+    vybeSoundEngine.stop();
     setStudioAudioPlaying(false);
+    setPreviewingSoundKey(null);
+  };
+
+  const startSoundPlayback = (
+    sound: SelectedStudioSound | null,
+    offsetSec = 0,
+    previewKey?: string
+  ) => {
+    const audio = studioAudioRef.current;
+    if (!sound && !selectedSound) return;
+
+    if (sound?.audioUrl && audio) {
+      vybeSoundEngine.stop();
+      const targetUrl = sound.audioUrl;
+      const sameSrc =
+        audio.src === targetUrl ||
+        (!targetUrl.startsWith('blob:') && audio.src.endsWith(targetUrl));
+      if (!sameSrc) {
+        audio.src = targetUrl;
+      }
+      audio.volume = Math.max(0, Math.min(1, musicVolume));
+      const rawOffset = Math.max(0, musicStartSec + offsetSec);
+      const boundedDur =
+        Number.isFinite(audio.duration) && audio.duration > 0
+          ? audio.duration
+          : sound.durationSec || 0;
+      const seekTime = boundedDur > 0 ? rawOffset % boundedDur : rawOffset;
+      try {
+        audio.currentTime = seekTime;
+      } catch {
+        // Metadata not ready yet; loadedmetadata handler will keep volume synced
+      }
+      void audio.play().catch(() => {});
+      setStudioAudioPlaying(true);
+      setPreviewingSoundKey(previewKey ?? null);
+      return;
+    }
+
+    if (audio) {
+      try {
+        audio.pause();
+      } catch {
+        // ignore
+      }
+    }
+    const themeIdx =
+      typeof sound?.themeIndex === 'number'
+        ? sound.themeIndex
+        : resolveThemeIndexForSound(sound?.label || selectedSound, filterIdx % 4);
+    vybeSoundEngine.setVolume(musicVolume);
+    vybeSoundEngine.start(themeIdx, musicVolume);
+    setStudioAudioPlaying(true);
+    setPreviewingSoundKey(previewKey ?? null);
+  };
+
+  const pauseStudioAudioOnly = () => {
+    const audio = studioAudioRef.current;
+    if (audio) {
+      try {
+        audio.pause();
+      } catch {
+        // ignore
+      }
+    }
+    vybeSoundEngine.stop();
+    setStudioAudioPlaying(false);
+    setPreviewingSoundKey(null);
   };
 
   // Sync tag prefill & preselected sound when studio opens
@@ -272,17 +416,35 @@ export function CameraCreateStudio({
         liveCountdownTimerRef.current = null;
       }
       setLiveCountdown(null);
+      releaseComposerVideo();
       stopStudioAudio();
+      revokePreviewBlobUrl();
+      revokeAudioBlobUrl();
       return;
     }
     setBottomTab('camera');
+    releaseComposerVideo();
+    revokePreviewBlobUrl();
+    revokeAudioBlobUrl();
     setCapturedPreviewUrl(undefined);
     setCapturedPosterUrl(undefined);
+    setVideoLoading(false);
+    setVideoError(null);
+    setVideoPlaying(false);
+    setVideoDurationSec(0);
+    setVideoCurrentSec(0);
     selectedFileRef.current = null;
+    uploadSeqRef.current += 1;
+    publishLockRef.current = false;
+    clientRequestIdRef.current = `req_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     autoUploadPromiseRef.current = null;
     autoUploadedResultRef.current = null;
     setAutoUploadReady(false);
     setUploadProgress(null);
+    setUploadStage('idle');
+    setUploadError(null);
+    setIsPublishing(false);
+    setPostVisibility('public');
     setCapturedKind(null);
     setIsRecording(false);
     setRecordSeconds(0);
@@ -316,24 +478,31 @@ export function CameraCreateStudio({
 
   // Keep preview video/music volumes synced and stop studio audio cleanly when hidden/unmounted
   useEffect(() => {
-    if (composerVideoRef.current) {
-      composerVideoRef.current.volume = Math.max(0, Math.min(1, videoVolume));
+    const vid = composerVideoRef.current;
+    if (vid) {
+      const clamped = Math.max(0, Math.min(1, videoVolume));
+      vid.volume = clamped;
+      vid.muted = clamped === 0;
     }
   }, [videoVolume, capturedPreviewUrl]);
 
   useEffect(() => {
+    const clamped = Math.max(0, Math.min(1, musicVolume));
     if (studioAudioRef.current) {
-      studioAudioRef.current.volume = Math.max(0, Math.min(1, musicVolume));
+      studioAudioRef.current.volume = clamped;
     }
+    vybeSoundEngine.setVolume(clamped);
   }, [musicVolume]);
 
   useEffect(() => {
     const onVisibilityChange = () => {
       if (document.visibilityState === 'hidden') {
-        stopStudioAudio();
+        composerVideoRef.current?.pause();
+        pauseStudioAudioOnly();
       }
     };
     const onPageHide = () => {
+      composerVideoRef.current?.pause();
       stopStudioAudio();
     };
     document.addEventListener('visibilitychange', onVisibilityChange);
@@ -345,9 +514,19 @@ export function CameraCreateStudio({
         window.clearInterval(liveCountdownTimerRef.current);
         liveCountdownTimerRef.current = null;
       }
+      releaseComposerVideo();
       stopStudioAudio();
+      revokePreviewBlobUrl();
+      revokeAudioBlobUrl();
     };
   }, []);
+
+  useEffect(() => {
+    if (bottomTab === 'live') {
+      composerVideoRef.current?.pause();
+      pauseStudioAudioOnly();
+    }
+  }, [bottomTab]);
 
   // Live broadcast duration timer
   useEffect(() => {
@@ -498,60 +677,145 @@ export function CameraCreateStudio({
     setBottomTab('create');
   };
 
-  const startAutoUpload = (fileOrBlob: File | Blob, kind: 'photo' | 'video') => {
+  const isVerifiedPersistentUpload = (
+    res: MediaUploadResult | null | undefined,
+    kind: 'photo' | 'video'
+  ): res is MediaUploadResult => {
+    if (!res) return false;
+    if (!res.storageBacked) return false;
+    if (!res.url || res.url.startsWith('blob:') || res.url.startsWith('javascript:')) return false;
+    if (kind === 'video' && res.videoStatus !== 'ready') return false;
+    return true;
+  };
+
+  const buildPublishPayload = (
+    kind: 'photo' | 'video' | 'text' | null,
+    uploaded: MediaUploadResult | null,
+    visibility: 'public' | 'private',
+    asDraft: boolean
+  ) => ({
+    caption:
+      caption.trim() ||
+      (asDraft ? 'Draft Vybe' : 'Fresh Vybe on VYBE CONNECT #VybeConnect'),
+    sound: selectedSoundMeta?.label || selectedSound || SOUNDTRACK_OPTIONS[0],
+    soundId: selectedSoundMeta?.id,
+    soundUrl: selectedSoundMeta?.audioUrl,
+    soundStartSec: selectedSoundMeta ? musicStartSec : undefined,
+    soundEndSec:
+      selectedSoundMeta?.durationSec && selectedSoundMeta.durationSec > musicStartSec
+        ? Math.min(selectedSoundMeta.durationSec, musicStartSec + 60)
+        : undefined,
+    videoVolume,
+    musicVolume,
+    category,
+    themeIndex,
+    mediaUrl: asDraft ? capturedPreviewUrl : uploaded?.url,
+    posterUrl: uploaded?.posterUrl || capturedPosterUrl,
+    mediaType:
+      kind === 'video' ? ('video' as const) : kind === 'photo' ? ('image' as const) : undefined,
+    mediaId: uploaded?.mediaId,
+    storagePath: uploaded?.storagePath,
+    originalStoragePath: uploaded?.originalStoragePath,
+    mimeType: uploaded?.mimeType,
+    videoCodec: uploaded?.videoCodec,
+    audioCodec: uploaded?.audioCodec,
+    durationSec: uploaded?.durationSec ?? (videoDurationSec > 0 ? videoDurationSec : undefined),
+    fileSizeBytes: uploaded?.fileSize,
+    videoStatus: uploaded?.videoStatus ?? 'ready',
+    isPrivate: visibility === 'private',
+    clientRequestId: clientRequestIdRef.current,
+    asDraft,
+  });
+
+  const startAutoUpload = (
+    fileOrBlob: File | Blob,
+    kind: 'photo' | 'video',
+    visibilityOverride?: 'public' | 'private'
+  ) => {
+    const targetVisibility = visibilityOverride ?? postVisibility;
+    const seq = ++uploadSeqRef.current;
+    clientRequestIdRef.current = `req_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    uploadedVisibilityRef.current = targetVisibility;
     autoUploadedResultRef.current = null;
     setAutoUploadReady(false);
+    setUploadError(null);
+    setUploadStage('preparing');
     setUploadProgress(5);
 
-    const job = (async () => {
+    const job = (async (): Promise<MediaUploadResult | null> => {
       try {
         const uploaded = await uploadMediaWithFallback({
           file: fileOrBlob,
           folder: kind === 'video' ? 'videos' : 'images',
           uid,
           getAuthToken,
+          preferServerUpload: true,
+          requirePersistent: true,
+          throwOnServerError: true,
+          visibility: targetVisibility,
           fileName:
             fileOrBlob instanceof File
               ? fileOrBlob.name
               : `vybe_${kind}_${Date.now()}.${kind === 'video' ? 'webm' : 'jpg'}`,
-          onProgress: (pct) => setUploadProgress(pct),
+          onProgress: (pct) => {
+            if (uploadSeqRef.current === seq) setUploadProgress(pct);
+          },
+          onStage: (stage) => {
+            if (uploadSeqRef.current === seq) setUploadStage(stage);
+          },
         });
+        if (uploadSeqRef.current !== seq) return null;
+
+        if (!isVerifiedPersistentUpload(uploaded, kind)) {
+          throw new Error('Upload completed without a verified permanent playback URL. Please retry.');
+        }
+
         autoUploadedResultRef.current = uploaded;
-        setCapturedPreviewUrl(uploaded.url);
+        // Keep the instant local preview playing smoothly without jarring reloads
         if (uploaded.posterUrl) setCapturedPosterUrl(uploaded.posterUrl);
         setAutoUploadReady(true);
+        setUploadStage('ready');
+        setUploadError(null);
         setUploadProgress(null);
 
-        if (autoPublishRef.current) {
-          stopStudioAudio();
-          onPublish({
-            caption:
-              caption.trim() || 'Fresh Vybe on VYBE CONNECT #VybeConnect',
-            sound: selectedSoundMeta?.label || selectedSound || SOUNDTRACK_OPTIONS[0],
-            soundId: selectedSoundMeta?.id,
-            soundStartSec: selectedSoundMeta ? musicStartSec : undefined,
-            soundEndSec:
-              selectedSoundMeta?.durationSec && selectedSoundMeta.durationSec > musicStartSec
-                ? Math.min(selectedSoundMeta.durationSec, musicStartSec + 60)
-                : undefined,
-            videoVolume,
-            musicVolume,
-            category,
-            themeIndex,
-            mediaUrl: uploaded.url,
-            posterUrl: uploaded.posterUrl,
-            mediaType: kind === 'video' ? 'video' : 'image',
-            asDraft: false,
-          });
+        if (autoPublishRef.current && !publishLockRef.current) {
+          publishLockRef.current = true;
+          setIsPublishing(true);
+          setUploadStage('publishing');
+          try {
+            const publishOutcome = await onPublish(
+              buildPublishPayload(kind, uploaded, targetVisibility, false)
+            );
+            if (publishOutcome && publishOutcome.ok === false) {
+              setUploadStage('ready');
+              setUploadError(publishOutcome.error || 'Could not save post. Tap Publish to retry.');
+            } else {
+              releaseComposerVideo();
+              stopStudioAudio();
+            }
+          } finally {
+            publishLockRef.current = false;
+            setIsPublishing(false);
+          }
         }
         return uploaded;
-      } catch {
+      } catch (err) {
+        if (uploadSeqRef.current !== seq) return null;
+        autoUploadedResultRef.current = null;
+        setAutoUploadReady(false);
         setUploadProgress(null);
+        setUploadStage('error');
+        setUploadError(
+          err instanceof Error && err.message
+            ? err.message
+            : 'Video upload failed before verification. Please retry.'
+        );
         return null;
       }
     })();
 
     autoUploadPromiseRef.current = job;
+    return job;
   };
 
   const stopVideoRecording = () => {
@@ -575,7 +839,13 @@ export function CameraCreateStudio({
         recorder.onstop = () => {
           const blob = new Blob(recordedChunksRef.current, { type: 'video/webm' });
           selectedFileRef.current = blob;
+          releaseComposerVideo();
+          revokePreviewBlobUrl();
           const url = URL.createObjectURL(blob);
+          previewBlobUrlRef.current = url;
+          setVideoError(null);
+          setVideoLoading(true);
+          setVideoPlaying(false);
           setCapturedPreviewUrl(url);
           setIsRecording(false);
           setCapturedKind('video');
@@ -640,87 +910,215 @@ export function CameraCreateStudio({
 
   const handleGalleryUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
+
+    const classification = classifyStudioMedia(file, file.name);
+    if (classification.kind === 'unsupported') {
+      setVideoError(
+        classification.error ||
+          'Unsupported media format. Please choose an MP4, MOV, WebM, or 3GP video.'
+      );
+      setVideoLoading(false);
+      setCapturedPreviewUrl(undefined);
+      setCapturedKind('video');
+      setBottomTab('create');
+      return;
+    }
+
+    releaseComposerVideo();
+    pauseStudioAudioOnly();
+    revokePreviewBlobUrl();
+
     selectedFileRef.current = file;
     const objectUrl = URL.createObjectURL(file);
+    previewBlobUrlRef.current = objectUrl;
+    const kind = classification.kind;
+    setCapturedPosterUrl(undefined);
+    setVideoError(null);
+    setVideoPlaying(false);
+    setVideoDurationSec(0);
+    setVideoCurrentSec(0);
+    setVideoLoading(kind === 'video');
     setCapturedPreviewUrl(objectUrl);
-    const kind: 'video' | 'photo' = file.type.startsWith('video/') ? 'video' : 'photo';
     setCapturedKind(kind);
     setBottomTab('create');
     startAutoUpload(file, kind);
   };
 
-  const handlePublishWithUpload = async (asDraft: boolean) => {
-    let finalMediaUrl = capturedPreviewUrl;
-    let finalPosterUrl = capturedPosterUrl;
+  const handlePhoneAudioFileSelected = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
 
-    if (!asDraft && capturedKind && capturedKind !== 'text') {
-      if (autoUploadedResultRef.current) {
-        finalMediaUrl = autoUploadedResultRef.current.url;
-        if (autoUploadedResultRef.current.posterUrl) {
-          finalPosterUrl = autoUploadedResultRef.current.posterUrl;
-        }
-      } else if (autoUploadPromiseRef.current) {
-        const awaited = await autoUploadPromiseRef.current;
-        if (awaited) {
-          finalMediaUrl = awaited.url;
-          if (awaited.posterUrl) finalPosterUrl = awaited.posterUrl;
-        }
-      } else if (selectedFileRef.current) {
-        try {
-          setUploadProgress(5);
-          const uploaded = await uploadMediaWithFallback({
-            file: selectedFileRef.current,
-            folder: capturedKind === 'video' ? 'videos' : 'images',
-            uid,
-            getAuthToken,
-            fileName:
-              selectedFileRef.current instanceof File
-                ? selectedFileRef.current.name
-                : `vybe_${capturedKind}_${Date.now()}`,
-            onProgress: (pct) => setUploadProgress(pct),
-          });
-          finalMediaUrl = uploaded.url;
-          if (uploaded.posterUrl) finalPosterUrl = uploaded.posterUrl;
-        } finally {
-          setUploadProgress(null);
-        }
-      }
+    const ext = getFileExtension(file.name);
+    const isValidAudio =
+      file.type.startsWith('audio/') ||
+      /\.(mp3|m4a|wav|aac|ogg|oga|opus|flac|webm)$/i.test(file.name) ||
+      (file.type === 'video/mp4' && ext === '.m4a');
+    if (!isValidAudio || file.size <= 0) {
+      return;
     }
 
-    stopStudioAudio();
-    onPublish({
-      caption:
-        caption.trim() ||
-        (asDraft ? 'Draft Vybe' : 'Fresh Vybe on VYBE CONNECT #VybeConnect'),
-      sound: selectedSoundMeta?.label || selectedSound || SOUNDTRACK_OPTIONS[0],
-      soundId: selectedSoundMeta?.id,
-      soundStartSec: selectedSoundMeta ? musicStartSec : undefined,
-      soundEndSec:
-        selectedSoundMeta?.durationSec && selectedSoundMeta.durationSec > musicStartSec
-          ? Math.min(selectedSoundMeta.durationSec, musicStartSec + 60)
-          : undefined,
-      videoVolume,
-      musicVolume,
-      category,
-      themeIndex,
-      mediaUrl: finalMediaUrl,
-      posterUrl: finalPosterUrl,
-      mediaType:
-        capturedKind === 'video'
-          ? 'video'
-          : capturedKind === 'photo'
-          ? 'image'
-          : undefined,
-      asDraft,
+    revokeAudioBlobUrl();
+    const localAudioUrl = URL.createObjectURL(file);
+    audioBlobUrlRef.current = localAudioUrl;
+    const baseTitle =
+      file.name.replace(/\.[^/.]+$/, '').replace(/[_-]+/g, ' ').trim() ||
+      'Uploaded Track';
+    const fallbackLabel = `${baseTitle} — Phone Upload`;
+
+    const initialMeta: SelectedStudioSound = {
+      title: baseTitle,
+      label: fallbackLabel,
+      artist: 'Phone Upload',
+      audioUrl: localAudioUrl,
+    };
+
+    setSelectedSound(fallbackLabel);
+    setSelectedSoundMeta(initialMeta);
+    setMusicStartSec(0);
+    setSoundSheetOpen(false);
+
+    // Probe real audio duration asynchronously for trim slider
+    const probeAudio = document.createElement('audio');
+    probeAudio.preload = 'metadata';
+    probeAudio.src = localAudioUrl;
+    probeAudio.onloadedmetadata = () => {
+      const dur = Number.isFinite(probeAudio.duration)
+        ? Math.round(probeAudio.duration)
+        : 0;
+      if (dur > 0) {
+        setSelectedSoundMeta((prev) =>
+          prev && prev.audioUrl === localAudioUrl
+            ? { ...prev, durationSec: dur }
+            : prev
+        );
+      }
+      probeAudio.removeAttribute('src');
+    };
+
+    const resolvedLabel = onUploadPhoneMusic?.(file, (serverSound) => {
+      setSelectedSound(serverSound.label);
+      setSelectedSoundMeta((prev) => ({
+        ...prev,
+        ...serverSound,
+        audioUrl: serverSound.audioUrl || prev?.audioUrl || localAudioUrl,
+        durationSec: serverSound.durationSec || prev?.durationSec,
+      }));
     });
+    if (resolvedLabel && resolvedLabel !== fallbackLabel) {
+      setSelectedSound(resolvedLabel);
+      setSelectedSoundMeta((prev) =>
+        prev ? { ...prev, label: resolvedLabel } : prev
+      );
+    }
+
+    // Play uploaded audio immediately (and start video together if user is already in Composer)
+    if (
+      bottomTab === 'create' &&
+      capturedKind === 'video' &&
+      composerVideoRef.current
+    ) {
+      startSoundPlayback(initialMeta, composerVideoRef.current.currentTime || 0);
+      composerVideoRef.current.volume = videoVolume;
+      composerVideoRef.current.muted = videoVolume === 0;
+      void composerVideoRef.current.play().catch(() => {});
+    } else {
+      startSoundPlayback(initialMeta, 0);
+    }
+  };
+
+  const handlePublishWithUpload = async (asDraft: boolean) => {
+    if (publishLockRef.current) return;
+
+    if (asDraft) {
+      releaseComposerVideo();
+      stopStudioAudio();
+      await onPublish(buildPublishPayload(capturedKind, autoUploadedResultRef.current, postVisibility, true));
+      return;
+    }
+
+    publishLockRef.current = true;
+    setUploadError(null);
+    setIsPublishing(true);
+
+    try {
+      let verifiedUpload: MediaUploadResult | null = null;
+
+      if (capturedKind === 'video' || capturedKind === 'photo') {
+        const cached = autoUploadedResultRef.current;
+        if (
+          isVerifiedPersistentUpload(cached, capturedKind) &&
+          uploadedVisibilityRef.current === postVisibility
+        ) {
+          verifiedUpload = cached;
+        } else if (
+          autoUploadPromiseRef.current &&
+          uploadedVisibilityRef.current === postVisibility
+        ) {
+          const awaited = await autoUploadPromiseRef.current;
+          if (isVerifiedPersistentUpload(awaited, capturedKind)) {
+            verifiedUpload = awaited;
+          }
+        }
+
+        if (!verifiedUpload && selectedFileRef.current) {
+          const fresh = await startAutoUpload(selectedFileRef.current, capturedKind, postVisibility);
+          if (isVerifiedPersistentUpload(fresh, capturedKind)) {
+            verifiedUpload = fresh;
+          }
+        }
+
+        if (!verifiedUpload) {
+          setUploadStage('error');
+          setUploadError(
+            (prev) =>
+              prev ||
+              'Your media must finish uploading and pass playback verification before publishing. Tap Retry Upload.'
+          );
+          return;
+        }
+      }
+
+      setUploadStage('publishing');
+      const result = await onPublish(
+        buildPublishPayload(capturedKind, verifiedUpload, postVisibility, false)
+      );
+      if (result && result.ok === false) {
+        setUploadStage(verifiedUpload ? 'ready' : 'error');
+        setUploadError(result.error || 'Could not save and verify post. Please tap Publish again.');
+        return;
+      }
+
+      releaseComposerVideo();
+      stopStudioAudio();
+      clientRequestIdRef.current = `req_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    } finally {
+      publishLockRef.current = false;
+      setIsPublishing(false);
+    }
   };
 
   const formatTimer = (sec: number) => {
-    const m = Math.floor(sec / 60);
-    const s = sec % 60;
+    const safeSec = Math.max(0, Math.floor(sec));
+    const m = Math.floor(safeSec / 60);
+    const s = safeSec % 60;
     return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
   };
+
+  const activeStudioSound: SelectedStudioSound | null =
+    selectedSoundMeta ||
+    (selectedSound
+      ? {
+          title: selectedSound.split('—')[0].trim(),
+          label: selectedSound,
+          artist: selectedSound.includes('—')
+            ? selectedSound.split('—')[1].trim()
+            : 'Vybe Sound',
+          themeIndex: resolveThemeIndexForSound(selectedSound, filterIdx % 4),
+        }
+      : null);
 
   return (
     <div
@@ -730,12 +1128,43 @@ export function CameraCreateStudio({
       aria-label="Vybe Camera Studio"
     >
       <div className="relative w-full h-full bg-black flex flex-col overflow-hidden">
-        {/* Hidden Gallery File Input */}
+        {/* Hidden Gallery & Phone Audio File Inputs (always mounted across tabs) */}
         <input
           ref={fileInputRef}
           type="file"
-          accept="image/*,video/*"
+          accept="image/*,video/*,.mp4,.mov,.m4v,.webm,.3gp"
+          onClick={(e) => {
+            e.currentTarget.value = '';
+          }}
           onChange={handleGalleryUpload}
+          className="hidden"
+        />
+        <input
+          ref={audioUploadInputRef}
+          type="file"
+          accept="audio/*,.mp3,.m4a,.wav,.aac,.ogg,.flac"
+          onClick={(e) => {
+            e.currentTarget.value = '';
+          }}
+          onChange={handlePhoneAudioFileSelected}
+          className="hidden"
+        />
+        {/* Hidden Synced Studio Audio Player */}
+        <audio
+          ref={studioAudioRef}
+          loop
+          preload="auto"
+          onTimeUpdate={(e) => {
+            if (!selectedSoundMeta?.audioUrl) return;
+            const el = e.currentTarget;
+            if (el.currentTime < musicStartSec) {
+              el.currentTime = musicStartSec;
+            }
+          }}
+          onEnded={() => {
+            setStudioAudioPlaying(false);
+            setPreviewingSoundKey(null);
+          }}
           className="hidden"
         />
 
@@ -809,32 +1238,10 @@ export function CameraCreateStudio({
                   <X className="w-6 h-6 stroke-[2.2]" />
                 </button>
 
-                <input
-                  ref={audioUploadInputRef}
-                  type="file"
-                  accept="audio/*,.mp3,.m4a,.wav,.aac,.ogg,.flac"
-                  className="hidden"
-                  onChange={(e) => {
-                    const file = e.target.files?.[0];
-                    if (!file) return;
-                    const formatted =
-                      onUploadPhoneMusic?.(file) ||
-                      `${file.name.replace(/\.[^/.]+$/, '').replace(/[_-]+/g, ' ')} — Phone Upload`;
-                    setSelectedSound(formatted);
-                    setSoundSheetOpen(false);
-                  }}
-                />
                 <button
                   type="button"
-                  onClick={() => {
-                    if (audioUploadInputRef.current) {
-                      audioUploadInputRef.current.value = '';
-                      audioUploadInputRef.current.click();
-                    } else {
-                      setSoundSheetOpen(true);
-                    }
-                  }}
-                  title="Upload music direct from your phone"
+                  onClick={() => setSoundSheetOpen(true)}
+                  title="Choose or upload music"
                   className="px-4 py-2 min-h-[38px] rounded-full bg-black/50 backdrop-blur-md border border-white/10 flex items-center gap-2 text-xs font-bold text-white hover:bg-black/70 transition cursor-pointer max-w-[200px]"
                 >
                   <Music2 className="w-3.5 h-3.5 text-vybeCyan shrink-0" />
@@ -1844,8 +2251,14 @@ export function CameraCreateStudio({
               <button
                 type="button"
                 onClick={() => {
+                  releaseComposerVideo();
+                  pauseStudioAudioOnly();
+                  revokePreviewBlobUrl();
                   setCapturedKind(null);
                   setCapturedPreviewUrl(undefined);
+                  setCapturedPosterUrl(undefined);
+                  setVideoError(null);
+                  setVideoLoading(false);
                   setBottomTab('camera');
                 }}
                 className="text-xs font-bold text-zinc-300 hover:text-white cursor-pointer"
@@ -1868,12 +2281,12 @@ export function CameraCreateStudio({
             <div className="space-y-4 py-4 my-auto">
               {/* Preview Card */}
               <div
-                className={`relative w-full h-52 rounded-2xl overflow-hidden border flex flex-col justify-end p-4 transition ${
+                className={`relative w-full h-64 sm:h-72 rounded-2xl overflow-hidden border flex flex-col justify-end p-4 transition bg-black ${
                   studioPremiumFrame && createPremiumTools
                     ? 'border-[#A020F0] shadow-[0_0_24px_rgba(160,32,240,0.4)] ring-1 ring-[#C084FC]/60'
                     : 'border-white/15'
                 }`}
-                style={{ background: VIBE_THEMES[themeIndex].gradient }}
+                style={{ background: capturedPreviewUrl ? '#000000' : VIBE_THEMES[themeIndex].gradient }}
               >
                 {capturedPreviewUrl && capturedKind === 'photo' && (
                   <img
@@ -1882,17 +2295,170 @@ export function CameraCreateStudio({
                     className="absolute inset-0 w-full h-full object-cover"
                   />
                 )}
-                {capturedPreviewUrl && capturedKind === 'video' && (
+                {capturedPreviewUrl && capturedKind === 'video' && !videoError && (
                   <video
+                    key={capturedPreviewUrl}
                     ref={composerVideoRef}
                     src={capturedPreviewUrl}
+                    poster={capturedPosterUrl}
+                    preload="auto"
+                    loop
                     controls
                     playsInline
-                    className="absolute inset-0 w-full h-full object-cover"
+                    muted={videoVolume === 0}
+                    onLoadStart={() => {
+                      setVideoLoading(true);
+                      setVideoError(null);
+                    }}
+                    onLoadedMetadata={(e) => {
+                      const vid = e.currentTarget;
+                      vid.volume = Math.max(0, Math.min(1, videoVolume));
+                      vid.muted = videoVolume === 0;
+                      setVideoDurationSec(Number.isFinite(vid.duration) ? vid.duration : 0);
+                      setVideoLoading(false);
+                    }}
+                    onLoadedData={() => setVideoLoading(false)}
+                    onCanPlay={() => setVideoLoading(false)}
+                    onWaiting={() => setVideoLoading(true)}
+                    onPlaying={() => {
+                      setVideoLoading(false);
+                      setVideoPlaying(true);
+                    }}
+                    onTimeUpdate={(e) => {
+                      setVideoCurrentSec(e.currentTarget.currentTime);
+                    }}
+                    onPlay={(e) => {
+                      setVideoPlaying(true);
+                      if (activeStudioSound) {
+                        startSoundPlayback(
+                          activeStudioSound,
+                          e.currentTarget.currentTime || 0
+                        );
+                      }
+                    }}
+                    onPause={() => {
+                      setVideoPlaying(false);
+                      pauseStudioAudioOnly();
+                    }}
+                    onSeeked={(e) => {
+                      const audio = studioAudioRef.current;
+                      if (audio && selectedSoundMeta?.audioUrl) {
+                        const targetTime = musicStartSec + (e.currentTarget.currentTime || 0);
+                        const bounded =
+                          Number.isFinite(audio.duration) && audio.duration > 0
+                            ? targetTime % audio.duration
+                            : targetTime;
+                        try {
+                          audio.currentTime = bounded;
+                        } catch {
+                          // ignore seek before metadata
+                        }
+                      }
+                    }}
+                    onEnded={() => {
+                      setVideoPlaying(false);
+                      pauseStudioAudioOnly();
+                    }}
+                    onError={(e) => {
+                      setVideoLoading(false);
+                      setVideoPlaying(false);
+                      pauseStudioAudioOnly();
+                      const code = e.currentTarget.error?.code;
+                      setVideoError(
+                        code === 4
+                          ? 'This video codec or format could not be decoded by your browser. Please choose an MP4 (H.264) or WebM clip.'
+                          : code === 3
+                          ? 'Video playback failed while decoding the file. Try selecting another video.'
+                          : 'Unable to load this video file. Please pick another video from your gallery.'
+                      );
+                    }}
+                    className="absolute inset-0 w-full h-full object-contain bg-black"
                   />
                 )}
-                <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-transparent to-transparent pointer-events-none" />
-                <div className="relative z-10 flex items-center justify-between text-xs">
+
+                {/* Genuine Video Loading Indicator */}
+                {capturedKind === 'video' && videoLoading && !videoError && (
+                  <div
+                    data-testid="studio-video-loading"
+                    className="absolute inset-0 z-20 flex flex-col items-center justify-center bg-black/55 backdrop-blur-[2px] pointer-events-none"
+                  >
+                    <div className="w-8 h-8 rounded-full border-2 border-vybeCyan border-t-transparent animate-spin mb-2" />
+                    <span className="text-[11px] font-bold text-white">Loading video preview...</span>
+                  </div>
+                )}
+
+                {/* Clear Video Error State */}
+                {capturedKind === 'video' && videoError && (
+                  <div
+                    data-testid="studio-video-error"
+                    className="absolute inset-0 z-20 flex flex-col items-center justify-center p-4 text-center bg-black/85"
+                  >
+                    <p className="text-xs font-bold text-vybePink mb-1">Video could not be loaded</p>
+                    <p className="text-[11px] text-zinc-300 max-w-xs mb-3">{videoError}</p>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setVideoError(null);
+                          setVideoLoading(true);
+                          composerVideoRef.current?.load();
+                        }}
+                        className="px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-[11px] font-bold text-white cursor-pointer"
+                      >
+                        Retry
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => fileInputRef.current?.click()}
+                        className="px-3 py-1.5 rounded-xl bg-vybeCyan text-black text-[11px] font-extrabold cursor-pointer"
+                      >
+                        Choose Another Video
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* Play/Pause & Duration Header Overlay (does not block native video bottom controls) */}
+                {capturedKind === 'video' && capturedPreviewUrl && !videoError && (
+                  <div className="absolute top-3 left-3 right-3 z-10 flex items-center justify-between gap-2 pointer-events-none">
+                    <button
+                      type="button"
+                      data-testid="studio-video-play-toggle"
+                      onClick={() => {
+                        const vid = composerVideoRef.current;
+                        if (!vid) return;
+                        if (vid.paused) {
+                          vid.volume = Math.max(0, Math.min(1, videoVolume));
+                          vid.muted = videoVolume === 0;
+                          void vid.play().catch(() => {});
+                        } else {
+                          vid.pause();
+                        }
+                      }}
+                      className="pointer-events-auto inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-black/70 border border-white/15 text-[11px] font-bold text-white hover:border-vybeCyan cursor-pointer"
+                    >
+                      {videoPlaying ? (
+                        <>
+                          <Pause className="w-3.5 h-3.5 text-vybeCyan" />
+                          <span>Pause</span>
+                        </>
+                      ) : (
+                        <>
+                          <Play className="w-3.5 h-3.5 text-vybeCyan fill-vybeCyan" />
+                          <span>Play</span>
+                        </>
+                      )}
+                    </button>
+                    {videoDurationSec > 0 && (
+                      <span className="px-2.5 py-1 rounded-full bg-black/70 border border-white/10 text-[10px] font-mono text-zinc-200 tabular-nums">
+                        {formatTimer(videoCurrentSec)} / {formatTimer(videoDurationSec)}
+                      </span>
+                    )}
+                  </div>
+                )}
+
+                <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-transparent to-transparent pointer-events-none" />
+                <div className="relative z-10 flex items-center justify-between text-xs pointer-events-none mb-8">
                   <span className="font-bold text-white flex items-center gap-1.5">
                     <span>{userHandle}</span>
                     {studioPremiumFrame && createPremiumTools && (
@@ -1906,13 +2472,6 @@ export function CameraCreateStudio({
                   </span>
                 </div>
               </div>
-
-              {/* Hidden Synced Studio Audio Player */}
-              <audio
-                ref={studioAudioRef}
-                onEnded={() => setStudioAudioPlaying(false)}
-                className="hidden"
-              />
 
               {/* Attached Music Trim & Audio Mix Controls */}
               {(selectedSoundMeta || selectedSound) && (
@@ -1931,52 +2490,44 @@ export function CameraCreateStudio({
                       </div>
                     </div>
                     <div className="flex items-center gap-1.5 shrink-0">
-                      {selectedSoundMeta?.audioUrl && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const audio = studioAudioRef.current;
-                            if (!audio || !selectedSoundMeta.audioUrl) return;
-                            if (studioAudioPlaying) {
-                              audio.pause();
-                              composerVideoRef.current?.pause();
-                              setStudioAudioPlaying(false);
-                              return;
-                            }
-                            if (
-                              audio.src !== selectedSoundMeta.audioUrl &&
-                              !audio.src.endsWith(selectedSoundMeta.audioUrl)
-                            ) {
-                              audio.src = selectedSoundMeta.audioUrl;
-                            }
-                            audio.currentTime = musicStartSec;
-                            audio.volume = musicVolume;
-                            void audio.play().catch(() => {});
-                            if (composerVideoRef.current) {
-                              composerVideoRef.current.volume = videoVolume;
-                              void composerVideoRef.current.play().catch(() => {});
-                            }
-                            setStudioAudioPlaying(true);
-                          }}
-                          className="min-h-[36px] px-3 py-1.5 rounded-xl bg-vybeCyan text-black text-[11px] font-extrabold inline-flex items-center gap-1 cursor-pointer"
-                        >
-                          {studioAudioPlaying ? (
-                            <>
-                              <Pause className="w-3.5 h-3.5 fill-black" />
-                              <span>Pause Mix</span>
-                            </>
-                          ) : (
-                            <>
-                              <Play className="w-3.5 h-3.5 fill-black" />
-                              <span>Preview Mix</span>
-                            </>
-                          )}
-                        </button>
-                      )}
+                      <button
+                        type="button"
+                        data-testid="studio-preview-mix-btn"
+                        onClick={() => {
+                          const vid = composerVideoRef.current;
+                          if (studioAudioPlaying || videoPlaying) {
+                            pauseStudioAudioOnly();
+                            if (vid && !vid.paused) vid.pause();
+                            return;
+                          }
+                          if (capturedKind === 'video' && vid) {
+                            vid.volume = Math.max(0, Math.min(1, videoVolume));
+                            vid.muted = videoVolume === 0;
+                            startSoundPlayback(activeStudioSound, vid.currentTime || 0);
+                            void vid.play().catch(() => {});
+                          } else {
+                            startSoundPlayback(activeStudioSound, 0);
+                          }
+                        }}
+                        className="min-h-[36px] px-3 py-1.5 rounded-xl bg-vybeCyan text-black text-[11px] font-extrabold inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        {studioAudioPlaying ? (
+                          <>
+                            <Pause className="w-3.5 h-3.5 fill-black" />
+                            <span>Pause Mix</span>
+                          </>
+                        ) : (
+                          <>
+                            <Play className="w-3.5 h-3.5 fill-black" />
+                            <span>Preview Mix</span>
+                          </>
+                        )}
+                      </button>
                       <button
                         type="button"
                         onClick={() => {
                           stopStudioAudio();
+                          revokeAudioBlobUrl();
                           setSelectedSound('');
                           setSelectedSoundMeta(null);
                           setMusicStartSec(0);
@@ -2219,23 +2770,98 @@ export function CameraCreateStudio({
               </div>
             </div>
 
-            {autoUploadReady && uploadProgress === null && (
-              <div className="mb-2 px-3 py-2 rounded-xl bg-emerald-500/15 border border-emerald-400/30 text-[11px] font-bold text-emerald-300 flex items-center justify-between">
-                <span>Media uploaded automatically &amp; thumbnail ready</span>
-                <span>100% ✓</span>
+            <div className="mb-2.5 flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-black/50 border border-white/10">
+              <span className="text-[11px] font-bold text-zinc-300 flex items-center gap-1.5">
+                {postVisibility === 'private' ? (
+                  <Lock className="w-3.5 h-3.5 text-vybeCyan" />
+                ) : (
+                  <Eye className="w-3.5 h-3.5 text-vybeCyan" />
+                )}
+                Who can watch
+              </span>
+              <div className="flex items-center gap-1">
+                {(['public', 'private'] as const).map((vis) => (
+                  <button
+                    key={vis}
+                    type="button"
+                    disabled={isPublishing}
+                    onClick={() => {
+                      if (vis === postVisibility) return;
+                      setPostVisibility(vis);
+                      if (
+                        selectedFileRef.current &&
+                        (capturedKind === 'video' || capturedKind === 'photo')
+                      ) {
+                        void startAutoUpload(selectedFileRef.current, capturedKind, vis);
+                      }
+                    }}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-extrabold transition cursor-pointer ${
+                      postVisibility === vis
+                        ? 'bg-vybeCyan text-black'
+                        : 'bg-white/5 text-zinc-300 hover:bg-white/10'
+                    }`}
+                  >
+                    {vis === 'public' ? 'Public' : 'Only Me'}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {autoUploadReady && uploadProgress === null && !uploadError && (
+              <div className="mb-2 px-3 py-2 rounded-xl bg-emerald-500/15 border border-emerald-400/30 text-[11px] font-bold text-emerald-300 flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5">
+                  <Check className="w-3.5 h-3.5 shrink-0" />
+                  {capturedKind === 'video'
+                    ? autoUploadedResultRef.current?.transcoded
+                      ? 'Converted to MP4 (H.264/AAC) & playback verified'
+                      : 'MP4 uploaded to persistent storage & verified'
+                    : 'Media saved to persistent storage & verified'}
+                </span>
+                <span>100%</span>
               </div>
             )}
 
-            {uploadProgress !== null && (
+            {uploadError && (
+              <div className="mb-2 px-3 py-2.5 rounded-xl bg-rose-500/15 border border-rose-400/40 text-[11px] text-rose-200 flex items-center justify-between gap-2">
+                <span className="font-semibold leading-snug">{uploadError}</span>
+                {selectedFileRef.current && (capturedKind === 'video' || capturedKind === 'photo') && (
+                  <button
+                    type="button"
+                    disabled={uploadProgress !== null || isPublishing}
+                    onClick={() => {
+                      if (selectedFileRef.current && (capturedKind === 'video' || capturedKind === 'photo')) {
+                        void startAutoUpload(selectedFileRef.current, capturedKind, postVisibility);
+                      }
+                    }}
+                    className="px-2.5 py-1.5 rounded-lg bg-rose-500 text-white text-[10px] font-extrabold shrink-0 inline-flex items-center gap-1 cursor-pointer hover:brightness-110 disabled:opacity-50"
+                  >
+                    <RefreshCw className="w-3 h-3" />
+                    Retry Upload
+                  </button>
+                )}
+              </div>
+            )}
+
+            {(uploadProgress !== null || uploadStage === 'publishing') && (
               <div className="space-y-1 pb-2">
                 <div className="flex justify-between text-[11px] font-bold text-vybeCyan font-mono">
-                  <span>Auto-uploading media &amp; generating thumbnail...</span>
-                  <span>{uploadProgress}%</span>
+                  <span>
+                    {uploadStage === 'preparing'
+                      ? 'Preparing media & reading metadata...'
+                      : uploadStage === 'processing'
+                        ? 'Optimizing MP4 (H.264/AAC) for mobile...'
+                        : uploadStage === 'verifying'
+                          ? 'Verifying permanent playback stream...'
+                          : uploadStage === 'publishing'
+                            ? 'Saving & confirming post record...'
+                            : 'Uploading to persistent storage...'}
+                  </span>
+                  <span>{uploadStage === 'publishing' ? '99%' : `${uploadProgress ?? 0}%`}</span>
                 </div>
                 <div className="h-1.5 rounded-full bg-white/10 overflow-hidden">
                   <div
                     className="h-full bg-vybeCyan transition-all duration-200"
-                    style={{ width: `${uploadProgress}%` }}
+                    style={{ width: `${uploadStage === 'publishing' ? 99 : (uploadProgress ?? 0)}%` }}
                   />
                 </div>
               </div>
@@ -2244,7 +2870,7 @@ export function CameraCreateStudio({
             <div className="flex gap-2.5 pt-2">
               <button
                 type="button"
-                disabled={uploadProgress !== null}
+                disabled={uploadProgress !== null || isPublishing}
                 onClick={() => void handlePublishWithUpload(true)}
                 className="px-4 py-3 min-h-[46px] rounded-2xl bg-card border border-white/15 text-xs font-bold text-zinc-200 cursor-pointer disabled:opacity-50"
               >
@@ -2252,11 +2878,21 @@ export function CameraCreateStudio({
               </button>
               <button
                 type="button"
-                disabled={uploadProgress !== null}
+                disabled={uploadProgress !== null || isPublishing}
                 onClick={() => void handlePublishWithUpload(false)}
                 className="flex-1 py-3 min-h-[46px] rounded-2xl vybe-gradient-bg text-white font-display font-extrabold text-sm shadow-[0_0_25px_rgba(124,58,237,0.38)] hover:brightness-110 transition cursor-pointer disabled:opacity-50"
               >
-                {uploadProgress !== null ? 'Uploading...' : 'Publish to Feed'}
+                {uploadStage === 'publishing' || isPublishing
+                  ? 'Verifying & Publishing...'
+                  : uploadStage === 'processing'
+                    ? 'Optimizing Video...'
+                    : uploadStage === 'verifying'
+                      ? 'Verifying Stream...'
+                      : uploadProgress !== null
+                        ? 'Uploading...'
+                        : postVisibility === 'private'
+                          ? 'Save Private Vybe'
+                          : 'Publish to Feed'}
               </button>
             </div>
           </div>
@@ -2303,60 +2939,133 @@ export function CameraCreateStudio({
                   .map((s) => {
                     const chosen =
                       selectedSoundMeta?.id === s.id || selectedSound === s.label;
+                    const isPreviewing = previewingSoundKey === s.id && studioAudioPlaying;
+                    const meta: SelectedStudioSound = {
+                      id: s.id,
+                      title: s.title,
+                      label: s.label,
+                      artist: s.artist || s.uploaderHandle,
+                      audioUrl: s.audioUrl,
+                      durationSec: s.durationSec,
+                    };
                     return (
-                      <button
+                      <div
                         key={s.id}
-                        type="button"
-                        onClick={() => {
-                          setSelectedSound(s.label);
-                          setSelectedSoundMeta({
-                            id: s.id,
-                            title: s.title,
-                            label: s.label,
-                            artist: s.artist || s.uploaderHandle,
-                            audioUrl: s.audioUrl,
-                            durationSec: s.durationSec,
-                          });
-                          setMusicStartSec(0);
-                          setSoundSheetOpen(false);
-                        }}
-                        className={`w-full text-left px-3.5 py-2.5 rounded-xl border text-xs flex items-center justify-between cursor-pointer transition ${
+                        className={`w-full px-3 py-2 rounded-xl border text-xs flex items-center justify-between gap-2 transition ${
                           chosen
                             ? 'bg-vybeCyan/15 border-vybeCyan text-white font-bold'
                             : 'bg-card border-white/10 text-zinc-300 hover:border-white/25'
                         }`}
                       >
-                        <span className="truncate pr-2">
-                          🎵 {s.title} · {s.artist || s.uploaderHandle}
-                        </span>
-                        {chosen && <Check className="w-4 h-4 text-vybeCyan shrink-0" />}
-                      </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (isPreviewing) {
+                              pauseStudioAudioOnly();
+                            } else {
+                              startSoundPlayback(meta, 0, s.id);
+                            }
+                          }}
+                          aria-label={isPreviewing ? `Pause ${s.title}` : `Preview ${s.title}`}
+                          className="w-8 h-8 rounded-full bg-white/10 hover:bg-vybeCyan hover:text-black flex items-center justify-center shrink-0 cursor-pointer transition"
+                        >
+                          {isPreviewing ? (
+                            <Pause className="w-3.5 h-3.5" />
+                          ) : (
+                            <Play className="w-3.5 h-3.5 ml-0.5" />
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedSound(s.label);
+                            setSelectedSoundMeta(meta);
+                            setMusicStartSec(0);
+                            setSoundSheetOpen(false);
+                            const vid = composerVideoRef.current;
+                            if (bottomTab === 'create' && capturedKind === 'video' && vid) {
+                              vid.volume = Math.max(0, Math.min(1, videoVolume));
+                              vid.muted = videoVolume === 0;
+                              startSoundPlayback(meta, vid.currentTime || 0);
+                              void vid.play().catch(() => {});
+                            } else {
+                              startSoundPlayback(meta, 0);
+                            }
+                          }}
+                          className="flex-1 min-w-0 text-left flex items-center justify-between gap-2 cursor-pointer"
+                        >
+                          <span className="truncate">
+                            🎵 {s.title} · {s.artist || s.uploaderHandle}
+                          </span>
+                          {chosen && <Check className="w-4 h-4 text-vybeCyan shrink-0" />}
+                        </button>
+                      </div>
                     );
                   })}
-                {[...customSounds, ...SOUNDTRACK_OPTIONS].map((opt) => {
+                {[...customSounds, ...SOUNDTRACK_OPTIONS]
+                  .filter((opt) => !storedSounds.some((s) => s.label === opt))
+                  .map((opt, optIdx) => {
                   const chosen = selectedSound === opt && !selectedSoundMeta?.id;
+                  const rowKey = `curated_${opt}`;
+                  const isPreviewing = previewingSoundKey === rowKey && studioAudioPlaying;
+                  const meta: SelectedStudioSound = {
+                    title: opt.split('—')[0].trim(),
+                    label: opt,
+                    artist: opt.includes('—') ? opt.split('—')[1].trim() : 'Vybe Sound',
+                    themeIndex: resolveThemeIndexForSound(opt, optIdx % 4),
+                  };
                   return (
-                    <button
+                    <div
                       key={opt}
-                      type="button"
-                      onClick={() => {
-                        setSelectedSound(opt);
-                        setSelectedSoundMeta({
-                          title: opt.split('—')[0].trim(),
-                          label: opt,
-                          artist: opt.includes('—') ? opt.split('—')[1].trim() : 'Vybe Sound',
-                        });
-                        setSoundSheetOpen(false);
-                      }}
-                      className={`w-full text-left px-3.5 py-2.5 rounded-xl border text-xs flex items-center justify-between cursor-pointer transition ${
+                      className={`w-full px-3 py-2 rounded-xl border text-xs flex items-center justify-between gap-2 transition ${
                         chosen
                           ? 'bg-vybeCyan/15 border-vybeCyan text-white font-bold'
                           : 'bg-card border-white/10 text-zinc-300 hover:border-white/25'
                       }`}
                     >
-                      <span className="truncate pr-2">🎵 {opt}</span>
-                      {chosen && <Check className="w-4 h-4 text-vybeCyan shrink-0" />}
-                    </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (isPreviewing) {
+                            pauseStudioAudioOnly();
+                          } else {
+                            startSoundPlayback(meta, 0, rowKey);
+                          }
+                        }}
+                        aria-label={isPreviewing ? `Pause ${meta.title}` : `Preview ${meta.title}`}
+                        className="w-8 h-8 rounded-full bg-white/10 hover:bg-vybeCyan hover:text-black flex items-center justify-center shrink-0 cursor-pointer transition"
+                      >
+                        {isPreviewing ? (
+                          <Pause className="w-3.5 h-3.5" />
+                        ) : (
+                          <Play className="w-3.5 h-3.5 ml-0.5" />
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedSound(opt);
+                          setSelectedSoundMeta(meta);
+                          setMusicStartSec(0);
+                          setSoundSheetOpen(false);
+                          const vid = composerVideoRef.current;
+                          if (bottomTab === 'create' && capturedKind === 'video' && vid) {
+                            vid.volume = Math.max(0, Math.min(1, videoVolume));
+                            vid.muted = videoVolume === 0;
+                            startSoundPlayback(meta, vid.currentTime || 0);
+                            void vid.play().catch(() => {});
+                          } else {
+                            startSoundPlayback(meta, 0);
+                          }
+                        }}
+                        className="flex-1 min-w-0 text-left flex items-center justify-between gap-2 cursor-pointer"
+                      >
+                        <span className="truncate">🎵 {opt}</span>
+                        {chosen && <Check className="w-4 h-4 text-vybeCyan shrink-0" />}
+                      </button>
+                    </div>
                   );
                 })}
               </div>

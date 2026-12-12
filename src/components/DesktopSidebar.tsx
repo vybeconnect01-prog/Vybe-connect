@@ -24,6 +24,8 @@ import { AppSection, FeedMode, UserProfile } from '../types/vybe';
 import { getInitials } from '../utils/formatters';
 import { PWAInstallButton } from './PWAInstallBanner';
 import { VybePremiumBadge } from './VybePremiumBadge';
+import { VerifiedBadge } from './VerifiedBadge';
+import { isOfficialVybeAccount } from '../utils/verification';
 
 interface DesktopSidebarProps {
   activeSection: AppSection;
@@ -326,8 +328,14 @@ export function DesktopSidebar({
               </div>
             </div>
             <div className="min-w-0">
-              <div className="flex items-center gap-1.5">
+              <div className="flex items-center gap-1 min-w-0">
                 <div className="text-xs font-bold text-white truncate">{user.name}</div>
+                {user.verified && (
+                  <VerifiedBadge
+                    size="xs"
+                    isOfficial={isOfficialVybeAccount({ uid: user.uid })}
+                  />
+                )}
                 {premiumActive && showPremiumBadge && (
                   <VybePremiumBadge active size="xs" />
                 )}

@@ -126,7 +126,7 @@ service cloud.firestore {
           'totalEarningsKes', 'pendingEarningsKes', 'availableEarningsKes', 'withdrawnKes', 'updatedAt'
         ]) &&
         data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 &&
-        data.purchasedCoins is int && data.purchasedCoins >= 0 && data.purchasedCoins <= 10000000000000000 &&
+        data.purchasedCoins is int && data.purchasedCoins >= 0 && data.purchasedCoins <= 100000000 &&
         (!('bonusCoins' in data) || (data.bonusCoins is int && data.bonusCoins >= 0 && data.bonusCoins <= 100000000)) &&
         data.giftSpendingVc is int && data.giftSpendingVc >= 0 &&
         (!('bonusSpendingVc' in data) || (data.bonusSpendingVc is int && data.bonusSpendingVc >= 0)) &&
@@ -264,13 +264,36 @@ service cloud.firestore {
 
     function isValidMessage(data) {
       return data.keys().hasAll(['threadId', 'senderUid', 'senderHandle', 'text', 'messageType', 'createdAt']) &&
-        data.keys().hasOnly(['threadId', 'senderUid', 'senderHandle', 'recipientHandle', 'text', 'messageType', 'createdAt']) &&
-        data.threadId is string && data.threadId.size() <= 128 &&
-        data.senderUid is string && data.senderUid == request.auth.uid &&
-        data.senderHandle is string && data.senderHandle.size() <= 40 &&
-        (!('recipientHandle' in data) || (data.recipientHandle is string && data.recipientHandle.size() <= 40)) &&
-        data.text is string && data.text.size() >= 1 && data.text.size() <= 1000 &&
-        data.messageType in ['text', 'voice', 'image', 'file'] &&
+        data.keys().hasOnly([
+          'messageId', 'conversationId', 'threadId', 'senderUid', 'senderHandle', 'recipientUid', 'recipientHandle',
+          'text', 'messageType', 'deliveryStatus', 'readStatus', 'deliveredAt', 'readAt', 'updatedAt',
+          'mediaUrl', 'mimeType', 'fileName', 'fileSize', 'durationSec', 'clientRequestId',
+          'e2eeVersion', 'e2eeSenderPubJwk', 'e2eeIv', 'e2eeMac', 'createdAt'
+        ]) &&
+        (!('messageId' in data) || (data.messageId is string && data.messageId.size() >= 1 && data.messageId.size() <= 128)) &&
+        (!('conversationId' in data) || (data.conversationId is string && data.conversationId.size() >= 1 && data.conversationId.size() <= 128)) &&
+        data.threadId is string && data.threadId.size() >= 1 && data.threadId.size() <= 128 &&
+        data.senderUid is string && data.senderUid.size() >= 1 && data.senderUid.size() <= 128 &&
+        data.senderHandle is string && data.senderHandle.size() <= 60 &&
+        (!('recipientUid' in data) || (data.recipientUid is string && data.recipientUid.size() >= 1 && data.recipientUid.size() <= 128)) &&
+        (!('recipientHandle' in data) || (data.recipientHandle is string && data.recipientHandle.size() <= 60)) &&
+        data.text is string && data.text.size() >= 1 && data.text.size() <= 4096 &&
+        data.messageType in ['text', 'voice', 'image', 'video', 'file'] &&
+        (!('deliveryStatus' in data) || data.deliveryStatus in ['sent', 'delivered', 'read']) &&
+        (!('readStatus' in data) || data.readStatus is bool) &&
+        (!('deliveredAt' in data) || data.deliveredAt is timestamp) &&
+        (!('readAt' in data) || data.readAt is timestamp) &&
+        (!('updatedAt' in data) || data.updatedAt is timestamp) &&
+        (!('mediaUrl' in data) || (data.mediaUrl is string && data.mediaUrl.size() <= 1000)) &&
+        (!('mimeType' in data) || (data.mimeType is string && data.mimeType.size() <= 120)) &&
+        (!('fileName' in data) || (data.fileName is string && data.fileName.size() <= 160)) &&
+        (!('fileSize' in data) || (data.fileSize is int && data.fileSize >= 0 && data.fileSize <= 26214400)) &&
+        (!('durationSec' in data) || (data.durationSec is number && data.durationSec >= 0 && data.durationSec <= 3600)) &&
+        (!('clientRequestId' in data) || (data.clientRequestId is string && data.clientRequestId.size() <= 80)) &&
+        (!('e2eeVersion' in data) || (data.e2eeVersion is string && data.e2eeVersion.size() <= 32)) &&
+        (!('e2eeSenderPubJwk' in data) || (data.e2eeSenderPubJwk is string && data.e2eeSenderPubJwk.size() <= 1024)) &&
+        (!('e2eeIv' in data) || (data.e2eeIv is string && data.e2eeIv.size() <= 128)) &&
+        (!('e2eeMac' in data) || (data.e2eeMac is string && data.e2eeMac.size() <= 256)) &&
         data.createdAt is timestamp;
     }
 
@@ -321,8 +344,8 @@ service cloud.firestore {
 
     // 1. Public creator profiles (No PII) + Private PII subcollection
     match /users/{userId} {
-      allow get: if isValidId(userId) && (isSignedIn() || existing().accountStatus == 'active');
-      allow list: if isSignedIn();
+      allow get: if isValidId(userId) && (existing().accountStatus == 'active' || isOwner(userId) || isAdmin());
+      allow list: if isAdmin() || (isSignedIn() && (existing().accountStatus == 'active' || existing().uid == request.auth.uid));
       allow create: if isValidId(userId) && isVerifiedUser() && isOwner(userId) &&
         isValidUserProfile(incoming()) &&
         incoming().uid == request.auth.uid &&
@@ -367,8 +390,8 @@ service cloud.firestore {
 
     // 2. Videos & nested Comments
     match /videos/{videoId} {
-      allow get: if isValidId(videoId);
-      allow list: if existing().status == 'published' || isAdmin();
+      allow get: if isValidId(videoId) && (existing().status == 'published' || (isSignedIn() && existing().authorUid == request.auth.uid) || isAdmin());
+      allow list: if existing().status == 'published' || (isSignedIn() && existing().authorUid == request.auth.uid) || isAdmin();
       allow create: if isValidId(videoId) && isVerifiedUser() &&
         isValidVideo(incoming()) &&
         incoming().authorUid == request.auth.uid &&
@@ -390,8 +413,8 @@ service cloud.firestore {
       allow delete: if isValidId(videoId) && (isAdmin() || (isVerifiedUser() && existing().authorUid == request.auth.uid));
 
       match /comments/{commentId} {
-        allow get: if isValidId(videoId) && isValidId(commentId);
-        allow list: if isValidId(videoId);
+        allow get: if isValidId(videoId) && isValidId(commentId) && (get(/databases/$(database)/documents/videos/$(videoId)).data.status == 'published' || isAdmin());
+        allow list: if get(/databases/$(database)/documents/videos/$(videoId)).data.status == 'published' || isAdmin();
         allow create: if isValidId(videoId) && isValidId(commentId) && isVerifiedUser() &&
           isValidComment(incoming()) &&
           incoming().videoId == videoId &&
@@ -402,14 +425,14 @@ service cloud.firestore {
       }
     }
 
-    // 3. Wallets (Owner or Admin only)
+    // 3. Wallets (Owner or Admin only; client cannot mint coins or earnings)
     match /wallets/{userId} {
       allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
       allow list: if isAdmin() || (isSignedIn() && existing().uid == request.auth.uid);
       allow create: if isValidId(userId) && isVerifiedUser() && isOwner(userId) &&
         isValidWallet(incoming()) &&
         incoming().uid == request.auth.uid &&
-        (incoming().purchasedCoins == 0 || incoming().purchasedCoins == 1000000000000000) &&
+        incoming().purchasedCoins == 0 &&
         incoming().get('bonusCoins', 0) == 0 &&
         incoming().giftSpendingVc == 0 &&
         incoming().get('bonusSpendingVc', 0) == 0 &&
@@ -427,6 +450,10 @@ service cloud.firestore {
               'purchasedCoins', 'bonusCoins', 'giftSpendingVc', 'bonusSpendingVc',
               'pendingEarningsKes', 'availableEarningsKes', 'updatedAt'
             ]) &&
+            incoming().purchasedCoins <= existing().purchasedCoins &&
+            incoming().get('bonusCoins', 0) <= existing().get('bonusCoins', 0) &&
+            incoming().giftSpendingVc >= existing().giftSpendingVc &&
+            incoming().get('bonusSpendingVc', 0) >= existing().get('bonusSpendingVc', 0) &&
             incoming().get('withdrawnKes', 0) == existing().get('withdrawnKes', 0) &&
             incoming().get('totalEarningsKes', 0) == existing().get('totalEarningsKes', 0) &&
             incoming().availableEarningsKes <= existing().availableEarningsKes &&
@@ -443,20 +470,32 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // 4. Financial Ledger Transactions (Append-only)
+    // 4. Financial Ledger Transactions (Append-only; verified coin/earnings credits restricted to Admin)
     match /transactions/{txId} {
       allow get: if isValidId(txId) && (isOwner(existing().uid) || isAdmin());
       allow list: if isAdmin() || (isSignedIn() && existing().uid == request.auth.uid);
       allow create: if isValidId(txId) && isVerifiedUser() &&
         isValidTransaction(incoming()) &&
-        incoming().createdAt == request.time;
+        incoming().createdAt == request.time && (
+          isAdmin() || (
+            isOwner(incoming().uid) &&
+            incoming().txType in ['gift_sent', 'withdrawal']
+          )
+        );
       allow update: if isAdmin();
       allow delete: if false;
     }
 
-    // 5. Virtual Gift Events
+    // 5. Virtual Gift Events (Participants or Admin only)
     match /giftEvents/{giftId} {
-      allow get: if isValidId(giftId) && isSignedIn();
+      allow get: if isValidId(giftId) && (
+        isAdmin() || (
+          isSignedIn() && (
+            existing().senderUid == request.auth.uid ||
+            ('recipientUid' in existing() && existing().recipientUid == request.auth.uid)
+          )
+        )
+      );
       allow list: if isAdmin() || (
         isSignedIn() && (
           existing().senderUid == request.auth.uid ||
@@ -487,8 +526,8 @@ service cloud.firestore {
 
     // 7. Communities
     match /communities/{communityId} {
-      allow get: if isValidId(communityId);
-      allow list: if existing().visibility == 'public' || isSignedIn();
+      allow get: if isValidId(communityId) && (existing().visibility == 'public' || (isSignedIn() && existing().ownerUid == request.auth.uid) || isAdmin());
+      allow list: if existing().visibility == 'public' || (isSignedIn() && existing().ownerUid == request.auth.uid) || isAdmin();
       allow create: if isValidId(communityId) && isVerifiedUser() &&
         isValidCommunity(incoming()) &&
         incoming().ownerUid == request.auth.uid &&
@@ -498,7 +537,7 @@ service cloud.firestore {
         incoming().ownerUid == existing().ownerUid && (
           isAdmin() ||
           existing().ownerUid == request.auth.uid ||
-          incoming().diff(existing()).affectedKeys().hasOnly(['membersCount'])
+          (existing().visibility == 'public' && incoming().diff(existing()).affectedKeys().hasOnly(['membersCount']))
         );
       allow delete: if isValidId(communityId) && (isAdmin() || (isVerifiedUser() && existing().ownerUid == request.auth.uid));
     }
@@ -520,15 +559,37 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // 9. Direct & Group Messages
+    // 9. Direct & Group Messages (Strict participant-only isolation; admins excluded from reading user DMs)
     match /messages/{messageId} {
-      allow get: if isValidId(messageId) && (isOwner(existing().senderUid) || isAdmin());
-      allow list: if isAdmin() || (isSignedIn() && existing().senderUid == request.auth.uid);
+      allow get: if isValidId(messageId) && isSignedIn() && (
+        existing().senderUid == request.auth.uid ||
+        ('recipientUid' in existing() && existing().recipientUid == request.auth.uid)
+      );
+      allow list: if isSignedIn() && (
+        existing().senderUid == request.auth.uid ||
+        ('recipientUid' in existing() && existing().recipientUid == request.auth.uid)
+      );
       allow create: if isValidId(messageId) && isVerifiedUser() &&
         isValidMessage(incoming()) &&
+        incoming().senderUid == request.auth.uid &&
+        (!('deliveryStatus' in incoming()) || incoming().deliveryStatus == 'sent') &&
+        (!('readStatus' in incoming()) || incoming().readStatus == false) &&
+        (incoming().threadId.matches('^grp-.*') || ('recipientUid' in incoming() && incoming().recipientUid.size() >= 1)) &&
         incoming().createdAt == request.time;
-      allow update: if false;
-      allow delete: if isValidId(messageId) && (isAdmin() || (isVerifiedUser() && existing().senderUid == request.auth.uid));
+      allow update: if isValidId(messageId) && isVerifiedUser() &&
+        'recipientUid' in existing() &&
+        existing().recipientUid == request.auth.uid &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['deliveryStatus', 'readStatus', 'deliveredAt', 'readAt', 'updatedAt']) &&
+        incoming().senderUid == existing().senderUid &&
+        incoming().recipientUid == existing().recipientUid &&
+        incoming().threadId == existing().threadId &&
+        incoming().createdAt == existing().createdAt &&
+        (!('deliveryStatus' in incoming()) || incoming().deliveryStatus in ['delivered', 'read']) &&
+        (!('readStatus' in incoming()) || incoming().readStatus is bool) &&
+        (!('deliveredAt' in incoming()) || incoming().deliveredAt is timestamp) &&
+        (!('readAt' in incoming()) || incoming().readAt is timestamp) &&
+        incoming().updatedAt == request.time;
+      allow delete: if isValidId(messageId) && isVerifiedUser() && existing().senderUid == request.auth.uid;
     }
 
     // 10. Live Streams

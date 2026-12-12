@@ -50,6 +50,7 @@ import {
   formatKesAmount,
   formatKesCurrency,
   formatUsdAmount,
+  formatVc,
   internalUnitToUsd,
 } from '../data/giftCatalogue';
 import {
@@ -61,8 +62,14 @@ import {
 } from '../data/legalDocuments';
 import { COIN_PACKAGES, HELP_FAQS } from '../data/seedData';
 import { uploadMediaWithFallback } from '../lib/mediaUpload';
+import { adminSetUserVerifiedInFirestore } from '../lib/vybeFirestore';
+import { VerifiedBadge } from './VerifiedBadge';
+import { isOfficialVybeAccount } from '../utils/verification';
 import {
+  AdminAuditLogRecord,
   AdminDiscoveryAnalytics,
+  AdminFinancialRangePreset,
+  AdminFinancialReport,
   AdminPremiumOverview,
   AdminUserRecord,
   CoinPackage,
@@ -80,6 +87,7 @@ import {
   SupportTicket,
   UserProfile,
   UserSubscriptionState,
+  VipLimitRequestRecord,
   VybePost,
   WithdrawalAuditLog,
   WithdrawalRecord,
@@ -689,6 +697,8 @@ interface SettingsAndHelpViewProps {
   onResetRecommendations?: () => void;
   watchHistoryPaused?: boolean;
   blockedAccountsCount?: number;
+  onExportPrivacyData?: () => Promise<void> | void;
+  onDeleteAccount?: () => Promise<void> | void;
   onOpenAuth?: () => void;
   onSignOut?: () => void;
 }
@@ -722,6 +732,8 @@ export function SettingsAndHelpView({
   onResetRecommendations,
   watchHistoryPaused = false,
   blockedAccountsCount = 0,
+  onExportPrivacyData,
+  onDeleteAccount,
   onOpenAuth,
   onSignOut,
 }: SettingsAndHelpViewProps) {
@@ -731,6 +743,9 @@ export function SettingsAndHelpView({
   const [privacyOpen, setPrivacyOpen] = useState(false);
   const [securityOpen, setSecurityOpen] = useState(false);
   const [freedLabel, setFreedLabel] = useState<string | null>(null);
+  const [deleteOpen, setDeleteOpen] = useState(false);
+  const [deleteConfirmText, setDeleteConfirmText] = useState('');
+  const [privacyActionBusy, setPrivacyActionBusy] = useState(false);
 
   useEffect(() => {
     setAllowMessagesFrom(user.allowMessagesFrom);
@@ -1002,6 +1017,95 @@ export function SettingsAndHelpView({
                 </form>
               )}
             </div>
+
+            {isAuthenticated && onExportPrivacyData && (
+              <button
+                type="button"
+                disabled={privacyActionBusy}
+                onClick={async () => {
+                  setPrivacyActionBusy(true);
+                  try {
+                    await onExportPrivacyData();
+                  } finally {
+                    setPrivacyActionBusy(false);
+                  }
+                }}
+                className="w-full px-4 py-3.5 min-h-[54px] flex items-center justify-between gap-3 hover:bg-white/[0.03] transition cursor-pointer text-left disabled:opacity-60"
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-9 h-9 rounded-xl bg-vybeCyan/15 border border-vybeCyan/30 flex items-center justify-center shrink-0">
+                    <Download className="w-4 h-4 text-vybeCyan" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold text-white">Download My Account Data</div>
+                    <div className="text-[11px] text-zinc-400 truncate">
+                      Export profile, wallet, messages, and privacy snapshot (JSON)
+                    </div>
+                  </div>
+                </div>
+                <ChevronRight className="w-4 h-4 text-zinc-500 shrink-0" />
+              </button>
+            )}
+
+            {isAuthenticated && onDeleteAccount && (
+              <div>
+                <button
+                  type="button"
+                  onClick={() => setDeleteOpen((v) => !v)}
+                  className="w-full px-4 py-3.5 min-h-[54px] flex items-center justify-between gap-3 hover:bg-rose-500/10 transition cursor-pointer text-left"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="w-9 h-9 rounded-xl bg-rose-500/15 border border-rose-500/35 flex items-center justify-center shrink-0">
+                      <Trash2 className="w-4 h-4 text-rose-300" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-xs font-bold text-rose-200">Delete Account &amp; Personal Data</div>
+                      <div className="text-[11px] text-zinc-400 truncate">
+                        Permanently erase private media, DMs, profile PII &amp; close account
+                      </div>
+                    </div>
+                  </div>
+                  <ChevronDown
+                    className={`w-4 h-4 text-rose-400/70 shrink-0 transition-transform ${
+                      deleteOpen ? 'rotate-180' : ''
+                    }`}
+                  />
+                </button>
+                {deleteOpen && (
+                  <div className="px-4 pb-4 pt-3 bg-rose-950/20 border-t border-rose-500/20 space-y-2.5">
+                    <p className="text-[11px] text-rose-200/90 leading-relaxed">
+                      This permanently deletes your private encrypted media, direct messages, social posts, and personal profile data. Required financial ledger references are anonymized for compliance. Type <strong>DELETE</strong> to confirm.
+                    </p>
+                    <div className="flex gap-2">
+                      <input
+                        type="text"
+                        value={deleteConfirmText}
+                        onChange={(e) => setDeleteConfirmText(e.target.value)}
+                        placeholder="Type DELETE"
+                        className="flex-1 bg-black/40 border border-rose-500/35 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-rose-400"
+                      />
+                      <button
+                        type="button"
+                        disabled={privacyActionBusy || deleteConfirmText.trim() !== 'DELETE'}
+                        onClick={async () => {
+                          setPrivacyActionBusy(true);
+                          try {
+                            await onDeleteAccount();
+                            setDeleteOpen(false);
+                            setDeleteConfirmText('');
+                          } finally {
+                            setPrivacyActionBusy(false);
+                          }
+                        }}
+                        className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-extrabold cursor-pointer disabled:opacity-40"
+                      >
+                        {privacyActionBusy ? 'Deleting...' : 'Confirm Delete'}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
 
@@ -1458,6 +1562,25 @@ export function AdminDashboardView({
   } | null>(null);
   const [draftPackages, setDraftPackages] = useState<CoinPackage[]>(coinPackages);
   const [packageSaveMessage, setPackageSaveMessage] = useState<string | null>(null);
+  const [financialRange, setFinancialRange] = useState<AdminFinancialRangePreset>('30d');
+  const [customFromDate, setCustomFromDate] = useState<string>(() =>
+    new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10)
+  );
+  const [customToDate, setCustomToDate] = useState<string>(() =>
+    new Date().toISOString().slice(0, 10)
+  );
+  const [financialReport, setFinancialReport] = useState<AdminFinancialReport | null>(null);
+  const [financialReportLoading, setFinancialReportLoading] = useState(false);
+  const [serverAdminAuditLogs, setServerAdminAuditLogs] = useState<AdminAuditLogRecord[]>([]);
+  const [ledgerIntegrity, setLedgerIntegrity] = useState<{
+    walletLedgerCount: number;
+    walletLedgerValid: boolean;
+    adminAuditCount: number;
+    adminAuditValid: boolean;
+  } | null>(null);
+  const [backupBusy, setBackupBusy] = useState(false);
+  const [reviewActionNotice, setReviewActionNotice] = useState<string | null>(null);
+  const [reviewBusyKey, setReviewBusyKey] = useState<string | null>(null);
   const [serverSummary, setServerSummary] = useState<{
     totalGiftsSent: number;
     totalGrossGiftKes: number;
@@ -1481,6 +1604,19 @@ export function AdminDashboardView({
     setDraftPackages(coinPackages);
   }, [coinPackages]);
 
+  const buildFinancialQuery = (
+    range: AdminFinancialRangePreset = financialRange,
+    from: string = customFromDate,
+    to: string = customToDate
+  ) => {
+    const params = new URLSearchParams({ range });
+    if (range === 'custom') {
+      if (from) params.set('from', `${from}T00:00:00.000Z`);
+      if (to) params.set('to', `${to}T23:59:59.999Z`);
+    }
+    return params.toString();
+  };
+
   useEffect(() => {
     if (!isAdmin || !getAuthToken) return;
     let cancelled = false;
@@ -1489,11 +1625,13 @@ export function AdminDashboardView({
         const token = await getAuthToken();
         if (!token || cancelled) return;
         const headers = { Authorization: `Bearer ${token}` };
+        setFinancialReportLoading(true);
+        const finQuery = buildFinancialQuery(financialRange, customFromDate, customToDate);
         const [whRes, repRes, usrRes, finRes, wdRes, healthRes] = await Promise.all([
           fetch('/api/payments/webhooks', { headers }),
           fetch('/api/moderation/reports', { headers }),
           fetch('/api/admin/users', { headers }),
-          fetch('/api/admin/financial-report', { headers }),
+          fetch(`/api/admin/financial-report?${finQuery}`, { headers }),
           fetch('/api/admin/withdrawals', { headers }),
           fetch('/api/health'),
         ]);
@@ -1567,7 +1705,14 @@ export function AdminDashboardView({
                 createdAt: string;
               }[];
             };
+            report?: AdminFinancialReport;
           };
+          if (finData.report) {
+            setFinancialReport(finData.report);
+            if (Array.isArray(finData.report.auditLogs)) {
+              setServerAdminAuditLogs(finData.report.auditLogs);
+            }
+          }
           if (finData.summary) {
             setServerSummary({
               totalGiftsSent: Number(finData.summary.totalGiftsSent ?? 0),
@@ -1592,6 +1737,28 @@ export function AdminDashboardView({
           }
           if (Array.isArray(finData.summary?.suspiciousActivities)) {
             setSuspiciousAlerts(finData.summary.suspiciousActivities);
+          }
+        }
+        if (!cancelled) setFinancialReportLoading(false);
+        if (tab === 'logs') {
+          const [logsRes, intRes] = await Promise.all([
+            fetch('/api/admin/audit-logs?limit=200', { headers }),
+            fetch('/api/admin/security/integrity', { headers }),
+          ]);
+          if (logsRes.ok && !cancelled) {
+            const logsData = (await logsRes.json()) as { auditLogs?: AdminAuditLogRecord[] };
+            if (Array.isArray(logsData.auditLogs)) {
+              setServerAdminAuditLogs(logsData.auditLogs);
+            }
+          }
+          if (intRes.ok && !cancelled) {
+            const intData = (await intRes.json()) as {
+              walletLedgerCount: number;
+              walletLedgerValid: boolean;
+              adminAuditCount: number;
+              adminAuditValid: boolean;
+            };
+            setLedgerIntegrity(intData);
           }
         }
         if (tab === 'moderation') {
@@ -1629,13 +1796,16 @@ export function AdminDashboardView({
           if (!cancelled) setDiscoveryAnalyticsLoading(false);
         }
       } catch {
-        if (!cancelled) setDiscoveryAnalyticsLoading(false);
+        if (!cancelled) {
+          setDiscoveryAnalyticsLoading(false);
+          setFinancialReportLoading(false);
+        }
       }
     })();
     return () => {
       cancelled = true;
     };
-  }, [isAdmin, getAuthToken, tab]);
+  }, [isAdmin, getAuthToken, tab, financialRange, customFromDate, customToDate]);
 
   // Economy & Fraud Form State
   const [draftConfig, setDraftConfig] = useState<EconomyConfig>(economyConfig);
@@ -1666,14 +1836,14 @@ export function AdminDashboardView({
   const [newGiftForm, setNewGiftForm] = useState<GiftTier>({
     id: '',
     name: '',
-    category: sortedCategories[0]?.name || 'Royal Collection',
+    category: sortedCategories[0]?.name || 'Love & Romance',
     emoji: '🎁',
     artworkUrl: '',
     model3dUrl: '',
     minorRestricted: false,
-    costVc: 100,
-    kesValue: 100,
-    usdValue: 0.77,
+    costVc: 200,
+    kesValue: 260,
+    usdValue: 2,
     rarity: 'Starter',
     animationType: 'lightweight',
     animationAsset: 'float-pulse-v1',
@@ -1761,7 +1931,31 @@ export function AdminDashboardView({
     onLoaded(uploaded.url);
   };
 
-  const handleExportRevenueCsv = () => {
+  const handleExportRevenueCsv = async () => {
+    if (getAuthToken) {
+      try {
+        const token = await getAuthToken();
+        if (token) {
+          const finQuery = buildFinancialQuery(financialRange, customFromDate, customToDate);
+          const res = await fetch(`/api/admin/financial-report.csv?${finQuery}`, {
+            headers: { Authorization: `Bearer ${token}` },
+          });
+          if (res.ok) {
+            const csvText = await res.text();
+            const blob = new Blob([csvText], { type: 'text/csv;charset=utf-8;' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = `vybe-connect-financial-report-${financialRange}-${new Date().toISOString().slice(0, 10)}.csv`;
+            a.click();
+            URL.revokeObjectURL(url);
+            return;
+          }
+        }
+      } catch {
+        // Fallback below
+      }
+    }
     const headers = [
       'ID',
       'Type',
@@ -1794,6 +1988,104 @@ export function AdminDashboardView({
     a.download = `vybe-connect-revenue-report-${new Date().toISOString().slice(0, 10)}.csv`;
     a.click();
     URL.revokeObjectURL(url);
+  };
+
+  const handleReviewHighValueDeposit = async (
+    reference: string,
+    decision: 'approved' | 'rejected'
+  ) => {
+    const token = await getAuthToken?.();
+    if (!token) return;
+    setReviewBusyKey(`dep:${reference}`);
+    setReviewActionNotice(null);
+    try {
+      const res = await fetch(
+        `/api/admin/deposits/${encodeURIComponent(reference)}/review`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ decision }),
+        }
+      );
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        setReviewActionNotice(data.error || 'Unable to review deposit.');
+        return;
+      }
+      setFinancialReport((prev) =>
+        prev
+          ? {
+              ...prev,
+              pendingDepositReviews: prev.pendingDepositReviews.filter(
+                (d) => d.reference !== reference
+              ),
+              kpis: {
+                ...prev.kpis,
+                pendingHighValueDepositsCount: Math.max(
+                  0,
+                  prev.kpis.pendingHighValueDepositsCount - 1
+                ),
+              },
+            }
+          : prev
+      );
+      setReviewActionNotice(`Deposit ${reference} marked ${decision}.`);
+    } finally {
+      setReviewBusyKey(null);
+    }
+  };
+
+  const handleReviewVipRequest = async (
+    reqItem: VipLimitRequestRecord,
+    decision: 'approved' | 'rejected'
+  ) => {
+    const token = await getAuthToken?.();
+    if (!token) return;
+    setReviewBusyKey(`vip:${reqItem.id}`);
+    setReviewActionNotice(null);
+    try {
+      const res = await fetch(
+        `/api/admin/vip-limit-requests/${encodeURIComponent(reqItem.id)}/review`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ decision }),
+        }
+      );
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        setReviewActionNotice(data.error || 'Unable to review VIP limit request.');
+        return;
+      }
+      setFinancialReport((prev) =>
+        prev
+          ? {
+              ...prev,
+              vipLimitRequests: prev.vipLimitRequests.map((r) =>
+                r.id === reqItem.id ? { ...r, status: decision } : r
+              ),
+              kpis: {
+                ...prev.kpis,
+                pendingVipRequestsCount: Math.max(
+                  0,
+                  prev.kpis.pendingVipRequestsCount - (reqItem.status === 'pending' ? 1 : 0)
+                ),
+              },
+            }
+          : prev
+      );
+      setReviewActionNotice(
+        `VIP deposit limit ($${reqItem.requestedMaxUsd.toLocaleString()}) for ${reqItem.handle} ${decision}.`
+      );
+    } finally {
+      setReviewBusyKey(null);
+    }
   };
 
   if (!isAdmin) {
@@ -2162,15 +2454,15 @@ export function AdminDashboardView({
                     setNewGiftForm({
                       id: `gift_custom_${Date.now().toString().slice(-5)}`,
                       name: '',
-                      category: sortedCategories[0]?.name || 'Royal Collection',
+                      category: sortedCategories[0]?.name || 'Love & Romance',
                       emoji: '🎁',
                       artworkUrl: '',
                       model3dUrl: '',
                       minorRestricted: false,
-                      costVc: 250,
-                      kesValue: 250,
-                      usdValue: 1.92,
-                      rarity: 'Premium',
+                      costVc: 2000,
+                      kesValue: 2600,
+                      usdValue: 20,
+                      rarity: 'Gold',
                       animationType: 'animated_sound',
                       animationAsset: 'sparkle-burst-v1',
                       soundEffect: 'sparkle',
@@ -2267,13 +2559,21 @@ export function AdminDashboardView({
                         }
                         className="bg-card border border-white/10 rounded-xl px-3 py-2 text-xs text-white"
                       >
-                        {(['Starter', 'Premium', 'VIP', 'Luxury', 'Ultra-Exclusive'] as const).map(
-                          (r) => (
-                            <option key={r} value={r}>
-                              Rarity: {r}
-                            </option>
-                          )
-                        )}
+                        {(
+                          [
+                            'Starter',
+                            'Silver',
+                            'Gold',
+                            'Premium',
+                            'Elite',
+                            'Royal',
+                            'Legendary',
+                          ] as const
+                        ).map((r) => (
+                          <option key={r} value={r}>
+                            Tier: {r}
+                          </option>
+                        ))}
                       </select>
 
                       <select
@@ -2525,7 +2825,22 @@ export function AdminDashboardView({
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
               <div>
                 <label className="block text-xs text-zinc-400 mb-1">
-                  Exchange Rate (VC per $1 USD)
+                  VC per $1 USD (Official: 100)
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  value={draftConfig.vcPerUsd ?? 100}
+                  onChange={(e) =>
+                    setDraftConfig((c) => ({ ...c, vcPerUsd: Math.max(1, Number(e.target.value)) }))
+                  }
+                  className="w-full bg-surface border border-white/10 rounded-xl px-3 py-2 text-xs text-vybeCyan font-mono"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs text-zinc-400 mb-1">
+                  KES per $1 USD (Settlement Ref)
                 </label>
                 <input
                   type="number"
@@ -2592,11 +2907,171 @@ export function AdminDashboardView({
 
               <div>
                 <label className="block text-xs text-zinc-400 mb-1">
-                  Minimum Gift (VC Coins)
+                  Min Deposit (USD)
                 </label>
                 <input
                   type="number"
-                  min={1}
+                  step="0.5"
+                  min={0.5}
+                  value={draftConfig.minDepositUsd ?? 1}
+                  onChange={(e) =>
+                    setDraftConfig((c) => ({ ...c, minDepositUsd: Number(e.target.value) }))
+                  }
+                  className="w-full bg-surface border border-white/10 rounded-xl px-3 py-2 text-xs text-white font-mono"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs text-zinc-400 mb-1">
+                  Standard Max Deposit (USD)
+                </label>
+                <input
+                  type="number"
+                  min={10}
+                  value={draftConfig.standardMaxDepositUsd ?? 500}
+                  onChange={(e) =>
+                    setDraftConfig((c) => ({
+                      ...c,
+                      standardMaxDepositUsd: Number(e.target.value),
+                    }))
+                  }
+                  className="w-full bg-surface border border-white/10 rounded-xl px-3 py-2 text-xs text-white font-mono"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs text-zinc-400 mb-1">
+                  High-Value Review Hold Above (USD)
+                </label>
+                <input
+                  type="number"
+                  min={10}
+                  value={draftConfig.highValueDepositReviewUsd ?? 500}
+                  onChange={(e) =>
+                    setDraftConfig((c) => ({
+                      ...c,
+                      highValueDepositReviewUsd: Number(e.target.value),
+                    }))
+                  }
+                  className="w-full bg-surface border border-white/10 rounded-xl px-3 py-2 text-xs text-amber-300 font-mono"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs text-zinc-400 mb-1">
+                  Voice Call Rate (VC/min)
+                </label>
+                <input
+                  type="number"
+                  step="0.1"
+                  min={0.1}
+                  value={draftConfig.voiceCallRateVcPerMin ?? 0.5}
+                  onChange={(e) =>
+                    setDraftConfig((c) => ({
+                      ...c,
+                      voiceCallRateVcPerMin: Number(e.target.value),
+                    }))
+                  }
+                  className="w-full bg-surface border border-white/10 rounded-xl px-3 py-2 text-xs text-vybeCyan font-mono"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs text-zinc-400 mb-1">
+                  Discover Video Rate (VC/min)
+                </label>
+                <input
+                  type="number"
+                  step="0.5"
+                  min={0.5}
+                  value={draftConfig.discoverVideoRateVcPerMin ?? 2}
+                  onChange={(e) =>
+                    setDraftConfig((c) => ({
+                      ...c,
+                      discoverVideoRateVcPerMin: Number(e.target.value),
+                    }))
+                  }
+                  className="w-full bg-surface border border-white/10 rounded-xl px-3 py-2 text-xs text-vybeCyan font-mono"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs text-zinc-400 mb-1">
+                  Discover Free Intro (Seconds)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  max={300}
+                  value={draftConfig.discoverFreeSeconds ?? 30}
+                  onChange={(e) =>
+                    setDraftConfig((c) => ({
+                      ...c,
+                      discoverFreeSeconds: Number(e.target.value),
+                    }))
+                  }
+                  className="w-full bg-surface border border-white/10 rounded-xl px-3 py-2 text-xs text-white font-mono"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs text-zinc-400 mb-1">
+                  Standard / Premium / VIP Video (VC/m)
+                </label>
+                <div className="grid grid-cols-3 gap-1.5">
+                  <input
+                    type="number"
+                    step="0.5"
+                    min={0.5}
+                    aria-label="Standard Video VC/min"
+                    value={draftConfig.standardVideoRateVcPerMin ?? 2}
+                    onChange={(e) =>
+                      setDraftConfig((c) => ({
+                        ...c,
+                        standardVideoRateVcPerMin: Number(e.target.value),
+                      }))
+                    }
+                    className="w-full bg-surface border border-white/10 rounded-lg px-2 py-2 text-xs text-white font-mono"
+                  />
+                  <input
+                    type="number"
+                    step="0.5"
+                    min={0.5}
+                    aria-label="Premium Video VC/min"
+                    value={draftConfig.premiumVideoRateVcPerMin ?? 3}
+                    onChange={(e) =>
+                      setDraftConfig((c) => ({
+                        ...c,
+                        premiumVideoRateVcPerMin: Number(e.target.value),
+                      }))
+                    }
+                    className="w-full bg-surface border border-white/10 rounded-lg px-2 py-2 text-xs text-white font-mono"
+                  />
+                  <input
+                    type="number"
+                    step="0.5"
+                    min={0.5}
+                    aria-label="VIP Video VC/min"
+                    value={draftConfig.vipVideoRateVcPerMin ?? 5}
+                    onChange={(e) =>
+                      setDraftConfig((c) => ({
+                        ...c,
+                        vipVideoRateVcPerMin: Number(e.target.value),
+                      }))
+                    }
+                    className="w-full bg-surface border border-white/10 rounded-lg px-2 py-2 text-xs text-white font-mono"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs text-zinc-400 mb-1">
+                  Minimum Gift (VC Coins · 100 VC = $1)
+                </label>
+                <input
+                  type="number"
+                  min={100}
+                  max={50000}
                   value={draftConfig.minGiftVc}
                   onChange={(e) =>
                     setDraftConfig((c) => ({ ...c, minGiftVc: Number(e.target.value) }))
@@ -2607,11 +3082,12 @@ export function AdminDashboardView({
 
               <div>
                 <label className="block text-xs text-zinc-400 mb-1">
-                  Maximum Individual Gift (USD)
+                  Maximum Individual Gift (USD · max $500)
                 </label>
                 <input
                   type="number"
                   min={100}
+                  max={500}
                   value={draftConfig.maxGiftUsd}
                   onChange={(e) =>
                     setDraftConfig((c) => ({ ...c, maxGiftUsd: Number(e.target.value) }))
@@ -2626,7 +3102,7 @@ export function AdminDashboardView({
                 </label>
                 <input
                   type="number"
-                  min={500}
+                  min={100}
                   value={draftConfig.highValueConfirmVc}
                   onChange={(e) =>
                     setDraftConfig((c) => ({
@@ -2663,7 +3139,7 @@ export function AdminDashboardView({
                 <input
                   type="number"
                   min={10000}
-                  value={draftConfig.monthlySpendingLimitVc ?? 10000000}
+                  value={draftConfig.monthlySpendingLimitVc ?? 100000000}
                   onChange={(e) =>
                     setDraftConfig((c) => ({
                       ...c,
@@ -2815,6 +3291,281 @@ export function AdminDashboardView({
         {/* TAB 3: TRANSACTIONS, PAYSTACK MONITORING, REFUNDS & PAYOUTS */}
         {tab === 'financial' && (
           <div className="space-y-5">
+            {/* Period Filter & Official Financial Intelligence KPIs */}
+            <div className="bg-card border border-white/10 rounded-2xl p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="font-display font-bold text-sm text-white flex items-center gap-2">
+                    <BarChart3 className="w-4 h-4 text-vybeCyan" />
+                    <span>Platform Financial Intelligence &amp; Reconciliation</span>
+                  </h2>
+                  <p className="text-[11px] text-zinc-400">
+                    {financialReport
+                      ? `Window: ${new Date(financialReport.fromIso).toLocaleDateString()} — ${new Date(financialReport.toIso).toLocaleDateString()}`
+                      : 'Live server-authoritative ledger report'}
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {(
+                    [
+                      { id: 'today', label: 'Today' },
+                      { id: 'yesterday', label: 'Yesterday' },
+                      { id: '7d', label: '7 Days' },
+                      { id: '30d', label: '30 Days' },
+                      { id: 'custom', label: 'Custom' },
+                    ] as const
+                  ).map((preset) => (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() => setFinancialRange(preset.id)}
+                      className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold cursor-pointer transition ${
+                        financialRange === preset.id
+                          ? 'bg-vybePurple text-white'
+                          : 'bg-surface border border-white/10 text-zinc-300 hover:text-white'
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    onClick={() => void handleExportRevenueCsv()}
+                    className="px-3 py-1.5 rounded-lg bg-vybeCyan text-obsidian text-[11px] font-extrabold inline-flex items-center gap-1 cursor-pointer hover:brightness-110"
+                  >
+                    <Download className="w-3 h-3" />
+                    <span>Download CSV</span>
+                  </button>
+                </div>
+              </div>
+
+              {financialRange === 'custom' && (
+                <div className="flex flex-wrap items-center gap-2 p-3 rounded-xl bg-surface border border-white/10">
+                  <label className="text-[11px] text-zinc-400">From:</label>
+                  <input
+                    type="date"
+                    value={customFromDate}
+                    onChange={(e) => setCustomFromDate(e.target.value)}
+                    className="bg-obsidian border border-white/15 rounded-lg px-2.5 py-1 text-xs text-white font-mono"
+                  />
+                  <label className="text-[11px] text-zinc-400">To:</label>
+                  <input
+                    type="date"
+                    value={customToDate}
+                    onChange={(e) => setCustomToDate(e.target.value)}
+                    className="bg-obsidian border border-white/15 rounded-lg px-2.5 py-1 text-xs text-white font-mono"
+                  />
+                </div>
+              )}
+
+              {reviewActionNotice && (
+                <div className="p-2.5 rounded-xl bg-vybeCyan/10 border border-vybeCyan/30 text-xs text-vybeCyan font-semibold">
+                  {reviewActionNotice}
+                </div>
+              )}
+
+              {financialReportLoading && !financialReport ? (
+                <div className="py-6 text-center text-xs text-zinc-400">
+                  Loading server financial telemetry...
+                </div>
+              ) : financialReport ? (
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3 font-mono tabular-nums">
+                  <div className="p-3 rounded-xl bg-surface border border-white/10">
+                    <div className="text-[10px] font-sans text-zinc-400">Gross Revenue</div>
+                    <div className="text-sm font-extrabold text-white mt-0.5">
+                      {formatUsdAmount(financialReport.kpis.grossRevenueUsd)}
+                    </div>
+                    <div className="text-[10px] text-zinc-500">
+                      {formatKesCurrency(financialReport.kpis.grossRevenueKes)}
+                    </div>
+                  </div>
+                  <div className="p-3 rounded-xl bg-surface border border-vybeCyan/30">
+                    <div className="text-[10px] font-sans text-zinc-400">
+                      Vybe Share ({economyConfig.platformSharePercent}%)
+                    </div>
+                    <div className="text-sm font-extrabold text-vybeCyan mt-0.5">
+                      {formatUsdAmount(financialReport.kpis.platformShareUsd)}
+                    </div>
+                    <div className="text-[10px] text-zinc-500">
+                      {formatKesCurrency(financialReport.kpis.platformShareKes)}
+                    </div>
+                  </div>
+                  <div className="p-3 rounded-xl bg-surface border border-emerald-500/30">
+                    <div className="text-[10px] font-sans text-zinc-400">
+                      Creator Share ({economyConfig.creatorSharePercent}%)
+                    </div>
+                    <div className="text-sm font-extrabold text-emerald-400 mt-0.5">
+                      {formatUsdAmount(financialReport.kpis.creatorShareUsd)}
+                    </div>
+                    <div className="text-[10px] text-zinc-500">
+                      {formatKesCurrency(financialReport.kpis.creatorShareKes)}
+                    </div>
+                  </div>
+                  <div className="p-3 rounded-xl bg-surface border border-white/10">
+                    <div className="text-[10px] font-sans text-zinc-400">Creator Payouts Settled</div>
+                    <div className="text-sm font-extrabold text-white mt-0.5">
+                      {formatUsdAmount(financialReport.kpis.creatorPayoutsUsd)}
+                    </div>
+                    <div className="text-[10px] text-zinc-500">
+                      {formatKesCurrency(financialReport.kpis.creatorPayoutsKes)}
+                    </div>
+                  </div>
+                  <div className="p-3 rounded-xl bg-surface border border-white/10">
+                    <div className="text-[10px] font-sans text-zinc-400">VC Purchased / Spent</div>
+                    <div className="text-sm font-extrabold text-amber-300 mt-0.5">
+                      {formatVc(financialReport.kpis.vcPurchasedTotal)} / {formatVc(financialReport.kpis.vcSpentTotal)} VC
+                    </div>
+                    <div className="text-[10px] text-zinc-500">
+                      Gifts: {formatVc(financialReport.kpis.vcSpentGifts)} · Calls: {formatVc(financialReport.kpis.vcSpentCalls)}
+                    </div>
+                  </div>
+                  <div className="p-3 rounded-xl bg-surface border border-white/10">
+                    <div className="text-[10px] font-sans text-zinc-400">DAU / Paying Users</div>
+                    <div className="text-sm font-extrabold text-white mt-0.5">
+                      {financialReport.kpis.dailyActiveUsers} / {financialReport.kpis.dailyPayingUsers}
+                    </div>
+                    <div className="text-[10px] text-zinc-500">Active / Paid in range</div>
+                  </div>
+                  <div className="p-3 rounded-xl bg-surface border border-white/10">
+                    <div className="text-[10px] font-sans text-zinc-400">Discover &amp; Paid Call Mins</div>
+                    <div className="text-sm font-extrabold text-vybeCyan mt-0.5">
+                      {financialReport.kpis.discoverConnectionsCount} · {financialReport.kpis.paidCallMinutes}m
+                    </div>
+                    <div className="text-[10px] text-zinc-500">Discover matches · Billed mins</div>
+                  </div>
+                  <div className="p-3 rounded-xl bg-surface border border-rose-500/25">
+                    <div className="text-[10px] font-sans text-zinc-400">Refunds &amp; Suspicious Alerts</div>
+                    <div className="text-sm font-extrabold text-vybePink mt-0.5">
+                      {financialReport.kpis.refundsAndChargebacksCount} ({formatUsdAmount(financialReport.kpis.refundsAndChargebacksUsd)})
+                    </div>
+                    <div className="text-[10px] text-zinc-500">
+                      Alerts: {financialReport.kpis.suspiciousAlertsCount} · Holds: {financialReport.kpis.pendingHighValueDepositsCount}
+                    </div>
+                  </div>
+                </div>
+              ) : null}
+            </div>
+
+            {/* High-Value Deposit Review Queue & VIP Higher Limit Requests */}
+            {financialReport && (
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+                <div className="bg-card border border-white/10 rounded-2xl p-5 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="font-display font-bold text-sm text-white">
+                      High-Value Deposit Review Queue ({financialReport.pendingDepositReviews.length})
+                    </h3>
+                    <span className="text-[10px] text-amber-300 font-mono">
+                      &gt;${economyConfig.highValueDepositReviewUsd ?? 500} Hold
+                    </span>
+                  </div>
+                  {financialReport.pendingDepositReviews.length === 0 ? (
+                    <p className="text-xs text-zinc-500 py-3">
+                      No high-value deposits currently held for review.
+                    </p>
+                  ) : (
+                    <div className="divide-y divide-white/8 max-h-[280px] overflow-y-auto no-scrollbar">
+                      {financialReport.pendingDepositReviews.map((dep) => (
+                        <div key={dep.id} className="py-3 flex flex-wrap items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="text-xs font-bold text-white">
+                              ${(dep.usdAmount ?? 0).toFixed(2)} USD · {formatVc(dep.coinsPurchased)} VC
+                            </div>
+                            <div className="text-[11px] text-zinc-400 font-mono truncate">
+                              {dep.provider.toUpperCase()} · {dep.reference} · UID: {dep.uid.slice(0, 10)}
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              disabled={reviewBusyKey === `dep:${dep.reference}`}
+                              onClick={() => void handleReviewHighValueDeposit(dep.reference, 'approved')}
+                              className="px-2.5 py-1 rounded-lg bg-emerald-500/20 text-emerald-300 text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                            >
+                              Approve Credit
+                            </button>
+                            <button
+                              type="button"
+                              disabled={reviewBusyKey === `dep:${dep.reference}`}
+                              onClick={() => void handleReviewHighValueDeposit(dep.reference, 'rejected')}
+                              className="px-2.5 py-1 rounded-lg bg-red-500/20 text-red-300 text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                            >
+                              Reject
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="bg-card border border-white/10 rounded-2xl p-5 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="font-display font-bold text-sm text-white">
+                      VIP Higher Deposit Limit Requests ({financialReport.vipLimitRequests.length})
+                    </h3>
+                    <span className="text-[10px] text-vybeCyan font-mono">
+                      Std Max ${economyConfig.standardMaxDepositUsd ?? 500}
+                    </span>
+                  </div>
+                  {financialReport.vipLimitRequests.length === 0 ? (
+                    <p className="text-xs text-zinc-500 py-3">
+                      No VIP higher deposit limit requests submitted.
+                    </p>
+                  ) : (
+                    <div className="divide-y divide-white/8 max-h-[280px] overflow-y-auto no-scrollbar">
+                      {financialReport.vipLimitRequests.map((reqItem) => (
+                        <div key={reqItem.id} className="py-3 flex flex-wrap items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="text-xs font-bold text-white flex items-center gap-1.5">
+                              <span>{reqItem.handle}</span>
+                              <span className="text-vybeCyan font-mono">
+                                → ${reqItem.requestedMaxUsd.toLocaleString()} USD
+                              </span>
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase ${
+                                  reqItem.status === 'approved'
+                                    ? 'bg-emerald-500/20 text-emerald-300'
+                                    : reqItem.status === 'rejected'
+                                    ? 'bg-red-500/20 text-red-300'
+                                    : 'bg-amber-500/20 text-amber-300'
+                                }`}
+                              >
+                                {reqItem.status}
+                              </span>
+                            </div>
+                            <div className="text-[11px] text-zinc-400 truncate">
+                              {reqItem.reason}
+                            </div>
+                          </div>
+                          {reqItem.status === 'pending' && (
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <button
+                                type="button"
+                                disabled={reviewBusyKey === `vip:${reqItem.id}`}
+                                onClick={() => void handleReviewVipRequest(reqItem, 'approved')}
+                                className="px-2.5 py-1 rounded-lg bg-emerald-500/20 text-emerald-300 text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                              >
+                                Approve
+                              </button>
+                              <button
+                                type="button"
+                                disabled={reviewBusyKey === `vip:${reqItem.id}`}
+                                onClick={() => void handleReviewVipRequest(reqItem, 'rejected')}
+                                className="px-2.5 py-1 rounded-lg bg-red-500/20 text-red-300 text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                              >
+                                Reject
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
             {/* Revenue & 70/30 Split Breakdown */}
             <div className="bg-card border border-white/10 rounded-2xl p-5 grid grid-cols-2 sm:grid-cols-4 gap-3">
               <div>
@@ -3319,6 +4070,10 @@ export function AdminDashboardView({
                   {adminUsers.map((u) => {
                     const isAgeVerified = u.ageVerified !== false;
                     const kycStatus = u.kycStatus || 'unverified';
+                    const isOfficial = Boolean(
+                      u.isOfficialAccount || isOfficialVybeAccount({ uid: u.uid })
+                    );
+                    const isVerifiedBadge = Boolean(u.verified || isOfficial);
                     return (
                       <div
                         key={u.uid}
@@ -3326,9 +4081,18 @@ export function AdminDashboardView({
                       >
                         <div className="min-w-0">
                           <div className="text-xs font-bold text-white truncate flex flex-wrap items-center gap-1.5">
-                            <span>
-                              {u.displayName} ({u.handle})
+                            <span className="inline-flex items-center gap-1 min-w-0">
+                              <span className="truncate">{u.displayName}</span>
+                              {isVerifiedBadge && (
+                                <VerifiedBadge size="xs" isOfficial={isOfficial} />
+                              )}
+                              <span className="text-zinc-300 font-normal">({u.handle})</span>
                             </span>
+                            {isOfficial && (
+                              <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-[#1D9BF0]/20 text-[#60C0FF]">
+                                Official
+                              </span>
+                            )}
                             <span
                               className={
                                 u.accountStatus === 'suspended' ? 'text-vybePink' : 'text-emerald-400'
@@ -3367,6 +4131,43 @@ export function AdminDashboardView({
                           </div>
                         </div>
                         <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          {!isOfficial && (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                const token = await getAuthToken?.();
+                                if (!token) return;
+                                const nextVerified = !isVerifiedBadge;
+                                const res = await fetch(
+                                  `/api/admin/users/${encodeURIComponent(u.uid)}/verified`,
+                                  {
+                                    method: 'PATCH',
+                                    headers: {
+                                      'Content-Type': 'application/json',
+                                      Authorization: `Bearer ${token}`,
+                                    },
+                                    body: JSON.stringify({ verified: nextVerified }),
+                                  }
+                                );
+                                if (res.ok) {
+                                  setAdminUsers((prev) =>
+                                    prev.map((x) =>
+                                      x.uid === u.uid ? { ...x, verified: nextVerified } : x
+                                    )
+                                  );
+                                  await adminSetUserVerifiedInFirestore(u.uid, nextVerified);
+                                }
+                              }}
+                              className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold cursor-pointer inline-flex items-center gap-1 transition ${
+                                isVerifiedBadge
+                                  ? 'bg-zinc-700/70 text-zinc-200 hover:bg-red-500/20 hover:text-red-300'
+                                  : 'bg-[#1D9BF0]/20 text-[#60C0FF] hover:bg-[#1D9BF0]/30'
+                              }`}
+                            >
+                              <VerifiedBadge size="xs" />
+                              <span>{isVerifiedBadge ? 'Revoke Badge' : 'Verify Account'}</span>
+                            </button>
+                          )}
                           {(kycStatus === 'pending' || kycStatus === 'unverified') && (
                             <button
                               type="button"
@@ -4588,6 +5389,100 @@ export function AdminDashboardView({
         {/* TAB 5: AUDIT LOGS */}
         {tab === 'logs' && (
           <div className="space-y-5">
+            <div className="bg-card border border-white/10 rounded-2xl p-5 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <div className="text-xs font-bold text-white flex items-center gap-2">
+                  <ShieldCheck className="w-4 h-4 text-emerald-400" />
+                  <span>Cryptographic Ledger &amp; Audit Chain Integrity</span>
+                </div>
+                <div className="text-[11px] text-zinc-400 mt-0.5">
+                  {ledgerIntegrity ? (
+                    <>
+                      Wallet Ledger ({ledgerIntegrity.walletLedgerCount} entries):{' '}
+                      <strong className={ledgerIntegrity.walletLedgerValid ? 'text-emerald-300' : 'text-rose-400'}>
+                        {ledgerIntegrity.walletLedgerValid ? 'HMAC Chain Valid' : 'Tamper Alert'}
+                      </strong>{' '}
+                      · Admin Audit ({ledgerIntegrity.adminAuditCount} entries):{' '}
+                      <strong className={ledgerIntegrity.adminAuditValid ? 'text-emerald-300' : 'text-rose-400'}>
+                        {ledgerIntegrity.adminAuditValid ? 'HMAC Chain Valid' : 'Tamper Alert'}
+                      </strong>
+                    </>
+                  ) : (
+                    'Verifying tamper-evident HMAC-SHA256 hash chain...'
+                  )}
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={backupBusy || !getAuthToken}
+                onClick={async () => {
+                  if (!getAuthToken) return;
+                  setBackupBusy(true);
+                  try {
+                    const token = await getAuthToken();
+                    if (!token) return;
+                    const res = await fetch('/api/admin/security/backup', {
+                      headers: { Authorization: `Bearer ${token}` },
+                    });
+                    if (!res.ok) return;
+                    const blob = await res.blob();
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = `vybe-connect-backup-${Date.now()}.vybenc.json`;
+                    document.body.appendChild(a);
+                    a.click();
+                    a.remove();
+                    URL.revokeObjectURL(url);
+                  } finally {
+                    setBackupBusy(false);
+                  }
+                }}
+                className="px-3.5 py-2 rounded-xl bg-vybeCyan/15 hover:bg-vybeCyan/25 border border-vybeCyan/35 text-xs font-bold text-vybeCyan inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>{backupBusy ? 'Encrypting...' : 'Encrypted DB Backup (.vybenc)'}</span>
+              </button>
+            </div>
+
+            <div className="bg-card border border-white/10 rounded-2xl p-5 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="font-display font-bold text-sm text-white">
+                  Immutable Admin Action &amp; Financial Audit Trail ({serverAdminAuditLogs.length})
+                </h2>
+                <span className="text-[10px] text-zinc-400 font-mono">Append-Only Server Ledger</span>
+              </div>
+              {serverAdminAuditLogs.length === 0 ? (
+                <p className="text-xs text-zinc-500 py-3">
+                  No server admin financial or configuration audit events recorded yet.
+                </p>
+              ) : (
+                <div className="divide-y divide-white/8 max-h-[340px] overflow-y-auto no-scrollbar">
+                  {serverAdminAuditLogs.map((entry) => (
+                    <div
+                      key={entry.id}
+                      className="py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <div className="text-white font-semibold">
+                          <span className="text-vybeCyan font-mono">{entry.action}</span> ·{' '}
+                          {entry.targetType}:{' '}
+                          <span className="font-mono text-zinc-200">{entry.targetId}</span>
+                        </div>
+                        <div className="text-[11px] text-zinc-400 font-mono truncate">
+                          Actor: {entry.actorHandle} ({entry.actorUid.slice(0, 10)}) ·{' '}
+                          {JSON.stringify(entry.details)}
+                        </div>
+                      </div>
+                      <span className="text-zinc-500 font-mono text-[11px] shrink-0">
+                        {new Date(entry.createdAt).toLocaleString()}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
             <div className="bg-card border border-white/10 rounded-2xl p-5 space-y-3">
               <h2 className="font-display font-bold text-sm text-white">
                 Immutable Creator Withdrawal Audit Trail ({withdrawalAuditLogs.length})

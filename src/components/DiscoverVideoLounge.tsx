@@ -33,15 +33,20 @@ import {
   VisualFilterCategory,
 } from '../data/filterPresets';
 import { COMMUNITY_CATEGORIES } from '../data/seedData';
+import { formatVc, vcToUsd } from '../data/giftCatalogue';
 import {
   AppSection,
+  EconomyConfig,
   MatchCandidate,
   UserSubscriptionState,
+  WalletState,
 } from '../types/vybe';
+import { VerifiedBadge } from './VerifiedBadge';
+import { isOfficialVybeAccount } from '../utils/verification';
 
-export const CALL_RATE_VC_PER_MIN = 5;
+export const CALL_RATE_VC_PER_MIN = 2;
 export const DISCOVER_SESSION_COST_VC = CALL_RATE_VC_PER_MIN;
-export const LOW_BALANCE_WARNING_VC = 10;
+export const LOW_BALANCE_WARNING_VC = 4;
 export const DISCOVER_FREE_TRIAL_SECONDS = 30;
 
 interface DiscoverVideoLoungeProps {
@@ -54,8 +59,10 @@ interface DiscoverVideoLoungeProps {
   termsAccepted?: boolean;
   userUid?: string;
   availableCoins?: number;
+  economyConfig?: EconomyConfig;
   premiumState?: UserSubscriptionState | null;
   getAuthToken?: () => Promise<string | null>;
+  onWalletSync?: (wallet: WalletState) => void;
   onConsumeDiscoverBoost?: (opts: {
     sessionId?: string;
     targetFilter?: string;
@@ -141,8 +148,10 @@ export function DiscoverVideoLounge({
   termsAccepted = false,
   userUid,
   availableCoins = 0,
+  economyConfig,
   premiumState = null,
   getAuthToken,
+  onWalletSync,
   onConsumeDiscoverBoost,
   onOpenPremium,
   onSpendDiscoverCoins,
@@ -187,6 +196,15 @@ export function DiscoverVideoLounge({
   const [boostActive, setBoostActive] = useState<boolean>(false);
   const [boostInFlight, setBoostInFlight] = useState<boolean>(false);
   const [boostNotice, setBoostNotice] = useState<string | null>(null);
+  const [consentPromptOpen, setConsentPromptOpen] = useState<boolean>(false);
+  const [consentConfirmed, setConsentConfirmed] = useState<boolean>(false);
+  const [consentBusy, setConsentBusy] = useState<boolean>(false);
+
+  const discoverRateVcPerMin =
+    Number(economyConfig?.discoverVideoRateVcPerMin ?? CALL_RATE_VC_PER_MIN) || CALL_RATE_VC_PER_MIN;
+  const discoverFreeSeconds =
+    Math.max(0, Number(economyConfig?.discoverFreeSeconds ?? DISCOVER_FREE_TRIAL_SECONDS) || DISCOVER_FREE_TRIAL_SECONDS);
+  const discoverRateUsdPerMin = vcToUsd(discoverRateVcPerMin, economyConfig);
 
   const isDiscoverPremium = Boolean(premiumState?.entitlements?.discoverPremium);
   const boostRemaining = premiumState?.boostQuota?.remainingToday ?? (isDiscoverPremium ? 6 : 1);
@@ -196,22 +214,24 @@ export function DiscoverVideoLounge({
   const [trialSecondsLeft, setTrialSecondsLeft] = useState<number>(() => {
     try {
       const saved = localStorage.getItem(`vybe_discover_trial_v1_${userUid || 'guest'}`);
-      if (saved === null) return DISCOVER_FREE_TRIAL_SECONDS;
+      if (saved === null) return discoverFreeSeconds;
       const num = Number(saved);
-      if (!Number.isFinite(num)) return DISCOVER_FREE_TRIAL_SECONDS;
-      return Math.max(0, Math.min(DISCOVER_FREE_TRIAL_SECONDS, Math.floor(num)));
+      if (!Number.isFinite(num)) return discoverFreeSeconds;
+      return Math.max(0, Math.min(discoverFreeSeconds, Math.floor(num)));
     } catch {
-      return DISCOVER_FREE_TRIAL_SECONDS;
+      return discoverFreeSeconds;
     }
   });
   const [sessionPaid, setSessionPaid] = useState<boolean>(false);
   const [discoverEndedNotice, setDiscoverEndedNotice] = useState<string | null>(null);
+  const [topUpOverlayDismissed, setTopUpOverlayDismissed] = useState<boolean>(false);
 
   const hasCoinsForDiscover =
-    Boolean(isSignedIn) && availableCoins >= CALL_RATE_VC_PER_MIN;
-  const discoverLockedNoCoins = !hasCoinsForDiscover && !sessionPaid && trialSecondsLeft <= 0;
+    Boolean(isSignedIn) && availableCoins > 0;
+  const discoverLockedNoCoins =
+    Boolean(isSignedIn) && availableCoins <= 0 && !sessionPaid && trialSecondsLeft <= 0;
   const isLowBalanceWarning =
-    Boolean(isSignedIn) && sessionPaid && availableCoins < LOW_BALANCE_WARNING_VC;
+    Boolean(isSignedIn) && sessionPaid && availableCoins < Math.max(LOW_BALANCE_WARNING_VC, discoverRateVcPerMin);
   const openWallet = onOpenWallet ?? (() => onOpenSection('wallet'));
 
   const [historyEntries, setHistoryEntries] = useState<LoungeHistoryEntry[]>(() =>
@@ -227,8 +247,36 @@ export function DiscoverVideoLounge({
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const searchTimerRef = useRef<number | null>(null);
   const billedMinutesRef = useRef<number>(-1);
+  const lastHeartbeatSecondRef = useRef<number>(0);
   const billingInFlightRef = useRef<boolean>(false);
   const callSessionIdRef = useRef<string>('');
+  const filterBarRef = useRef<HTMLDivElement | null>(null);
+  const effectsBarRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!pickerOpen) return;
+    const onPointerDown = (ev: MouseEvent) => {
+      const target = ev.target as Node;
+      if (filterBarRef.current?.contains(target)) return;
+      if (effectsBarRef.current?.contains(target)) return;
+      setPickerOpen(null);
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') setPickerOpen(null);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [pickerOpen]);
+
+  useEffect(() => {
+    if (!discoverLockedNoCoins && !discoverEndedNotice) {
+      setTopUpOverlayDismissed(false);
+    }
+  }, [discoverLockedNoCoins, discoverEndedNotice]);
 
   const activeEffect =
     VISUAL_FILTER_PRESETS.find((e) => e.id === effectId) ?? VISUAL_FILTER_PRESETS[0];
@@ -387,114 +435,209 @@ export function DiscoverVideoLounge({
       if (sessionState === 'idle') {
         setConnectedSeconds(0);
         setSessionVcSpent(0);
+        setConsentPromptOpen(false);
+        setConsentConfirmed(false);
         billedMinutesRef.current = -1;
+        lastHeartbeatSecondRef.current = 0;
         billingInFlightRef.current = false;
         callSessionIdRef.current = '';
       }
       return;
     }
+    if (consentPromptOpen) return;
     const timer = window.setInterval(() => {
       setCallSeconds((s) => s + 1);
       setConnectedSeconds((s) => s + 1);
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [sessionState]);
+  }, [sessionState, consentPromptOpen]);
 
-  // Connected-only 5 VC/min billing meter: zero charge while idle, searching, failed, or unanswered
+  const sendDiscoverEndCall = async (
+    status: 'ended' | 'unanswered' | 'rejected' | 'failed' = 'ended',
+    elapsedOverride?: number
+  ) => {
+    const sid = callSessionIdRef.current;
+    if (!sid || !isSignedIn || !getAuthToken) return;
+    callSessionIdRef.current = '';
+    try {
+      const token = await getAuthToken();
+      if (!token) return;
+      const res = await fetch(`/api/calls/${encodeURIComponent(sid)}/end`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          status,
+          elapsedSeconds: elapsedOverride ?? connectedSeconds,
+          idempotencyKey: `${sid}_end_${status}_${elapsedOverride ?? connectedSeconds}`,
+        }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { wallet?: WalletState };
+        if (data.wallet && onWalletSync) {
+          onWalletSync(data.wallet);
+        }
+      }
+    } catch {
+      // ignore background cleanup network failure
+    }
+  };
+
+  // Explicit 30-second free intro boundary + progressive server-authoritative billing
   useEffect(() => {
     if (sessionState !== 'connected') return;
-    if (!isSignedIn || !onSpendDiscoverCoins) return;
-    const isTrialActive = !sessionPaid && !hasCoinsForDiscover && trialSecondsLeft > 0;
-    if (isTrialActive) return;
+    if (consentPromptOpen) return;
 
-    const currentMinuteIndex = Math.floor(connectedSeconds / 60);
-    if (currentMinuteIndex <= billedMinutesRef.current || billingInFlightRef.current) {
+    // Gate right at end of 30s free intro before any paid billing occurs
+    if (!consentConfirmed && connectedSeconds >= discoverFreeSeconds) {
+      if (!isSignedIn) {
+        setSessionState('idle');
+        setActiveMatch(null);
+        setDiscoverEndedNotice(
+          `Your ${discoverFreeSeconds}s free Discover preview ended. Sign in and top up coins to continue at ${discoverRateVcPerMin} VC/min ($${discoverRateUsdPerMin.toFixed(2)}/min).`
+        );
+        return;
+      }
+      setConsentPromptOpen(true);
       return;
     }
 
-    if (availableCoins < CALL_RATE_VC_PER_MIN) {
-      if (searchTimerRef.current) window.clearTimeout(searchTimerRef.current);
-      setSessionState('idle');
-      setActiveMatch(null);
-      setSessionPaid(false);
-      billedMinutesRef.current = -1;
-      setDiscoverEndedNotice(
-        `Balance under ${CALL_RATE_VC_PER_MIN} VC. Top up Vybe Coins in Wallet to continue video calls.`
-      );
+    if (!isSignedIn) return;
+
+    // Server-authoritative progressive billing via /api/calls/:id/heartbeat every 5s after consent
+    if (getAuthToken && callSessionIdRef.current && consentConfirmed && connectedSeconds > discoverFreeSeconds) {
+      if (
+        connectedSeconds - lastHeartbeatSecondRef.current >= 5 &&
+        !billingInFlightRef.current
+      ) {
+        billingInFlightRef.current = true;
+        const targetElapsed = connectedSeconds;
+        const sid = callSessionIdRef.current;
+        void getAuthToken()
+          .then(async (token) => {
+            if (!token || callSessionIdRef.current !== sid) return;
+            const res = await fetch(`/api/calls/${encodeURIComponent(sid)}/heartbeat`, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${token}`,
+              },
+              body: JSON.stringify({
+                elapsedSeconds: targetElapsed,
+                idempotencyKey: `${sid}_hb_${targetElapsed}`,
+              }),
+            });
+            const data = (await res.json().catch(() => ({}))) as {
+              ok?: boolean;
+              consentRequired?: boolean;
+              insufficientBalance?: boolean;
+              vcChargedNow?: number;
+              session?: { totalChargedVc?: number };
+              wallet?: WalletState;
+              error?: string;
+            };
+            if (data.wallet && onWalletSync) {
+              onWalletSync(data.wallet);
+            }
+            if (data.consentRequired) {
+              setConsentConfirmed(false);
+              setConsentPromptOpen(true);
+              return;
+            }
+            if (!res.ok || data.insufficientBalance) {
+              setSessionState('idle');
+              setActiveMatch(null);
+              setSessionPaid(false);
+              setConsentPromptOpen(false);
+              callSessionIdRef.current = '';
+              setDiscoverEndedNotice(
+                data.error ||
+                  `Call automatically ended at 0 VC balance (${discoverRateVcPerMin} VC/min). Top up coins in Wallet to continue.`
+              );
+              return;
+            }
+            lastHeartbeatSecondRef.current = targetElapsed;
+            setSessionPaid(true);
+            if (typeof data.session?.totalChargedVc === 'number') {
+              setSessionVcSpent(data.session.totalChargedVc);
+            } else if (typeof data.vcChargedNow === 'number') {
+              setSessionVcSpent((prev) => prev + data.vcChargedNow!);
+            }
+          })
+          .finally(() => {
+            billingInFlightRef.current = false;
+          });
+      }
       return;
     }
 
-    if (!callSessionIdRef.current) {
-      callSessionIdRef.current = `vcall_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    // Legacy fallback if getAuthToken isn't wired
+    if (!getAuthToken && onSpendDiscoverCoins && consentConfirmed && connectedSeconds > discoverFreeSeconds) {
+      const paidElapsed = connectedSeconds - discoverFreeSeconds;
+      const currentMinuteIndex = Math.floor(paidElapsed / 60);
+      if (currentMinuteIndex <= billedMinutesRef.current || billingInFlightRef.current) {
+        return;
+      }
+      if (availableCoins < discoverRateVcPerMin) {
+        setSessionState('idle');
+        setActiveMatch(null);
+        setSessionPaid(false);
+        setDiscoverEndedNotice(
+          `Call ended at 0 VC (${discoverRateVcPerMin} VC/min). Deposit Vybe Coins in Wallet to continue.`
+        );
+        return;
+      }
+      billingInFlightRef.current = true;
+      void Promise.resolve(
+        onSpendDiscoverCoins(discoverRateVcPerMin, {
+          callSeconds: connectedSeconds,
+          sessionId: callSessionIdRef.current || `vcall_${Date.now()}`,
+        })
+      )
+        .then((ok) => {
+          if (!ok) {
+            setSessionState('idle');
+            setActiveMatch(null);
+            setSessionPaid(false);
+            return;
+          }
+          billedMinutesRef.current = currentMinuteIndex;
+          setSessionPaid(true);
+          setSessionVcSpent((prev) => prev + discoverRateVcPerMin);
+        })
+        .finally(() => {
+          billingInFlightRef.current = false;
+        });
     }
-    billingInFlightRef.current = true;
-    void Promise.resolve(
-      onSpendDiscoverCoins(CALL_RATE_VC_PER_MIN, {
-        callSeconds: connectedSeconds,
-        sessionId: callSessionIdRef.current,
-      })
-    )
-      .then((ok) => {
-        if (!ok) {
-          setSessionState('idle');
-          setActiveMatch(null);
-          setSessionPaid(false);
-          billedMinutesRef.current = -1;
-          setDiscoverEndedNotice(
-            `Call ended: insufficient balance (${CALL_RATE_VC_PER_MIN} VC/min). Top up coins in Wallet.`
-          );
-          return;
-        }
-        billedMinutesRef.current = currentMinuteIndex;
-        setSessionPaid(true);
-        setSessionVcSpent((prev) => prev + CALL_RATE_VC_PER_MIN);
-      })
-      .finally(() => {
-        billingInFlightRef.current = false;
-      });
   }, [
     sessionState,
     connectedSeconds,
+    consentConfirmed,
+    consentPromptOpen,
+    discoverFreeSeconds,
+    discoverRateVcPerMin,
+    discoverRateUsdPerMin,
     isSignedIn,
     availableCoins,
-    sessionPaid,
-    hasCoinsForDiscover,
-    trialSecondsLeft,
+    getAuthToken,
+    onWalletSync,
     onSpendDiscoverCoins,
   ]);
 
-  // Enforce strict 30-second countdown when discovering without coins, then end Discover
+  // Guest / 0-balance local preview countdown during free 30s intro
   useEffect(() => {
-    if (sessionState === 'idle' || sessionPaid || hasCoinsForDiscover) return;
-
-    const timer = window.setInterval(() => {
-      setTrialSecondsLeft((prev) => {
-        const next = Math.max(0, prev - 1);
-        try {
-          localStorage.setItem(trialStorageKey, String(next));
-        } catch {
-          // ignore storage limits
-        }
-        if (next <= 0) {
-          if (searchTimerRef.current) window.clearTimeout(searchTimerRef.current);
-          stopCameraStream();
-          setCameraActive(false);
-          setSessionState('idle');
-          setActiveMatch(null);
-          setCallSeconds(0);
-          setConnectedSeconds(0);
-          setSessionPaid(false);
-          setPickerOpen(null);
-          setDiscoverEndedNotice(
-            'Your 30-second free Discover time ended. Deposit Vybe Coins in Wallet to continue discovering.'
-          );
-        }
-        return next;
-      });
-    }, 1000);
-
-    return () => window.clearInterval(timer);
-  }, [sessionState, sessionPaid, hasCoinsForDiscover, trialStorageKey]);
+    if (sessionState !== 'connected' || consentConfirmed || connectedSeconds >= discoverFreeSeconds) return;
+    if (availableCoins > 0) return;
+    const rem = Math.max(0, discoverFreeSeconds - connectedSeconds);
+    setTrialSecondsLeft(rem);
+    try {
+      localStorage.setItem(trialStorageKey, String(rem));
+    } catch {
+      // ignore
+    }
+  }, [sessionState, consentConfirmed, connectedSeconds, discoverFreeSeconds, availableCoins, trialStorageKey]);
 
   const handleToggleCamera = async () => {
     setCameraError(null);
@@ -538,10 +681,19 @@ export function DiscoverVideoLounge({
 
   const beginSearchingPool = (nextOffset = 0) => {
     if (searchTimerRef.current) window.clearTimeout(searchTimerRef.current);
+    if (callSessionIdRef.current) {
+      void sendDiscoverEndCall(sessionState === 'searching' ? 'unanswered' : 'ended', connectedSeconds);
+    }
     setLoungeTab('video');
     setPickerOpen(null);
     setSessionState('searching');
     setCallSeconds(0);
+    setConnectedSeconds(0);
+    setSessionVcSpent(0);
+    setConsentPromptOpen(false);
+    setConsentConfirmed(false);
+    setSessionPaid(false);
+    lastHeartbeatSecondRef.current = 0;
 
     searchTimerRef.current = window.setTimeout(() => {
       const pool = matchingPool;
@@ -564,43 +716,101 @@ export function DiscoverVideoLounge({
         },
         ...prev.filter((h) => h.candidate.id !== chosen.id).slice(0, 7),
       ]);
+
+      if (isSignedIn && getAuthToken) {
+        void getAuthToken().then(async (token) => {
+          if (!token) return;
+          try {
+            const res = await fetch('/api/calls/start', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${token}`,
+              },
+              body: JSON.stringify({
+                callType: 'discover_video',
+                recipientUid: chosen.id,
+                recipientHandle: chosen.handle,
+                autoConnect: true,
+                consentConfirmed: false,
+              }),
+            });
+            if (res.ok) {
+              const data = (await res.json()) as {
+                session?: { id: string };
+                wallet?: WalletState;
+              };
+              if (data.session?.id) {
+                callSessionIdRef.current = data.session.id;
+              }
+              if (data.wallet && onWalletSync) {
+                onWalletSync(data.wallet);
+              }
+            }
+          } catch {
+            // graceful local fallback
+          }
+        });
+      }
     }, 900);
   };
 
   const launchMatchSearch = async (nextOffset = 0) => {
     setDiscoverEndedNotice(null);
-
-    // Paid mode: no upfront deduction during searching — 5 VC/min begins only upon connect
-    if (hasCoinsForDiscover || sessionPaid) {
-      if (availableCoins < CALL_RATE_VC_PER_MIN && !sessionPaid) {
-        setDiscoverEndedNotice(
-          `Need at least ${CALL_RATE_VC_PER_MIN} VC (${CALL_RATE_VC_PER_MIN} VC/min connected rate). Top up in Wallet.`
-        );
-        return;
-      }
-      beginSearchingPool(nextOffset);
-      return;
-    }
-
-    // Unpaid / no-coins path: only allowed during the 30-second preview
-    if (trialSecondsLeft <= 0) {
-      stopCameraStream();
-      setCameraActive(false);
-      setSessionState('idle');
-      setActiveMatch(null);
-      setSessionPaid(false);
+    if (!hasCoinsForDiscover && trialSecondsLeft <= 0 && isSignedIn) {
       setDiscoverEndedNotice(
-        'Your 30-second free Discover time has ended. Top up coins in Wallet to continue.'
+        `Your ${discoverFreeSeconds}s free Discover intro ended. Deposit Vybe Coins in Wallet to continue at ${discoverRateVcPerMin} VC/min ($${discoverRateUsdPerMin.toFixed(2)}/min).`
       );
       return;
     }
-
-    setSessionPaid(false);
     beginSearchingPool(nextOffset);
   };
 
+  const handleAcceptPaidConsent = async () => {
+    if (consentBusy) return;
+    if (!isSignedIn) {
+      onRequestSignIn?.();
+      return;
+    }
+    if (availableCoins <= 0) {
+      setDiscoverEndedNotice(
+        `Your balance is 0 VC. Deposit Vybe Coins in Wallet to continue Discover calls at ${discoverRateVcPerMin} VC/min.`
+      );
+      setConsentPromptOpen(false);
+      await sendDiscoverEndCall('ended', connectedSeconds);
+      setSessionState('idle');
+      setActiveMatch(null);
+      return;
+    }
+    setConsentBusy(true);
+    try {
+      const sid = callSessionIdRef.current;
+      if (sid && getAuthToken) {
+        const token = await getAuthToken();
+        if (token) {
+          await fetch(`/api/calls/${encodeURIComponent(sid)}/consent`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({ consentConfirmed: true }),
+          });
+        }
+      }
+      setConsentConfirmed(true);
+      setConsentPromptOpen(false);
+      setSessionPaid(true);
+    } finally {
+      setConsentBusy(false);
+    }
+  };
+
   const handleEndSession = () => {
+    const prevState = sessionState;
+    const prevElapsed = connectedSeconds;
     if (searchTimerRef.current) window.clearTimeout(searchTimerRef.current);
+    void sendDiscoverEndCall(prevState === 'searching' ? 'unanswered' : 'ended', prevElapsed);
     if (activeMatch && callSeconds > 0) {
       const recorded = formatDuration(callSeconds);
       setHistoryEntries((prev) =>
@@ -617,7 +827,10 @@ export function DiscoverVideoLounge({
     setConnectedSeconds(0);
     setSessionVcSpent(0);
     setSessionPaid(false);
+    setConsentPromptOpen(false);
+    setConsentConfirmed(false);
     billedMinutesRef.current = -1;
+    lastHeartbeatSecondRef.current = 0;
     callSessionIdRef.current = '';
     setBoostActive(false);
   };
@@ -654,7 +867,7 @@ export function DiscoverVideoLounge({
 
   return (
     <div
-      className={`relative overflow-hidden flex flex-col justify-between transition-all ${
+      className={`relative flex flex-col justify-between transition-all ${
         standalone
           ? 'flex-1 h-full min-h-[460px] bg-obsidian'
           : expandedStage
@@ -667,23 +880,25 @@ export function DiscoverVideoLounge({
           : undefined
       }
     >
-      {/* Optional User Camera Feed ONLY when user explicitly activates camera (with selected visual filter applied) */}
-      {cameraActive && loungeTab === 'video' && (
-        <video
-          ref={localVideoRef}
-          autoPlay
-          muted
-          playsInline
-          className="absolute inset-0 w-full h-full object-cover opacity-85 scale-x-[-1]"
-          style={{ filter: activeEffect.css }}
-        />
-      )}
+      <div className="absolute inset-0 overflow-hidden rounded-2xl pointer-events-none">
+        {/* Optional User Camera Feed ONLY when user explicitly activates camera (with selected visual filter applied) */}
+        {cameraActive && loungeTab === 'video' && (
+          <video
+            ref={localVideoRef}
+            autoPlay
+            muted
+            playsInline
+            className="absolute inset-0 w-full h-full object-cover opacity-85 scale-x-[-1]"
+            style={{ filter: activeEffect.css }}
+          />
+        )}
 
-      {/* Subtle Ambient Visual Scrim matching VYBE obsidian */}
-      <div
-        aria-hidden="true"
-        className="absolute inset-0 pointer-events-none bg-gradient-to-b from-obsidian/50 via-transparent to-obsidian/85"
-      />
+        {/* Subtle Ambient Visual Scrim matching VYBE obsidian */}
+        <div
+          aria-hidden="true"
+          className="absolute inset-0 pointer-events-none bg-gradient-to-b from-obsidian/50 via-transparent to-obsidian/85"
+        />
+      </div>
 
       {/* Compact Top Row inside Stage */}
       <div className="relative z-20 flex items-center justify-between px-3 pt-2.5">
@@ -700,11 +915,13 @@ export function DiscoverVideoLounge({
         </button>
 
         <div className="flex items-center gap-2">
-          {/* Live Balance & 5 VC/min Connected Rate Indicator */}
-          {sessionState !== 'idle' && !sessionPaid && !hasCoinsForDiscover ? (
+          {/* Live Balance & 2 VC/min ($0.02/min) Connected Rate Indicator */}
+          {sessionState === 'connected' && !consentConfirmed ? (
             <div className="min-h-[36px] px-3 py-1 rounded-xl bg-vybePurple text-white font-mono tabular-nums font-extrabold text-xs inline-flex items-center gap-1.5 shadow-lg">
               <Clock className="w-3.5 h-3.5" />
-              <span>00:{String(trialSecondsLeft).padStart(2, '0')} Free</span>
+              <span>
+                00:{String(Math.max(0, discoverFreeSeconds - connectedSeconds)).padStart(2, '0')} Free Intro
+              </span>
             </div>
           ) : isSignedIn && (hasCoinsForDiscover || sessionPaid) ? (
             <button
@@ -719,8 +936,8 @@ export function DiscoverVideoLounge({
               <Coins className="w-3.5 h-3.5 shrink-0" />
               <span>
                 {sessionState === 'connected' && sessionPaid
-                  ? `${availableCoins.toLocaleString()} VC · -${sessionVcSpent} VC`
-                  : `${availableCoins.toLocaleString()} VC · ${CALL_RATE_VC_PER_MIN} VC/min`}
+                  ? `${formatVc(availableCoins)} VC · -${formatVc(sessionVcSpent)} VC`
+                  : `${formatVc(availableCoins)} VC · ${discoverRateVcPerMin} VC/min`}
               </span>
             </button>
           ) : (
@@ -736,12 +953,12 @@ export function DiscoverVideoLounge({
               {trialSecondsLeft <= 0 ? (
                 <>
                   <Lock className="w-3.5 h-3.5" />
-                  <span>0 VC · Trial Ended</span>
+                  <span>0 VC · Intro Used</span>
                 </>
               ) : (
                 <>
                   <Clock className="w-3.5 h-3.5" />
-                  <span>0 VC · {trialSecondsLeft}s Free</span>
+                  <span>{discoverFreeSeconds}s Free · {discoverRateVcPerMin} VC/min</span>
                 </>
               )}
             </button>
@@ -758,25 +975,6 @@ export function DiscoverVideoLounge({
               <Coins className="w-3.5 h-3.5 text-vybeCyan" />
             )}
             <span>Gift Store</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => onOpenSection('friends')}
-            aria-label={
-              pendingFriendRequestsCount > 0
-                ? `Open Friends (${pendingFriendRequestsCount} pending friend requests)`
-                : 'Open Friends'
-            }
-            title="Friends"
-            className="relative w-10 h-10 rounded-xl bg-surface/90 hover:border-vybeCyan/50 border border-white/10 flex items-center justify-center text-zinc-200 hover:text-vybeCyan transition cursor-pointer"
-          >
-            <UserPlus className="w-4.5 h-4.5" />
-            {pendingFriendRequestsCount > 0 && (
-              <span className="absolute -top-1 -right-1 min-w-[17px] h-[17px] px-1 rounded-full bg-vybePink text-white text-[10px] font-extrabold flex items-center justify-center leading-none border-2 border-[#10101B] font-mono tabular-nums">
-                {pendingFriendRequestsCount > 9 ? '9+' : pendingFriendRequestsCount}
-              </span>
-            )}
           </button>
         </div>
       </div>
@@ -893,8 +1091,21 @@ export function DiscoverVideoLounge({
                       </div>
                     </div>
                     <div className="min-w-0">
-                      <div className="font-display font-bold text-sm text-white truncate">
-                        {activeMatch.name}
+                      <div className="flex items-center gap-1 min-w-0">
+                        <span className="font-display font-bold text-sm text-white truncate">
+                          {activeMatch.name}
+                        </span>
+                        {(activeMatch.verified ||
+                          activeMatch.isOfficialAccount ||
+                          isOfficialVybeAccount({ uid: activeMatch.uid })) && (
+                          <VerifiedBadge
+                            size="xs"
+                            isOfficial={Boolean(
+                              activeMatch.isOfficialAccount ||
+                                isOfficialVybeAccount({ uid: activeMatch.uid })
+                            )}
+                          />
+                        )}
                       </div>
                       <div className="text-[11px] text-vybeCyan truncate">
                         {activeMatch.handle} · {activeMatch.city}
@@ -905,18 +1116,66 @@ export function DiscoverVideoLounge({
                     <div className="text-[11px] font-mono tabular-nums font-bold text-vybeCyan">
                       {formatDuration(callSeconds)}
                     </div>
-                    {sessionPaid && (
-                      <div className="text-[10px] font-mono text-zinc-400">
-                        {CALL_RATE_VC_PER_MIN} VC/min · {availableCoins.toLocaleString()} left
-                      </div>
-                    )}
+                    <div className="text-[10px] font-mono text-zinc-400">
+                      {consentConfirmed
+                        ? `${discoverRateVcPerMin} VC/min ($${discoverRateUsdPerMin.toFixed(2)}/m) · ${formatVc(availableCoins)} VC left`
+                        : `Free Intro (${Math.max(0, discoverFreeSeconds - connectedSeconds)}s left)`}
+                    </div>
                   </div>
                 </div>
 
-                {isLowBalanceWarning && (
+                {consentPromptOpen && (
+                  <div className="mb-3 p-3 rounded-xl bg-vybePurple/20 border border-vybePurple/50 space-y-2.5">
+                    <div className="text-xs font-extrabold text-white">
+                      Free {discoverFreeSeconds}s Intro Complete · Confirm Paid Billing
+                    </div>
+                    <p className="text-[11px] text-zinc-200 leading-relaxed">
+                      Continuing costs{' '}
+                      <strong className="text-vybeCyan">
+                        {discoverRateVcPerMin} VC/min (${discoverRateUsdPerMin.toFixed(2)}/min)
+                      </strong>
+                      . 70% goes to your match; calls auto-stop at 0 VC. Your balance:{' '}
+                      <strong className="font-mono">{formatVc(availableCoins)} VC</strong>.
+                    </p>
+                    <div className="flex items-center gap-2">
+                      {availableCoins > 0 ? (
+                        <button
+                          type="button"
+                          disabled={consentBusy}
+                          onClick={() => void handleAcceptPaidConsent()}
+                          className="flex-1 min-h-[36px] px-3 py-1.5 rounded-xl bg-vybeCyan text-obsidian font-extrabold text-xs cursor-pointer hover:brightness-110 disabled:opacity-60"
+                        >
+                          {consentBusy
+                            ? 'Confirming...'
+                            : `Agree & Continue (${discoverRateVcPerMin} VC/min)`}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            handleEndSession();
+                            openWallet();
+                          }}
+                          className="flex-1 min-h-[36px] px-3 py-1.5 rounded-xl bg-amber-400 text-obsidian font-extrabold text-xs cursor-pointer"
+                        >
+                          Top Up Wallet (0 VC)
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => handleEndSession()}
+                        className="min-h-[36px] px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-white font-bold text-xs cursor-pointer"
+                      >
+                        End Free
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {isLowBalanceWarning && !consentPromptOpen && (
                   <div className="mb-2.5 px-3 py-2 rounded-xl bg-amber-500/15 border border-amber-400/45 flex items-center justify-between gap-2 text-[11px] text-amber-200">
                     <span>
-                      Low balance ({availableCoins} VC · &lt;2 mins left)
+                      Low balance ({formatVc(availableCoins)} VC · auto-stops at 0 VC)
                     </span>
                     <button
                       type="button"
@@ -988,42 +1247,56 @@ export function DiscoverVideoLounge({
               </div>
             )}
 
-            {sessionState === 'idle' && discoverLockedNoCoins && (
-              <div className="w-full max-w-sm rounded-3xl bg-black/75 backdrop-blur-xl border border-amber-400/40 p-5 text-center space-y-3 animate-slide-up">
-                <div className="w-14 h-14 mx-auto rounded-2xl bg-amber-400/15 border border-amber-400/35 flex items-center justify-center">
-                  <Lock className="w-7 h-7 text-amber-300" />
-                </div>
-                <div className="space-y-1">
-                  <h2 className="font-display font-extrabold text-base sm:text-lg text-white">
-                    Discover Locked · Coins Required
-                  </h2>
-                  <p className="text-xs text-zinc-300 leading-relaxed">
-                    {discoverEndedNotice ||
-                      `Rate: ${CALL_RATE_VC_PER_MIN} VC/min (charged only while connected). Deposit Vybe Coins in Wallet to keep matching live.`}
-                  </p>
-                </div>
-                <div className="flex flex-col sm:flex-row gap-2 pt-1">
+            {sessionState === 'idle' &&
+              (discoverLockedNoCoins || discoverEndedNotice) &&
+              !topUpOverlayDismissed && (
+                <div className="relative w-full max-w-[300px] rounded-2xl bg-black/65 backdrop-blur-xl border border-amber-400/35 p-3.5 text-center space-y-2 animate-slide-up shadow-xl">
                   <button
                     type="button"
-                    onClick={openWallet}
-                    className="flex-1 min-h-[44px] px-4 py-2.5 rounded-xl vybe-gradient-bg text-white font-extrabold text-xs cursor-pointer hover:brightness-110 transition"
+                    onClick={() => {
+                      setTopUpOverlayDismissed(true);
+                      setDiscoverEndedNotice(null);
+                    }}
+                    aria-label="Dismiss top-up notice"
+                    className="absolute top-2 right-2 w-7 h-7 rounded-full hover:bg-white/15 flex items-center justify-center text-zinc-400 hover:text-white cursor-pointer transition"
                   >
-                    Deposit Coins in Wallet →
+                    <X className="w-3.5 h-3.5" />
                   </button>
-                  {!isSignedIn && onRequestSignIn && (
+                  <div className="w-9 h-9 mx-auto rounded-xl bg-amber-400/15 border border-amber-400/35 flex items-center justify-center">
+                    <Lock className="w-4 h-4 text-amber-300" />
+                  </div>
+                  <div className="space-y-0.5 px-2">
+                    <h2 className="font-display font-extrabold text-sm text-white">
+                      {discoverLockedNoCoins ? 'Discover Top-Up Needed' : 'Discover Session Notice'}
+                    </h2>
+                    <p className="text-[11px] text-zinc-300 leading-snug">
+                      {discoverEndedNotice ||
+                        `${discoverFreeSeconds}s free per match, then ${discoverRateVcPerMin} VC/min ($${discoverRateUsdPerMin.toFixed(2)}/min) with consent.`}
+                    </p>
+                  </div>
+                  <div className="flex items-center justify-center gap-2 pt-0.5">
                     <button
                       type="button"
-                      onClick={onRequestSignIn}
-                      className="min-h-[44px] px-4 py-2.5 rounded-xl bg-white/10 hover:bg-white/20 text-white font-bold text-xs cursor-pointer transition"
+                      onClick={openWallet}
+                      className="flex-1 min-h-[36px] px-3 py-1.5 rounded-xl vybe-gradient-bg text-white font-extrabold text-[11px] cursor-pointer hover:brightness-110 transition"
                     >
-                      Sign In
+                      Deposit Coins
                     </button>
-                  )}
+                    {!isSignedIn && onRequestSignIn && (
+                      <button
+                        type="button"
+                        onClick={onRequestSignIn}
+                        className="min-h-[36px] px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-white font-bold text-[11px] cursor-pointer transition"
+                      >
+                        Sign In
+                      </button>
+                    )}
+                  </div>
                 </div>
-              </div>
-            )}
+              )}
 
-            {sessionState === 'idle' && !discoverLockedNoCoins && (
+            {sessionState === 'idle' &&
+              ((!discoverLockedNoCoins && !discoverEndedNotice) || topUpOverlayDismissed) && (
               <div className="flex flex-col items-center gap-2.5 max-w-xs">
                 <div className="w-16 h-16 rounded-2xl bg-surface border border-white/10 flex items-center justify-center">
                   <HeartHandshake className="w-8 h-8 text-vybeCyan" />
@@ -1038,9 +1311,7 @@ export function DiscoverVideoLounge({
                   {vibeFilter !== 'Any Vibe' ? ` · ${vibeFilter}` : ''}
                 </p>
                 <div className="px-3 py-1 rounded-xl bg-surface border border-white/10 text-[11px] font-semibold text-zinc-300">
-                  {hasCoinsForDiscover
-                    ? `Rate: ${CALL_RATE_VC_PER_MIN} VC/min · Charged only while connected`
-                    : `No coins: ${trialSecondsLeft}s free preview, then ${CALL_RATE_VC_PER_MIN} VC/min`}
+                  {discoverFreeSeconds}s free intro, then {discoverRateVcPerMin} VC/min (${discoverRateUsdPerMin.toFixed(2)}/min) · Charged only when connected &amp; confirmed
                 </div>
               </div>
             )}
@@ -1080,8 +1351,21 @@ export function DiscoverVideoLounge({
                     </div>
                   </div>
                   <div className="min-w-0">
-                    <div className="text-xs font-bold text-white truncate">
-                      {item.candidate.name}
+                    <div className="flex items-center gap-1 min-w-0">
+                      <span className="text-xs font-bold text-white truncate">
+                        {item.candidate.name}
+                      </span>
+                      {(item.candidate.verified ||
+                        item.candidate.isOfficialAccount ||
+                        isOfficialVybeAccount({ uid: item.candidate.uid })) && (
+                        <VerifiedBadge
+                          size="xs"
+                          isOfficial={Boolean(
+                            item.candidate.isOfficialAccount ||
+                              isOfficialVybeAccount({ uid: item.candidate.uid })
+                          )}
+                        />
+                      )}
                     </div>
                     <div className="text-[11px] text-zinc-400 truncate">
                       {item.candidate.city} · {item.when} · {item.duration}
@@ -1103,318 +1387,323 @@ export function DiscoverVideoLounge({
         </div>
       )}
 
-      {/* Inline Picker Sheet for Gender, Country, All Discovery Filters, or 20 Visual Camera Filters */}
-      {pickerOpen && (
-        <div className="relative z-30 mx-4 mb-2 rounded-2xl bg-[#1C1C2B]/95 backdrop-blur-xl border border-white/15 p-3.5 max-h-64 overflow-y-auto no-scrollbar animate-slide-up">
+      {/* Visual Camera Filters Sheet (anchored strictly for left Effects button) */}
+      {pickerOpen === 'effects' && (
+        <div
+          ref={effectsBarRef}
+          className="relative z-40 mx-4 mb-2 rounded-2xl bg-[#1C1C2B]/95 backdrop-blur-xl border border-white/15 p-3.5 max-h-60 overflow-y-auto no-scrollbar animate-slide-up"
+        >
           <div className="flex items-center justify-between mb-2.5">
             <span className="text-xs font-bold text-white flex items-center gap-1.5">
-              {pickerOpen === 'gender' ? (
-                <>
-                  <SlidersHorizontal className="w-3.5 h-3.5 text-vybeCyan" />
-                  <span>Select Preferred Gender</span>
-                </>
-              ) : pickerOpen === 'country' ? (
-                <>
-                  <Globe className="w-3.5 h-3.5 text-vybeCyan" />
-                  <span>Select Country / Region ({COUNTRY_OPTIONS.length})</span>
-                </>
-              ) : pickerOpen === 'allFilters' ? (
-                <>
-                  <SlidersHorizontal className="w-3.5 h-3.5 text-vybeCyan" />
-                  <span>All Discovery & Match Filters</span>
-                </>
-              ) : (
-                <>
-                  <Wand2 className="w-3.5 h-3.5 text-vybeCyan" />
-                  <span>Visual & Camera Filters ({VISUAL_FILTER_PRESETS.length})</span>
-                </>
-              )}
+              <Wand2 className="w-3.5 h-3.5 text-vybeCyan" />
+              <span>Visual &amp; Camera Filters ({VISUAL_FILTER_PRESETS.length})</span>
             </span>
-            <div className="flex items-center gap-1.5">
-              {pickerOpen === 'allFilters' && activeFilterCount > 0 && (
+            <button
+              type="button"
+              onClick={() => setPickerOpen(null)}
+              aria-label="Close visual filters"
+              className="w-7 h-7 rounded-full hover:bg-white/10 flex items-center justify-center text-zinc-400 hover:text-white cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+          <div className="space-y-3">
+            <div className="flex gap-1.5 overflow-x-auto no-scrollbar">
+              {VISUAL_FILTER_CATEGORIES.map((cat) => (
                 <button
+                  key={cat}
                   type="button"
-                  onClick={resetAllFilters}
-                  className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-[11px] font-semibold text-vybeCyan inline-flex items-center gap-1 cursor-pointer"
+                  onClick={() => setEffectCategory(cat)}
+                  className={`px-3 py-1 rounded-lg text-[11px] font-bold whitespace-nowrap cursor-pointer transition ${
+                    effectCategory === cat
+                      ? 'bg-vybePurple text-white'
+                      : 'bg-white/8 text-zinc-300 hover:text-white'
+                  }`}
                 >
-                  <RotateCcw className="w-3 h-3" />
-                  <span>Reset</span>
+                  {cat}
                 </button>
-              )}
-              <button
-                type="button"
-                onClick={() => setPickerOpen(null)}
-                aria-label="Close selector"
-                className="w-7 h-7 rounded-full hover:bg-white/10 flex items-center justify-center text-zinc-400 hover:text-white cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
+              ))}
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+              {visibleEffects.map((eff) => {
+                const selected = effectId === eff.id;
+                return (
+                  <button
+                    key={eff.id}
+                    type="button"
+                    onClick={() => setEffectId(eff.id)}
+                    className={`px-2.5 py-2 min-h-[38px] rounded-xl border text-left flex items-center gap-2 cursor-pointer transition ${
+                      selected
+                        ? 'bg-vybeCyan/15 border-vybeCyan text-white font-bold'
+                        : 'bg-white/5 border-white/10 text-zinc-200 hover:border-white/25'
+                    }`}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`w-4 h-4 rounded-full bg-gradient-to-br ${eff.ring} shrink-0`}
+                    />
+                    <span className="text-[11px] truncate">{eff.name}</span>
+                  </button>
+                );
+              })}
             </div>
           </div>
-
-          {pickerOpen === 'gender' && (
-            <div className="flex flex-wrap gap-2">
-              {GENDER_OPTIONS.map((g) => (
-                <button
-                  key={g}
-                  type="button"
-                  onClick={() => {
-                    setGenderFilter(g);
-                    setPickerOpen(null);
-                  }}
-                  className={`px-3.5 py-2 min-h-[36px] rounded-xl text-xs font-bold cursor-pointer transition ${
-                    genderFilter === g
-                      ? 'bg-vybePurple text-white'
-                      : 'bg-white/8 text-zinc-200 hover:bg-white/15'
-                  }`}
-                >
-                  {g}
-                </button>
-              ))}
-            </div>
-          )}
-
-          {pickerOpen === 'country' && (
-            <div className="flex flex-wrap gap-2">
-              {COUNTRY_OPTIONS.map((c) => (
-                <button
-                  key={c}
-                  type="button"
-                  onClick={() => {
-                    setCountryFilter(c);
-                    setPickerOpen(null);
-                  }}
-                  className={`px-3 py-1.5 min-h-[34px] rounded-xl text-xs font-bold cursor-pointer transition ${
-                    countryFilter === c
-                      ? 'bg-vybePurple text-white'
-                      : 'bg-white/8 text-zinc-200 hover:bg-white/15'
-                  }`}
-                >
-                  {c}
-                </button>
-              ))}
-            </div>
-          )}
-
-          {pickerOpen === 'effects' && (
-            <div className="space-y-3">
-              {/* Filter Category Tabs */}
-              <div className="flex gap-1.5 overflow-x-auto no-scrollbar">
-                {VISUAL_FILTER_CATEGORIES.map((cat) => (
-                  <button
-                    key={cat}
-                    type="button"
-                    onClick={() => setEffectCategory(cat)}
-                    className={`px-3 py-1 rounded-lg text-[11px] font-bold whitespace-nowrap cursor-pointer transition ${
-                      effectCategory === cat
-                        ? 'bg-vybePurple text-white'
-                        : 'bg-white/8 text-zinc-300 hover:text-white'
-                    }`}
-                  >
-                    {cat}
-                  </button>
-                ))}
-              </div>
-
-              {/* Filter Swatch Grid */}
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                {visibleEffects.map((eff) => {
-                  const selected = effectId === eff.id;
-                  return (
-                    <button
-                      key={eff.id}
-                      type="button"
-                      onClick={() => setEffectId(eff.id)}
-                      className={`px-2.5 py-2 min-h-[38px] rounded-xl border text-left flex items-center gap-2 cursor-pointer transition ${
-                        selected
-                          ? 'bg-vybeCyan/15 border-vybeCyan text-white font-bold'
-                          : 'bg-white/5 border-white/10 text-zinc-200 hover:border-white/25'
-                      }`}
-                    >
-                      <span
-                        aria-hidden="true"
-                        className={`w-4 h-4 rounded-full bg-gradient-to-br ${eff.ring} shrink-0`}
-                      />
-                      <span className="text-[11px] truncate">{eff.name}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          )}
-
-          {pickerOpen === 'allFilters' && (
-            <div className="space-y-3.5 text-left">
-              {/* Language Filter */}
-              <div>
-                <div className="text-[11px] font-semibold text-zinc-400 mb-1.5">
-                  Language
-                </div>
-                <div className="flex flex-wrap gap-1.5">
-                  {LANGUAGE_OPTIONS.map((lang) => (
-                    <button
-                      key={lang}
-                      type="button"
-                      onClick={() => setLanguageFilter(lang)}
-                      className={`px-2.5 py-1.5 rounded-xl text-[11px] font-bold cursor-pointer transition ${
-                        languageFilter === lang
-                          ? 'bg-vybePurple text-white'
-                          : 'bg-white/8 text-zinc-200 hover:bg-white/15'
-                      }`}
-                    >
-                      {lang}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              {/* Interest Category Filter */}
-              <div>
-                <div className="text-[11px] font-semibold text-zinc-400 mb-1.5">
-                  Interest Category
-                </div>
-                <div className="flex flex-wrap gap-1.5">
-                  {['All', ...COMMUNITY_CATEGORIES].map((cat) => (
-                    <button
-                      key={cat}
-                      type="button"
-                      onClick={() => setInterestFilter(cat)}
-                      className={`px-2.5 py-1.5 rounded-xl text-[11px] font-bold cursor-pointer transition ${
-                        interestFilter === cat
-                          ? 'bg-vybePurple text-white'
-                          : 'bg-white/8 text-zinc-200 hover:bg-white/15'
-                      }`}
-                    >
-                      {cat}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              {/* Connection Vibe / Intent */}
-              <div>
-                <div className="text-[11px] font-semibold text-zinc-400 mb-1.5">
-                  Connection Vibe
-                </div>
-                <div className="flex flex-wrap gap-1.5">
-                  {VIBE_OPTIONS.map((v) => (
-                    <button
-                      key={v}
-                      type="button"
-                      onClick={() => setVibeFilter(v)}
-                      className={`px-2.5 py-1.5 rounded-xl text-[11px] font-bold cursor-pointer transition ${
-                        vibeFilter === v
-                          ? 'bg-vybePurple text-white'
-                          : 'bg-white/8 text-zinc-200 hover:bg-white/15'
-                      }`}
-                    >
-                      {v}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              {/* Verified & Safety Toggles */}
-              <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-white/10">
-                <button
-                  type="button"
-                  onClick={() => setVerifiedOnly((v) => !v)}
-                  className={`px-3 py-1.5 rounded-xl text-[11px] font-bold inline-flex items-center gap-1.5 cursor-pointer transition ${
-                    verifiedOnly
-                      ? 'bg-vybeCyan/15 text-vybeCyan border border-vybeCyan/40'
-                      : 'bg-white/8 text-zinc-300 hover:bg-white/15'
-                  }`}
-                >
-                  <ShieldCheck className="w-3.5 h-3.5" />
-                  <span>Connected / Trusted Only</span>
-                </button>
-                <div className="flex items-center gap-2">
-                  <span
-                    className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded-md border ${
-                      isDiscoverPremium
-                        ? 'bg-[#A020F0]/20 border-[#A020F0]/50 text-[#D8B4FE]'
-                        : 'bg-white/5 border-white/10 text-zinc-400'
-                    }`}
-                  >
-                    {isDiscoverPremium
-                      ? `VYBE+ ${boostRemaining}/${boostLimit} boosts`
-                      : `Free ${boostRemaining}/${boostLimit} boost`}
-                  </span>
-                  <span className="text-[11px] text-zinc-400 font-mono tabular-nums">
-                    {matchingPool.length} available
-                  </span>
-                </div>
-              </div>
-            </div>
-          )}
         </div>
       )}
 
       {/* Bottom Controls Cluster: Gender | Country | All Filters + Start Video Chat CTA + 2 Tabs */}
-      <div className="relative z-20 px-3 pb-1.5 space-y-2">
+      <div className="relative z-30 px-3 pb-1.5 space-y-2">
         <div className="max-w-md mx-auto w-full space-y-1.5">
-          {/* Dark Surface Gender | Country | All Filters Selector Bar */}
-          <div className="flex items-center rounded-xl bg-surface/90 backdrop-blur-md border border-white/10 overflow-hidden">
-            <button
-              type="button"
-              onClick={() =>
-                setPickerOpen((p) => (p === 'gender' ? null : 'gender'))
-              }
-              className={`flex-1 min-h-[38px] px-2.5 py-1.5 flex items-center justify-center gap-1 text-xs font-bold transition cursor-pointer ${
-                pickerOpen === 'gender'
-                  ? 'bg-white/10 text-white'
-                  : 'text-zinc-200 hover:text-white hover:bg-white/5'
-              }`}
-            >
-              <span aria-hidden="true" className="text-vybeCyan font-extrabold text-sm">
-                ⚥
-              </span>
-              <span className="truncate">
-                {genderFilter === 'All' ? 'Gender' : genderFilter}
-              </span>
-            </button>
-
-            <div className="w-px h-5 bg-white/10 shrink-0" />
-
-            <button
-              type="button"
-              onClick={() =>
-                setPickerOpen((p) => (p === 'country' ? null : 'country'))
-              }
-              className={`flex-1 min-h-[38px] px-2.5 py-1.5 flex items-center justify-center gap-1 text-xs font-bold transition cursor-pointer ${
-                pickerOpen === 'country'
-                  ? 'bg-white/10 text-white'
-                  : 'text-zinc-200 hover:text-white hover:bg-white/5'
-              }`}
-            >
-              <Globe className="w-3.5 h-3.5 text-vybeCyan shrink-0" />
-              <span className="truncate">
-                {countryFilter === 'Global' ? 'Country' : countryFilter}
-              </span>
-            </button>
-
-            <div className="w-px h-5 bg-white/10 shrink-0" />
-
-            <button
-              type="button"
-              onClick={() =>
-                setPickerOpen((p) => (p === 'allFilters' ? null : 'allFilters'))
-              }
-              aria-label="Open all discovery filters"
-              className={`px-3 min-h-[38px] flex items-center justify-center gap-1 text-xs font-bold transition cursor-pointer shrink-0 ${
-                pickerOpen === 'allFilters' || activeFilterCount > 0
-                  ? 'bg-vybeCyan/15 text-vybeCyan'
-                  : 'text-zinc-300 hover:bg-white/5 hover:text-white'
-              }`}
-            >
-              <SlidersHorizontal className="w-3.5 h-3.5" />
-              <span>Filters</span>
-              {activeFilterCount > 0 && (
-                <span className="min-w-[16px] h-4 px-1 rounded-full bg-vybePurple text-white text-[10px] font-extrabold flex items-center justify-center font-mono tabular-nums">
-                  {activeFilterCount}
+          {/* Anchored Gender | Country | Filters Bar (each popover anchored inside its button's relative wrapper) */}
+          <div
+            ref={filterBarRef}
+            className="relative z-40 flex items-center rounded-xl bg-surface/90 backdrop-blur-md border border-white/10"
+          >
+            {/* Gender Trigger + Anchored Dropdown */}
+            <div className="relative flex-1 min-w-0">
+              <button
+                type="button"
+                aria-expanded={pickerOpen === 'gender'}
+                aria-haspopup="listbox"
+                onClick={() =>
+                  setPickerOpen((p) => (p === 'gender' ? null : 'gender'))
+                }
+                className={`w-full min-h-[38px] px-2.5 py-1.5 rounded-l-xl flex items-center justify-center gap-1 text-xs font-bold transition cursor-pointer ${
+                  pickerOpen === 'gender'
+                    ? 'bg-white/10 text-white'
+                    : 'text-zinc-200 hover:text-white hover:bg-white/5'
+                }`}
+              >
+                <span aria-hidden="true" className="text-vybeCyan font-extrabold text-sm">
+                  ⚥
                 </span>
+                <span className="truncate">
+                  {genderFilter === 'All' ? 'Gender' : genderFilter}
+                </span>
+              </button>
+
+              {pickerOpen === 'gender' && (
+                <div
+                  role="listbox"
+                  aria-label="Select preferred gender"
+                  className="absolute left-0 bottom-full mb-1.5 z-50 w-44 rounded-2xl bg-[#1C1C2B]/98 backdrop-blur-xl border border-white/15 shadow-2xl p-2 space-y-1 animate-slide-up"
+                >
+                  {GENDER_OPTIONS.map((g) => (
+                    <button
+                      key={g}
+                      type="button"
+                      role="option"
+                      aria-selected={genderFilter === g}
+                      onClick={() => {
+                        setGenderFilter(g);
+                        setPickerOpen(null);
+                      }}
+                      className={`w-full px-3 py-2 min-h-[34px] rounded-xl text-left text-xs font-bold cursor-pointer transition ${
+                        genderFilter === g
+                          ? 'bg-vybePurple text-white'
+                          : 'text-zinc-200 hover:bg-white/10'
+                      }`}
+                    >
+                      {g}
+                    </button>
+                  ))}
+                </div>
               )}
-            </button>
+            </div>
+
+            <div className="w-px h-5 bg-white/10 shrink-0" />
+
+            {/* Country Trigger + Anchored Dropdown */}
+            <div className="relative flex-1 min-w-0">
+              <button
+                type="button"
+                aria-expanded={pickerOpen === 'country'}
+                aria-haspopup="listbox"
+                onClick={() =>
+                  setPickerOpen((p) => (p === 'country' ? null : 'country'))
+                }
+                className={`w-full min-h-[38px] px-2.5 py-1.5 flex items-center justify-center gap-1 text-xs font-bold transition cursor-pointer ${
+                  pickerOpen === 'country'
+                    ? 'bg-white/10 text-white'
+                    : 'text-zinc-200 hover:text-white hover:bg-white/5'
+                }`}
+              >
+                <Globe className="w-3.5 h-3.5 text-vybeCyan shrink-0" />
+                <span className="truncate">
+                  {countryFilter === 'Global' ? 'Country' : countryFilter}
+                </span>
+              </button>
+
+              {pickerOpen === 'country' && (
+                <div
+                  role="listbox"
+                  aria-label="Select country or region"
+                  className="absolute left-1/2 -translate-x-1/2 bottom-full mb-1.5 z-50 w-[min(264px,calc(100vw-2rem))] max-h-52 overflow-y-auto no-scrollbar rounded-2xl bg-[#1C1C2B]/98 backdrop-blur-xl border border-white/15 shadow-2xl p-2 grid grid-cols-2 gap-1.5 animate-slide-up"
+                >
+                  {COUNTRY_OPTIONS.map((c) => (
+                    <button
+                      key={c}
+                      type="button"
+                      role="option"
+                      aria-selected={countryFilter === c}
+                      onClick={() => {
+                        setCountryFilter(c);
+                        setPickerOpen(null);
+                      }}
+                      className={`px-2.5 py-1.5 min-h-[32px] rounded-xl text-left text-[11px] font-bold truncate cursor-pointer transition ${
+                        countryFilter === c
+                          ? 'bg-vybePurple text-white'
+                          : 'bg-white/5 text-zinc-200 hover:bg-white/15'
+                      }`}
+                    >
+                      {c}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="w-px h-5 bg-white/10 shrink-0" />
+
+            {/* Filters Trigger + Anchored Dropdown */}
+            <div className="relative shrink-0">
+              <button
+                type="button"
+                aria-expanded={pickerOpen === 'allFilters'}
+                aria-haspopup="dialog"
+                onClick={() =>
+                  setPickerOpen((p) => (p === 'allFilters' ? null : 'allFilters'))
+                }
+                aria-label="Open all discovery filters"
+                className={`px-3 min-h-[38px] rounded-r-xl flex items-center justify-center gap-1 text-xs font-bold transition cursor-pointer ${
+                  pickerOpen === 'allFilters' || activeFilterCount > 0
+                    ? 'bg-vybeCyan/15 text-vybeCyan'
+                    : 'text-zinc-300 hover:bg-white/5 hover:text-white'
+                }`}
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5" />
+                <span>Filters</span>
+                {activeFilterCount > 0 && (
+                  <span className="min-w-[16px] h-4 px-1 rounded-full bg-vybePurple text-white text-[10px] font-extrabold flex items-center justify-center font-mono tabular-nums">
+                    {activeFilterCount}
+                  </span>
+                )}
+              </button>
+
+              {pickerOpen === 'allFilters' && (
+                <div
+                  role="dialog"
+                  aria-label="Discovery filters"
+                  className="absolute right-0 bottom-full mb-1.5 z-50 w-[min(312px,calc(100vw-2rem))] max-h-64 overflow-y-auto no-scrollbar rounded-2xl bg-[#1C1C2B]/98 backdrop-blur-xl border border-white/15 shadow-2xl p-3 space-y-2.5 text-left animate-slide-up"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-extrabold text-white">Discovery Filters</span>
+                    <div className="flex items-center gap-1.5">
+                      {activeFilterCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={resetAllFilters}
+                          className="px-2 py-0.5 rounded-lg bg-white/10 hover:bg-white/20 text-[10px] font-semibold text-vybeCyan inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <RotateCcw className="w-2.5 h-2.5" />
+                          <span>Reset</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setPickerOpen(null)}
+                        aria-label="Close filters"
+                        className="w-6 h-6 rounded-full hover:bg-white/10 flex items-center justify-center text-zinc-400 hover:text-white cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+
+                  <div>
+                    <div className="text-[10px] font-semibold text-zinc-400 mb-1">Language</div>
+                    <div className="flex flex-wrap gap-1">
+                      {LANGUAGE_OPTIONS.map((lang) => (
+                        <button
+                          key={lang}
+                          type="button"
+                          onClick={() => setLanguageFilter(lang)}
+                          className={`px-2 py-1 rounded-lg text-[10px] font-bold cursor-pointer transition ${
+                            languageFilter === lang
+                              ? 'bg-vybePurple text-white'
+                              : 'bg-white/8 text-zinc-200 hover:bg-white/15'
+                          }`}
+                        >
+                          {lang}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div>
+                    <div className="text-[10px] font-semibold text-zinc-400 mb-1">
+                      Interest Category
+                    </div>
+                    <div className="flex flex-wrap gap-1">
+                      {['All', ...COMMUNITY_CATEGORIES].map((cat) => (
+                        <button
+                          key={cat}
+                          type="button"
+                          onClick={() => setInterestFilter(cat)}
+                          className={`px-2 py-1 rounded-lg text-[10px] font-bold cursor-pointer transition ${
+                            interestFilter === cat
+                              ? 'bg-vybePurple text-white'
+                              : 'bg-white/8 text-zinc-200 hover:bg-white/15'
+                          }`}
+                        >
+                          {cat}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div>
+                    <div className="text-[10px] font-semibold text-zinc-400 mb-1">
+                      Connection Vibe
+                    </div>
+                    <div className="flex flex-wrap gap-1">
+                      {VIBE_OPTIONS.map((v) => (
+                        <button
+                          key={v}
+                          type="button"
+                          onClick={() => setVibeFilter(v)}
+                          className={`px-2 py-1 rounded-lg text-[10px] font-bold cursor-pointer transition ${
+                            vibeFilter === v
+                              ? 'bg-vybePurple text-white'
+                              : 'bg-white/8 text-zinc-200 hover:bg-white/15'
+                          }`}
+                        >
+                          {v}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="pt-1 border-t border-white/10 flex items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setVerifiedOnly((v) => !v)}
+                      className={`px-2.5 py-1 rounded-lg text-[10px] font-bold inline-flex items-center gap-1 cursor-pointer transition ${
+                        verifiedOnly
+                          ? 'bg-vybeCyan/15 text-vybeCyan border border-vybeCyan/40'
+                          : 'bg-white/8 text-zinc-300 hover:bg-white/15'
+                      }`}
+                    >
+                      <ShieldCheck className="w-3 h-3" />
+                      <span>Trusted Only</span>
+                    </button>
+                    <span className="text-[10px] text-zinc-400 font-mono tabular-nums">
+                      {matchingPool.length} available
+                    </span>
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
 
           {/* Daily Discover Boost Bar (Free 1/day + VYBE+ +5/day = 6/day) */}
@@ -1480,9 +1769,9 @@ export function DiscoverVideoLounge({
               >
                 <RefreshCw className="w-4 h-4 stroke-[2.5]" />
                 <span>
-                  {sessionPaid
+                  {consentConfirmed
                     ? 'Next Video Match'
-                    : `Next Match (${trialSecondsLeft}s left)`}
+                    : `Next Match (${Math.max(0, discoverFreeSeconds - connectedSeconds)}s free left)`}
                 </span>
               </button>
             </div>
@@ -1493,7 +1782,9 @@ export function DiscoverVideoLounge({
               className="w-full min-h-[42px] px-4 py-2 rounded-xl vybe-gradient-bg text-white font-display font-extrabold text-xs sm:text-sm flex items-center justify-center gap-2 shadow-[0_8px_24px_rgba(124,58,237,0.3)] hover:brightness-110 active:scale-[0.99] transition cursor-pointer"
             >
               <Coins className="w-4 h-4" />
-              <span>Deposit Coins to Unlock Calls ({CALL_RATE_VC_PER_MIN} VC/min)</span>
+              <span>
+                Deposit Coins to Continue ({discoverRateVcPerMin} VC/min · ${discoverRateUsdPerMin.toFixed(2)}/min)
+              </span>
             </button>
           ) : (
             <button
@@ -1506,9 +1797,7 @@ export function DiscoverVideoLounge({
               <span>
                 {sessionState === 'searching'
                   ? 'Matching (0 VC until connected)...'
-                  : hasCoinsForDiscover
-                  ? `Start Video Chat (${CALL_RATE_VC_PER_MIN} VC/min connected)`
-                  : `Start Free ${trialSecondsLeft}s Discover Preview`}
+                  : `Start Video Chat (${discoverFreeSeconds}s free, then ${discoverRateVcPerMin} VC/min)`}
               </span>
             </button>
           )}

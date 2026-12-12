@@ -11,28 +11,61 @@ import { getApps, initializeApp } from 'firebase-admin/app';
 import { DecodedIdToken, getAuth } from 'firebase-admin/auth';
 import firebaseConfig from './firebase-applet-config.json';
 import {
+  buildTotpUri,
+  createEncryptedBackupEnvelope,
+  decryptMediaBuffer,
+  deriveSubkey,
+  encryptMediaBuffer,
+  verifyWebAuthnAssertionSignature,
+} from './server/crypto';
+import { getSqlDb, getSqlDbPath } from './server/sqlDb';
+import {
+  processPrivateVideo,
+  processUploadedVideo,
+  resolveInsideDirectory,
+  sendBufferWithByteRange,
+  sendFileWithByteRange,
+} from './server/videoProcessor';
+import {
   PROMOTE_TIERS,
+  acceptCallSession,
   addLiveGameHistory,
   addModerationReport,
   addPayoutReceipt,
   adminReviewCreatorKyc,
+  appendAdminAuditLog,
+  billCallHeartbeat,
   cancelUserSubscription,
+  canUserAccessPrivateMedia,
   chargeVideoCallCoins,
   checkServerHandleAvailability,
   claimCreatorRewardsFromViews,
   clearHashedContactRegistration,
+  clearSecurityVerifyFailures,
+  confirmCallConsent,
   consumeDiscoverBoost,
   createCreatorShopItem,
   createCreatorWithdrawalRequest,
   createPendingPaymentTransaction,
   createServerDirectMessage,
   createServerSocialPost,
+  createVipLimitRequest,
   creditVerifiedCoinPackageToServerWallet,
+  deleteAndAnonymizeUserAccount,
   deleteGiftCategory,
+  disableUserTotp2fa,
+  enableUserTotp2fa,
+  endCallSession,
   ensureServerWallet,
+  exportUserPrivacySnapshot,
+  findMediaAssetByHash,
+  formatAdminFinancialReportCsv,
+  getAdminFinancialReport,
   getAdminFinancialSummary,
   getAdminPremiumOverview,
   getBiometricProfileRecord,
+  getCallRatesSummary,
+  getCallSessionById,
   getCreatorEarningsDashboardData,
   getCreatorEarningsSummary,
   getCreatorGiftDashboard,
@@ -40,20 +73,26 @@ import {
   getEconomyConfig,
   getFriendsOverview,
   getGiftLeaderboard,
+  getMediaAssetById,
+  getMediaAssetByPlaybackUrl,
   getMonetizationOverview,
   getMusicCreatorDashboard,
   getPaymentTransactionByGatewayOrderId,
   getPaymentTransactionByReference,
   getPayoutReceiptByRefOrId,
   getPremiumPlanConfig,
+  getPrivateMediaFile,
   getPublicBiometricStatus,
   getPublicPremiumPlanConfig,
+  getPublicVerificationRegistry,
   getResolvedGiftCatalogue,
   getServerCreatorProfile,
   getServerFollowStats,
+  getServerSocialPostById,
   getStoredSoundDetail,
   getStoredSoundFileInfo,
   getUserAccountByUid,
+  getUserE2eePublicKeyBundle,
   getUserPremiumState,
   getWebhookLogs,
   hasVerifiedPaystackRef,
@@ -61,41 +100,62 @@ import {
   incrementStoredSoundUses,
   insertWalletTransaction,
   interactServerSocialPost,
+  isSecurityAccountLocked,
+  listAdminAuditLogs,
   listAdminWithdrawalsOverview,
   listAllServerDirectMessagesForUser,
   listCoinPackages,
   listGiftCategories,
   listGiftTransactionsForUser,
   listLiveGameHistory,
+  listMaskedAdminUsers,
   listModerationReports,
   listPayoutReceiptsForUid,
   listServerSocialPosts,
+  listServerSocialPostsForViewer,
   listServerUserAccounts,
   listStoredPlatformSounds,
+  listUserCallSessions,
   listUserPaymentTransactions,
+  listUserWalletLedger,
   listUserWalletTransactions,
+  listVipLimitRequests,
+  markConversationMessagesRead,
+  markDirectMessagesDelivered,
   markPaymentTransactionStatus,
   markPremiumNotificationsRead,
   matchHashedContacts,
   moderateStoredSound,
   promoteVideoPost,
   purchaseCreatorShopItem,
+  readMediaBlobMirror,
   reconcilePaymentCreditReversal,
   recordProfileVisit,
+  recordSecurityVerifyFailure,
   recordStoredSoundPlay,
   refundSubscriptionTransaction,
+  registerPrivateMediaFile,
   removeFriendOrCancelRequest,
   reportStoredSoundCopyright,
+  resolvePublicVybeUser,
   respondToFriendRequest,
   restoreUserSubscription,
   reverseGiftTransactionsForWithdrawal,
+  reviewPendingDepositTransaction,
+  reviewVipLimitRequest,
+  saveMediaBlobMirror,
   saveUploadedPhoneSound,
+  searchPublicVybeUsers,
   searchVybeUsers,
   sendAuthoritativeGift,
   sendFriendRequest,
   setCoinPackages,
+  upsertMediaAsset,
   setUserAccountStatus,
   setUserAgeVerified,
+  setUserVerifiedByAdmin,
+  setupUserTotp2fa,
+  startCallSession,
   submitBrandCampaignDeal,
   submitCreatorKycVerification,
   subscribeCreatorFanClub,
@@ -112,8 +172,12 @@ import {
   upsertGiftCatalogOverride,
   upsertGiftCategory,
   upsertServerUserAccount,
+  upsertUserE2eeKeyBundle,
   verifyAndCreditPaymentTransaction,
+  verifyLedgerAndAuditIntegrity,
   verifySecurityPinHash,
+  verifyUserTotpOrRecovery,
+  type DirectMessageStatusUpdate,
   type DirectMessageType,
   type ServerDirectMessageRecord,
 } from './server/store';
@@ -169,6 +233,8 @@ import { COIN_PACKAGES } from './src/data/giftCatalogue';
 import { buildOfficialVybePlusPlans } from './src/data/premiumConfig';
 import { TRENDING_HASHTAGS } from './src/data/trendingHashtags';
 import {
+  AdminFinancialRangePreset,
+  CallMode,
   CoinPackage,
   DiscoveryFeedbackAction,
   DiscoveryFeedbackTargetType,
@@ -271,6 +337,40 @@ function isVerifiedAdmin(decoded?: DecodedIdToken): boolean {
   );
 }
 
+function requireAdminStepUp(req: AuthenticatedRequest, res: Response): boolean {
+  const uid = req.authUser?.uid;
+  if (!uid || !isVerifiedAdmin(req.authUser)) {
+    res.status(403).json({ error: 'Admin privileges required.' });
+    return false;
+  }
+  const proofHeader = req.header('X-Biometric-Proof');
+  const bioStatus = getPublicBiometricStatus(uid);
+  if (proofHeader && verifyBiometricProofToken(proofHeader, uid, 'manage')) {
+    return true;
+  }
+  const authTimeSec = Number(req.authUser?.auth_time ?? 0);
+  const nowSec = Math.floor(Date.now() / 1000);
+  const recentSession = authTimeSec > 0 && nowSec - authTimeSec <= 1800;
+  if (!bioStatus.enabled && recentSession) {
+    return true;
+  }
+  if (bioStatus.enabled && bioStatus.totpEnabled) {
+    res.status(403).json({
+      code: 'BIOMETRIC_REQUIRED',
+      error: 'Step-up 2FA or passkey confirmation required for sensitive admin operation.',
+    });
+    return false;
+  }
+  if (recentSession) {
+    return true;
+  }
+  res.status(403).json({
+    code: 'STEP_UP_REQUIRED',
+    error: 'Admin session is older than 30 minutes. Re-authenticate or verify 2FA/passkey to continue.',
+  });
+  return false;
+}
+
 async function resolveOptionalAuthUid(req: Request): Promise<string | undefined> {
   const header = req.headers.authorization;
   if (!header || !header.startsWith('Bearer ')) return undefined;
@@ -300,7 +400,8 @@ function getGeminiAiClient(): GoogleGenAI {
 type BiometricPurpose = 'enroll' | 'login' | 'deposit' | 'withdrawal' | 'manage';
 
 const BIOMETRIC_PROOF_SECRET =
-  process.env.BIOMETRIC_PROOF_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
+  process.env.BIOMETRIC_PROOF_SECRET?.trim() ||
+  deriveSubkey('vybe-biometric-proof-v1').toString('hex');
 
 const biometricChallenges = new Map<
   string,
@@ -375,6 +476,27 @@ function checkBiometricEnforcement(
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
+  app.disable('x-powered-by');
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    const forwardedProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+    const host = String(req.headers.host || '').toLowerCase();
+    const isLocalHost = host.startsWith('localhost') || host.startsWith('127.0.0.1');
+    if (
+      process.env.NODE_ENV === 'production' &&
+      forwardedProto === 'http' &&
+      !isLocalHost &&
+      req.path !== '/api/health'
+    ) {
+      res.redirect(301, `https://${req.headers.host}${req.originalUrl}`);
+      return;
+    }
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(self), microphone=(self), geolocation=()');
+    next();
+  });
   const server = http.createServer(app);
   const PORT = 3000;
 
@@ -405,11 +527,18 @@ async function startServer() {
   );
 
   let dispatchDirectMessageWs: ((msg: ServerDirectMessageRecord) => void) | null = null;
+  let dispatchMessageStatusWs: ((updates: DirectMessageStatusUpdate[]) => void) | null = null;
 
   const uploadsDir = path.resolve(process.cwd(), '.vybe-data/uploads');
-  if (!fs.existsSync(uploadsDir)) {
-    fs.mkdirSync(uploadsDir, { recursive: true });
-  }
+  const uploadOriginalsDir = path.resolve(uploadsDir, 'originals');
+  const uploadThumbsDir = path.resolve(uploadsDir, 'thumbs');
+  fs.mkdirSync(uploadsDir, { recursive: true });
+  fs.mkdirSync(uploadOriginalsDir, { recursive: true });
+  fs.mkdirSync(uploadThumbsDir, { recursive: true });
+
+  const privateUploadsDir = path.resolve(process.cwd(), '.vybe-data/private-uploads');
+  fs.mkdirSync(privateUploadsDir, { recursive: true, mode: 0o700 });
+
   const ATTACHMENT_DOWNLOAD_EXTS = new Set([
     '.zip',
     '.doc',
@@ -421,23 +550,21 @@ async function startServer() {
     '.txt',
     '.csv',
   ]);
-  app.use(
-    '/uploads',
-    express.static(uploadsDir, {
-      maxAge: '7d',
-      setHeaders: (res, filePath) => {
-        res.setHeader('X-Content-Type-Options', 'nosniff');
-        const ext = path.extname(filePath).toLowerCase();
-        if (filePath.endsWith('.glb')) {
-          res.setHeader('Content-Type', 'model/gltf-binary');
-        } else if (filePath.endsWith('.gltf')) {
-          res.setHeader('Content-Type', 'model/gltf+json');
-        } else if (ATTACHMENT_DOWNLOAD_EXTS.has(ext)) {
-          res.setHeader('Content-Disposition', 'attachment');
-        }
-      },
-    })
-  );
+
+  const VIDEO_UPLOAD_EXTS = new Set([
+    '.mp4',
+    '.m4v',
+    '.mov',
+    '.webm',
+    '.mkv',
+    '.3gp',
+    '.3g2',
+    '.ogv',
+    '.avi',
+    '.ts',
+    '.mpeg',
+    '.mpg',
+  ]);
 
   const MIME_EXT_MAP: Record<string, string> = {
     'video/mp4': '.mp4',
@@ -445,6 +572,12 @@ async function startServer() {
     'video/quicktime': '.mov',
     'video/x-m4v': '.m4v',
     'video/3gpp': '.3gp',
+    'video/3gpp2': '.3g2',
+    'video/x-matroska': '.mkv',
+    'video/ogg': '.ogv',
+    'video/x-msvideo': '.avi',
+    'video/mp2t': '.ts',
+    'video/mpeg': '.mpeg',
     'image/jpeg': '.jpg',
     'image/jpg': '.jpg',
     'image/png': '.png',
@@ -461,6 +594,7 @@ async function startServer() {
     'audio/aac': '.aac',
     'audio/ogg': '.ogg',
     'audio/opus': '.opus',
+    'audio/flac': '.flac',
     'audio/webm': '.webm',
     'application/pdf': '.pdf',
     'text/plain': '.txt',
@@ -500,6 +634,13 @@ async function startServer() {
     '.mov': 'video/quicktime',
     '.m4v': 'video/x-m4v',
     '.3gp': 'video/3gpp',
+    '.3g2': 'video/3gpp2',
+    '.mkv': 'video/x-matroska',
+    '.ogv': 'video/ogg',
+    '.avi': 'video/x-msvideo',
+    '.ts': 'video/mp2t',
+    '.mpeg': 'video/mpeg',
+    '.mpg': 'video/mpeg',
     '.jpg': 'image/jpeg',
     '.jpeg': 'image/jpeg',
     '.png': 'image/png',
@@ -514,6 +655,7 @@ async function startServer() {
     '.ogg': 'audio/ogg',
     '.oga': 'audio/ogg',
     '.opus': 'audio/opus',
+    '.flac': 'audio/flac',
     '.weba': 'audio/webm',
     '.pdf': 'application/pdf',
     '.txt': 'text/plain',
@@ -529,6 +671,144 @@ async function startServer() {
     '.gltf': 'model/gltf+json',
   };
 
+  const PRIVATE_STREAM_TOKEN_TTL_MS = 15 * 60 * 1000;
+
+  const signPrivateStreamToken = (fileId: string, uid: string): { token: string; expiresAt: number } => {
+    const expiresAt = Date.now() + PRIVATE_STREAM_TOKEN_TTL_MS;
+    const payload = Buffer.from(JSON.stringify({ f: fileId, u: uid, e: expiresAt }), 'utf8').toString('base64url');
+    const key = deriveSubkey('vybe-private-stream-token-v1');
+    const sig = crypto.createHmac('sha256', key).update(payload, 'utf8').digest('base64url');
+    return { token: `${payload}.${sig}`, expiresAt };
+  };
+
+  const verifyPrivateStreamToken = (token: string, expectedFileId: string): { uid: string; fileId: string } | null => {
+    const parts = String(token || '').split('.');
+    if (parts.length !== 2) return null;
+    const [payload, sig] = parts;
+    if (!payload || !sig) return null;
+    const key = deriveSubkey('vybe-private-stream-token-v1');
+    const expectedSig = crypto.createHmac('sha256', key).update(payload, 'utf8').digest('base64url');
+    const sigBuf = Buffer.from(sig, 'utf8');
+    const expBuf = Buffer.from(expectedSig, 'utf8');
+    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+      return null;
+    }
+    try {
+      const decoded = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
+        f?: string;
+        u?: string;
+        e?: number;
+      };
+      if (!decoded.f || !decoded.u || typeof decoded.e !== 'number') return null;
+      if (decoded.f !== expectedFileId) return null;
+      if (Date.now() > decoded.e) return null;
+      return { uid: decoded.u, fileId: decoded.f };
+    } catch {
+      return null;
+    }
+  };
+
+  const ensurePublicUploadExistsOrRestore = (relativeUnderUploads: string): string | null => {
+    const cleanRel = relativeUnderUploads.replace(/^\/+/, '');
+    if (!cleanRel || cleanRel.includes('..') || cleanRel.startsWith('.tmp/') || cleanRel === '.tmp') {
+      return null;
+    }
+    const segments = cleanRel.split('/').filter(Boolean);
+    if (segments.length === 0 || segments.length > 2) return null;
+    if (segments.length === 2 && segments[0] !== 'thumbs' && segments[0] !== 'originals') {
+      return null;
+    }
+    const fullPath = resolveInsideDirectory(uploadsDir, ...segments);
+    if (!fullPath) return null;
+    if (fs.existsSync(fullPath)) {
+      try {
+        if (fs.statSync(fullPath).isFile() && fs.statSync(fullPath).size > 0) {
+          return fullPath;
+        }
+      } catch {
+        return null;
+      }
+    }
+    const mirrorKey = `uploads/${segments.join('/')}`;
+    const mirror = readMediaBlobMirror(mirrorKey);
+    if (mirror && mirror.data.length > 0) {
+      try {
+        fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+        fs.writeFileSync(fullPath, mirror.data);
+        return fullPath;
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  };
+
+  const ensurePrivateUploadBytesOrRestore = (storageFilename: string): Buffer | null => {
+    const safeName = path.basename(storageFilename);
+    if (!safeName) return null;
+    const fullPath = resolveInsideDirectory(privateUploadsDir, safeName);
+    if (!fullPath) return null;
+    if (fs.existsSync(fullPath)) {
+      try {
+        const buf = fs.readFileSync(fullPath);
+        if (buf.length > 0) return buf;
+      } catch {
+        // Fall through to SQLite durability mirror
+      }
+    }
+    const mirror = readMediaBlobMirror(`private-uploads/${safeName}`);
+    if (mirror && mirror.data.length > 0) {
+      try {
+        fs.mkdirSync(privateUploadsDir, { recursive: true, mode: 0o700 });
+        fs.writeFileSync(fullPath, mirror.data, { mode: 0o600 });
+      } catch {
+        // Still return decrypted-ready bytes even if disk re-materialization fails
+      }
+      return mirror.data;
+    }
+    return null;
+  };
+
+  const handleServePublicUpload = (req: Request, res: Response) => {
+    let reqRel = '';
+    try {
+      reqRel = decodeURIComponent(String(req.path || '')).replace(/^\/+/, '');
+    } catch {
+      res.status(400).json({ error: 'Malformed media URL encoding.' });
+      return;
+    }
+    const fullPath = ensurePublicUploadExistsOrRestore(reqRel);
+    if (!fullPath) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(404).json({ error: 'Media file not found in persistent storage.' });
+      return;
+    }
+    const ext = path.extname(fullPath).toLowerCase();
+    const contentType = EXT_MIME_MAP[ext] || 'application/octet-stream';
+    const extraHeaders: Record<string, string> = {
+      'X-Content-Type-Options': 'nosniff',
+      'Cross-Origin-Resource-Policy': 'same-origin',
+      'Cache-Control': 'public, max-age=604800, immutable',
+    };
+    if (ATTACHMENT_DOWNLOAD_EXTS.has(ext)) {
+      extraHeaders['Content-Disposition'] = 'attachment';
+    }
+    sendFileWithByteRange(req, res, fullPath, contentType, extraHeaders);
+  };
+
+  // Serve uploaded media with RFC 7233 byte-range streaming and self-healing mirror.
+  // Terminates strictly with JSON 404 so missing media NEVER falls through to Vite SPA index.html.
+  app.use('/uploads', (req: Request, res: Response) => {
+    if (req.method === 'GET' || req.method === 'HEAD') {
+      handleServePublicUpload(req, res);
+      return;
+    }
+    res.status(405).json({ error: 'Method not allowed for media assets.' });
+  });
+
+  const MAX_NON_VIDEO_UPLOAD_BYTES = 25 * 1024 * 1024;
+  const MAX_VIDEO_UPLOAD_BYTES = 100 * 1024 * 1024;
+
   app.post(
     '/api/media/upload',
     createRateLimiter(20, 60_000),
@@ -541,16 +821,16 @@ async function startServer() {
           .toLowerCase();
         return Boolean(ct) && !ct.startsWith('multipart/');
       },
-      limit: '25mb',
+      limit: '100mb',
     }),
     (err: unknown, _req: Request, res: Response, next: NextFunction) => {
       if (err && typeof err === 'object' && 'type' in err && (err as { type?: string }).type === 'entity.too.large') {
-        res.status(413).json({ error: 'File exceeds the 25 MB maximum upload limit.' });
+        res.status(413).json({ error: 'File exceeds the 100 MB maximum video upload limit.' });
         return;
       }
       next(err);
     },
-    (req: AuthenticatedRequest, res: Response) => {
+    async (req: AuthenticatedRequest, res: Response) => {
       const uid = req.authUser?.uid;
       if (!uid) {
         res.status(401).json({ error: 'Authentication required to upload media.' });
@@ -596,17 +876,37 @@ async function startServer() {
       if (!ext) {
         res.status(415).json({
           error:
-            'Unsupported file format. Supported: JPG, PNG, WebP, MP4, WebM, MOV, MP3/M4A/OGG, PDF, Office docs, TXT, CSV, ZIP, or GLB/GLTF.',
+            'Unsupported file format. Supported: JPG, PNG, WebP, MP4, WebM, MOV, MKV, 3GP, MP3/M4A/OGG, PDF, Office docs, TXT, CSV, ZIP, or GLB/GLTF.',
         });
         return;
       }
 
-      if (ext === '.glb') {
+      const isPrivate =
+        String(req.headers['x-media-visibility'] || '').trim().toLowerCase() === 'private';
+      const isClientE2ee =
+        String(req.headers['x-e2ee-encrypted'] || '').trim().toLowerCase() === 'true' ||
+        String(req.headers['x-e2ee-encrypted'] || '').trim() === '1';
+
+      const isVideoUpload =
+        !isClientE2ee &&
+        ((contentType.startsWith('video/') && !contentType.startsWith('audio/')) ||
+          (VIDEO_UPLOAD_EXTS.has(ext) && !contentType.startsWith('audio/')));
+
+      if (isVideoUpload && req.body.length > MAX_VIDEO_UPLOAD_BYTES) {
+        res.status(413).json({ error: 'Video exceeds the 100 MB maximum upload limit.' });
+        return;
+      }
+      if (!isVideoUpload && req.body.length > MAX_NON_VIDEO_UPLOAD_BYTES) {
+        res.status(413).json({ error: 'File exceeds the 25 MB maximum upload limit.' });
+        return;
+      }
+
+      if (ext === '.glb' && !isClientE2ee) {
         if (req.body.length < 12 || req.body.subarray(0, 4).toString('ascii') !== 'glTF') {
           res.status(400).json({ error: 'Invalid GLB binary header (expected glTF magic bytes).' });
           return;
         }
-      } else if (ext === '.gltf') {
+      } else if (ext === '.gltf' && !isClientE2ee) {
         try {
           const parsedGltf = JSON.parse(req.body.toString('utf8')) as { asset?: unknown };
           if (!parsedGltf || typeof parsedGltf !== 'object' || !parsedGltf.asset) {
@@ -619,32 +919,504 @@ async function startServer() {
         }
       }
 
-      const safeUid = uid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24);
-      const fileName = `${safeUid}_${Date.now()}_${crypto
-        .randomBytes(4)
-        .toString('hex')}${ext}`;
-      const targetPath = path.resolve(uploadsDir, fileName);
-      if (!targetPath.startsWith(uploadsDir + path.sep)) {
-        res.status(400).json({ error: 'Invalid upload destination path.' });
-        return;
+      const visibility: 'public' | 'private' = isPrivate ? 'private' : 'public';
+      const sha256 = crypto.createHash('sha256').update(req.body).digest('hex');
+
+      // Per-owner upload deduplication (skip when E2EE chat envelope requires distinct file metadata)
+      if (!isClientE2ee) {
+        const existingAsset = findMediaAssetByHash(uid, sha256, visibility);
+        if (existingAsset) {
+          const backingPresent =
+            visibility === 'public'
+              ? Boolean(ensurePublicUploadExistsOrRestore(existingAsset.storagePath.replace(/^uploads\//, '')))
+              : Boolean(ensurePrivateUploadBytesOrRestore(path.basename(existingAsset.storagePath)));
+          if (backingPresent) {
+            let signedStreamUrl: string | undefined;
+            if (visibility === 'private') {
+              const fid = existingAsset.playbackUrl.replace(/^\/api\/media\/private\//, '');
+              if (fid) {
+                const signed = signPrivateStreamToken(fid, uid);
+                signedStreamUrl = `/api/media/private/${fid}?st=${encodeURIComponent(signed.token)}`;
+              }
+            }
+            res.status(200).json({
+              mediaId: existingAsset.id,
+              url: existingAsset.playbackUrl,
+              verifiedPlaybackUrl: signedStreamUrl || existingAsset.playbackUrl,
+              storagePath: existingAsset.storagePath,
+              originalStoragePath: existingAsset.originalStoragePath,
+              posterUrl: existingAsset.thumbnailUrl,
+              fileName: displayFileName || existingAsset.originalName,
+              mimeType: existingAsset.mimeType,
+              contentType: existingAsset.mimeType,
+              sizeBytes: existingAsset.sizeBytes,
+              durationSec: existingAsset.durationSec,
+              width: existingAsset.width,
+              height: existingAsset.height,
+              videoCodec: existingAsset.videoCodec,
+              audioCodec: existingAsset.audioCodec,
+              transcoded: existingAsset.transcoded,
+              videoStatus: existingAsset.status,
+              sha256: existingAsset.sha256,
+              deduplicated: true,
+              storageBacked: true,
+              storageProvider: 'vybe_persistent_server',
+              privateEncrypted: visibility === 'private',
+              e2eeEncrypted: false,
+            });
+            return;
+          }
+        }
       }
-      fs.writeFileSync(targetPath, req.body);
 
       const resolvedMime =
         contentType && contentType !== 'application/octet-stream'
           ? contentType
           : EXT_MIME_MAP[ext] || 'application/octet-stream';
 
+      const safeUid = uid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24);
+      const baseId = `${safeUid}_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+
+      if (isVideoUpload) {
+        try {
+          if (isPrivate) {
+            const processed = await processPrivateVideo({
+              inputBuffer: req.body,
+              originalExt: ext,
+              workDir: privateUploadsDir,
+              baseId,
+            });
+            if (!processed.ok || !processed.mp4Buffer) {
+              res.status(processed.statusCode || 422).json({
+                error: processed.error || 'Video format is invalid or could not be converted to MP4 (H.264/AAC).',
+              });
+              return;
+            }
+            const fileId = `priv_${Date.now().toString(36)}_${crypto.randomBytes(8).toString('hex')}`;
+            const storageFilename = `${fileId}.vbm`;
+            const targetPath = resolveInsideDirectory(privateUploadsDir, storageFilename);
+            if (!targetPath) {
+              res.status(400).json({ error: 'Invalid upload destination path.' });
+              return;
+            }
+            const encryptedVideo = encryptMediaBuffer(processed.mp4Buffer);
+            fs.writeFileSync(targetPath, encryptedVideo, { mode: 0o600 });
+            saveMediaBlobMirror(`private-uploads/${storageFilename}`, encryptedVideo, 'application/octet-stream');
+
+            const acct = ensureServerWallet(
+              uid,
+              req.authUser?.email ? `@${req.authUser.email.split('@')[0]}` : `@user_${uid.slice(0, 6)}`
+            );
+            const threadIdHeader = String(req.headers['x-thread-id'] || '').trim().slice(0, 80) || undefined;
+            const recipientHeader = String(req.headers['x-recipient-handle'] || '').trim().slice(0, 60) || undefined;
+            const mp4DisplayName = displayFileName.replace(/\.[^.]+$/, '') + '.mp4';
+
+            registerPrivateMediaFile({
+              fileId,
+              ownerUid: uid,
+              ownerHandle: acct.handle,
+              threadId: threadIdHeader,
+              recipientHandle: recipientHeader,
+              storageFilename,
+              originalName: mp4DisplayName,
+              mimeType: 'video/mp4',
+              sizeBytes: processed.mp4Buffer.length,
+              e2eeEncrypted: false,
+            });
+
+            let thumbUrl: string | undefined;
+            let thumbPathRel: string | undefined;
+            if (processed.thumbBuffer && processed.thumbBuffer.length > 0) {
+              const thumbFileId = `priv_${Date.now().toString(36)}_${crypto.randomBytes(8).toString('hex')}`;
+              const thumbStorageName = `${thumbFileId}.vbm`;
+              const thumbFullPath = resolveInsideDirectory(privateUploadsDir, thumbStorageName);
+              if (thumbFullPath) {
+                const encryptedThumb = encryptMediaBuffer(processed.thumbBuffer);
+                fs.writeFileSync(thumbFullPath, encryptedThumb, { mode: 0o600 });
+                saveMediaBlobMirror(`private-uploads/${thumbStorageName}`, encryptedThumb, 'application/octet-stream');
+                registerPrivateMediaFile({
+                  fileId: thumbFileId,
+                  ownerUid: uid,
+                  ownerHandle: acct.handle,
+                  threadId: threadIdHeader,
+                  recipientHandle: recipientHeader,
+                  storageFilename: thumbStorageName,
+                  originalName: `${baseId}_thumb.jpg`,
+                  mimeType: 'image/jpeg',
+                  sizeBytes: processed.thumbBuffer.length,
+                  e2eeEncrypted: false,
+                });
+                thumbUrl = `/api/media/private/${thumbFileId}`;
+                thumbPathRel = `private-uploads/${thumbStorageName}`;
+              }
+            }
+
+            const asset = upsertMediaAsset({
+              id: `med_${crypto.randomBytes(8).toString('hex')}`,
+              ownerUid: uid,
+              visibility: 'private',
+              kind: 'video',
+              storagePath: `private-uploads/${storageFilename}`,
+              playbackUrl: `/api/media/private/${fileId}`,
+              thumbnailPath: thumbPathRel,
+              thumbnailUrl: thumbUrl,
+              originalName: mp4DisplayName,
+              mimeType: 'video/mp4',
+              sizeBytes: processed.mp4Buffer.length,
+              sha256,
+              videoCodec: processed.videoCodec,
+              audioCodec: processed.audioCodec,
+              width: processed.width,
+              height: processed.height,
+              durationSec: processed.durationSec,
+              transcoded: Boolean(processed.transcoded),
+              status: 'ready',
+            });
+
+            const signed = signPrivateStreamToken(fileId, uid);
+            res.status(201).json({
+              mediaId: asset.id,
+              url: asset.playbackUrl,
+              verifiedPlaybackUrl: `/api/media/private/${fileId}?st=${encodeURIComponent(signed.token)}`,
+              storagePath: asset.storagePath,
+              posterUrl: thumbUrl,
+              fileName: mp4DisplayName,
+              mimeType: 'video/mp4',
+              contentType: 'video/mp4',
+              sizeBytes: processed.mp4Buffer.length,
+              durationSec: processed.durationSec,
+              width: processed.width,
+              height: processed.height,
+              videoCodec: processed.videoCodec,
+              audioCodec: processed.audioCodec,
+              transcoded: Boolean(processed.transcoded),
+              originalFormat: processed.originalFormat,
+              videoStatus: 'ready',
+              sha256,
+              storageBacked: true,
+              storageProvider: 'vybe_persistent_server',
+              privateEncrypted: true,
+              e2eeEncrypted: false,
+            });
+            return;
+          }
+
+          const processed = await processUploadedVideo({
+            inputBuffer: req.body,
+            originalExt: ext,
+            uploadsDir,
+            originalsDir: uploadOriginalsDir,
+            thumbsDir: uploadThumbsDir,
+            baseId,
+            preserveOriginal: true,
+          });
+          if (!processed.ok || !processed.outputFileName || !processed.outputFullPath || !processed.storagePath) {
+            res.status(processed.statusCode || 422).json({
+              error: processed.error || 'Video format is invalid or could not be processed to MP4 (H.264/AAC).',
+            });
+            return;
+          }
+
+          // Mirror playable MP4 and thumbnail in SQLite for self-healing durability (<= 16 MB)
+          if ((processed.sizeBytes ?? 0) > 0 && (processed.sizeBytes ?? 0) <= 16 * 1024 * 1024) {
+            try {
+              saveMediaBlobMirror(processed.storagePath, fs.readFileSync(processed.outputFullPath), 'video/mp4');
+            } catch {
+              // Non-fatal; file is already verified on persistent disk
+            }
+          }
+          if (processed.thumbnailFullPath && processed.thumbnailStoragePath && fs.existsSync(processed.thumbnailFullPath)) {
+            try {
+              saveMediaBlobMirror(processed.thumbnailStoragePath, fs.readFileSync(processed.thumbnailFullPath), 'image/jpeg');
+            } catch {
+              // Non-fatal
+            }
+          }
+
+          const playbackUrl = `/uploads/${processed.outputFileName}`;
+          const posterUrl = processed.thumbnailFileName
+            ? `/uploads/thumbs/${processed.thumbnailFileName}`
+            : undefined;
+          const mp4DisplayName = displayFileName.replace(/\.[^.]+$/, '') + '.mp4';
+
+          const asset = upsertMediaAsset({
+            id: `med_${crypto.randomBytes(8).toString('hex')}`,
+            ownerUid: uid,
+            visibility: 'public',
+            kind: 'video',
+            storagePath: processed.storagePath,
+            originalStoragePath: processed.originalStoragePath,
+            playbackUrl,
+            thumbnailPath: processed.thumbnailStoragePath,
+            thumbnailUrl: posterUrl,
+            originalName: mp4DisplayName,
+            mimeType: 'video/mp4',
+            sizeBytes: processed.sizeBytes ?? 0,
+            sha256,
+            videoCodec: processed.videoCodec,
+            audioCodec: processed.audioCodec,
+            width: processed.width,
+            height: processed.height,
+            durationSec: processed.durationSec,
+            transcoded: Boolean(processed.transcoded),
+            status: 'ready',
+          });
+
+          res.status(201).json({
+            mediaId: asset.id,
+            url: playbackUrl,
+            verifiedPlaybackUrl: playbackUrl,
+            storagePath: asset.storagePath,
+            originalStoragePath: asset.originalStoragePath,
+            posterUrl,
+            fileName: mp4DisplayName,
+            mimeType: 'video/mp4',
+            contentType: 'video/mp4',
+            sizeBytes: asset.sizeBytes,
+            durationSec: asset.durationSec,
+            width: asset.width,
+            height: asset.height,
+            videoCodec: asset.videoCodec,
+            audioCodec: asset.audioCodec,
+            transcoded: asset.transcoded,
+            originalFormat: processed.originalFormat,
+            videoStatus: 'ready',
+            sha256,
+            storageBacked: true,
+            storageProvider: 'vybe_persistent_server',
+            privateEncrypted: false,
+            e2eeEncrypted: false,
+          });
+          return;
+        } catch {
+          res.status(500).json({ error: 'Server failed to process uploaded video. Please retry.' });
+          return;
+        }
+      }
+
+      const assetKind: 'image' | 'audio' | 'file' = resolvedMime.startsWith('image/')
+        ? 'image'
+        : resolvedMime.startsWith('audio/')
+          ? 'audio'
+          : 'file';
+
+      if (isPrivate) {
+        const fileId = `priv_${Date.now().toString(36)}_${crypto.randomBytes(8).toString('hex')}`;
+        const storageFilename = `${fileId}.vbm`;
+        const targetPath = resolveInsideDirectory(privateUploadsDir, storageFilename);
+        if (!targetPath) {
+          res.status(400).json({ error: 'Invalid upload destination path.' });
+          return;
+        }
+        const encryptedAtRest = encryptMediaBuffer(req.body);
+        fs.writeFileSync(targetPath, encryptedAtRest, { mode: 0o600 });
+        saveMediaBlobMirror(`private-uploads/${storageFilename}`, encryptedAtRest, 'application/octet-stream');
+
+        const acct = ensureServerWallet(
+          uid,
+          req.authUser?.email ? `@${req.authUser.email.split('@')[0]}` : `@user_${uid.slice(0, 6)}`
+        );
+        const threadIdHeader = String(req.headers['x-thread-id'] || '').trim().slice(0, 80) || undefined;
+        const recipientHeader = String(req.headers['x-recipient-handle'] || '').trim().slice(0, 60) || undefined;
+
+        registerPrivateMediaFile({
+          fileId,
+          ownerUid: uid,
+          ownerHandle: acct.handle,
+          threadId: threadIdHeader,
+          recipientHandle: recipientHeader,
+          storageFilename,
+          originalName: displayFileName || fileId,
+          mimeType: resolvedMime,
+          sizeBytes: req.body.length,
+          e2eeEncrypted: isClientE2ee,
+        });
+
+        const asset = upsertMediaAsset({
+          id: `med_${crypto.randomBytes(8).toString('hex')}`,
+          ownerUid: uid,
+          visibility: 'private',
+          kind: assetKind,
+          storagePath: `private-uploads/${storageFilename}`,
+          playbackUrl: `/api/media/private/${fileId}`,
+          originalName: displayFileName || fileId,
+          mimeType: resolvedMime,
+          sizeBytes: req.body.length,
+          sha256,
+          transcoded: false,
+          status: 'ready',
+        });
+
+        res.status(201).json({
+          mediaId: asset.id,
+          url: `/api/media/private/${fileId}`,
+          storagePath: asset.storagePath,
+          fileName: displayFileName || fileId,
+          mimeType: resolvedMime,
+          sizeBytes: req.body.length,
+          sha256,
+          storageBacked: true,
+          storageProvider: 'vybe_persistent_server',
+          privateEncrypted: true,
+          e2eeEncrypted: isClientE2ee,
+          contentType: resolvedMime,
+        });
+        return;
+      }
+
+      const fileName = `${baseId}${ext}`;
+      const targetPath = resolveInsideDirectory(uploadsDir, fileName);
+      if (!targetPath) {
+        res.status(400).json({ error: 'Invalid upload destination path.' });
+        return;
+      }
+      fs.writeFileSync(targetPath, req.body);
+      const storagePath = `uploads/${fileName}`;
+      saveMediaBlobMirror(storagePath, req.body, resolvedMime);
+
+      const asset = upsertMediaAsset({
+        id: `med_${crypto.randomBytes(8).toString('hex')}`,
+        ownerUid: uid,
+        visibility: 'public',
+        kind: assetKind,
+        storagePath,
+        playbackUrl: `/uploads/${fileName}`,
+        originalName: displayFileName || fileName,
+        mimeType: resolvedMime,
+        sizeBytes: req.body.length,
+        sha256,
+        transcoded: false,
+        status: 'ready',
+      });
+
       res.status(201).json({
+        mediaId: asset.id,
         url: `/uploads/${fileName}`,
+        storagePath,
         fileName: displayFileName || fileName,
         mimeType: resolvedMime,
         sizeBytes: req.body.length,
+        sha256,
         storageBacked: true,
+        storageProvider: 'vybe_persistent_server',
         contentType: resolvedMime,
       });
     }
   );
+
+  // Mint short-lived, single-file, user-bound HMAC stream URL for HTML <video>/<img> private playback
+  app.post(
+    '/api/media/stream-token',
+    createRateLimiter(120, 60_000),
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const body = (req.body || {}) as { fileId?: string; url?: string };
+      let rawFileId = typeof body.fileId === 'string' ? body.fileId.trim() : '';
+      if (!rawFileId && typeof body.url === 'string') {
+        const cleaned = body.url.trim().split('?')[0];
+        if (cleaned.startsWith('/api/media/private/')) {
+          rawFileId = cleaned.slice('/api/media/private/'.length);
+        }
+      }
+      const fileId = rawFileId.replace(/[^a-zA-Z0-9_-]/g, '');
+      if (!fileId) {
+        res.status(400).json({ error: 'Valid private media fileId is required.' });
+        return;
+      }
+      const record = getPrivateMediaFile(fileId);
+      if (!record) {
+        res.status(404).json({ error: 'Encrypted media file not found.' });
+        return;
+      }
+      const acct = getUserAccountByUid(uid);
+      if (!canUserAccessPrivateMedia(record, uid, acct?.handle)) {
+        res.status(403).json({ error: 'Access denied to private encrypted media.' });
+        return;
+      }
+      const signed = signPrivateStreamToken(fileId, uid);
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.json({
+        ok: true,
+        fileId,
+        token: signed.token,
+        expiresAt: signed.expiresAt,
+        url: `/api/media/private/${fileId}?st=${encodeURIComponent(signed.token)}`,
+      });
+    }
+  );
+
+  const handleServePrivateMedia = async (req: Request, res: Response) => {
+    const fileId = String(req.params.fileId || '').replace(/[^a-zA-Z0-9_-]/g, '');
+    if (!fileId) {
+      res.status(400).json({ error: 'Invalid media identifier.' });
+      return;
+    }
+
+    let uid: string | undefined;
+    const authHeader = req.headers.authorization;
+    if (authHeader && authHeader.startsWith('Bearer ')) {
+      try {
+        const decoded = await adminAuth.verifyIdToken(authHeader.slice('Bearer '.length).trim());
+        uid = decoded.uid;
+      } catch {
+        res.status(401).json({ error: 'Invalid or expired authentication token.' });
+        return;
+      }
+    } else if (typeof req.query.st === 'string' && req.query.st.trim()) {
+      const verified = verifyPrivateStreamToken(req.query.st.trim(), fileId);
+      if (!verified) {
+        res.status(401).json({ error: 'Invalid or expired media stream token.' });
+        return;
+      }
+      uid = verified.uid;
+    } else {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+
+    const record = getPrivateMediaFile(fileId);
+    if (!record) {
+      res.status(404).json({ error: 'Encrypted media file not found.' });
+      return;
+    }
+    const acct = getUserAccountByUid(uid);
+    if (!canUserAccessPrivateMedia(record, uid, acct?.handle)) {
+      res.status(403).json({ error: 'Access denied to private encrypted media.' });
+      return;
+    }
+    const storedBytes = ensurePrivateUploadBytesOrRestore(record.storageFilename);
+    if (!storedBytes) {
+      res.status(404).json({ error: 'Encrypted media payload missing from storage.' });
+      return;
+    }
+    try {
+      const plainOrE2eeBytes = decryptMediaBuffer(storedBytes);
+      const mimeType = record.e2eeEncrypted
+        ? 'application/octet-stream'
+        : record.mimeType || 'application/octet-stream';
+      sendBufferWithByteRange(req, res, plainOrE2eeBytes, mimeType, {
+        'X-Content-Type-Options': 'nosniff',
+        'Cross-Origin-Resource-Policy': 'same-origin',
+        'Cache-Control': 'private, no-store',
+        'X-E2EE-Encrypted': record.e2eeEncrypted ? '1' : '0',
+      });
+    } catch {
+      res.status(500).json({ error: 'Failed to decrypt stored private media.' });
+    }
+  };
+
+  // Authenticated Private Media Retrieval (AES-256-GCM at rest + participant ACL + RFC 7233 byte-range)
+  app.get('/api/media/private/:fileId', (req, res) => {
+    void handleServePrivateMedia(req, res);
+  });
+  app.head('/api/media/private/:fileId', (req, res) => {
+    void handleServePrivateMedia(req, res);
+  });
 
   // Persistent Phone Audio Upload -> Disk (.vybe-data/sounds) + SQLite
   app.post(
@@ -652,7 +1424,13 @@ async function startServer() {
     createRateLimiter(20, 60_000),
     requireFirebaseAuth,
     express.raw({
-      type: ['audio/*', 'application/octet-stream'],
+      type: (req) => {
+        const ct = String(req.headers['content-type'] || '')
+          .split(';')[0]
+          .trim()
+          .toLowerCase();
+        return !ct.startsWith('multipart/');
+      },
       limit: '25mb',
     }),
     (req: AuthenticatedRequest, res: Response) => {
@@ -1263,9 +2041,44 @@ async function startServer() {
     }
   );
 
-  app.get('/api/social/posts', (_req, res) => {
-    const posts = listServerSocialPosts().filter((p) => !p.isPrivate);
+  const resolveOptionalViewerUid = async (req: Request): Promise<string | undefined> => {
+    const header = req.headers.authorization;
+    if (!header || !header.startsWith('Bearer ')) return undefined;
+    try {
+      const decoded = await adminAuth.verifyIdToken(header.slice('Bearer '.length).trim());
+      return decoded.uid;
+    } catch {
+      return undefined;
+    }
+  };
+
+  app.get('/api/social/posts', async (req: Request, res: Response) => {
+    const viewerUid = await resolveOptionalViewerUid(req);
+    const posts = listServerSocialPostsForViewer(viewerUid);
+    res.setHeader('Cache-Control', viewerUid ? 'private, no-store' : 'no-cache');
     res.json({ posts });
+  });
+
+  app.get('/api/social/posts/:id', async (req: Request, res: Response) => {
+    const postId = String(req.params.id || '').trim().slice(0, 80);
+    if (!postId) {
+      res.status(400).json({ error: 'Post id is required.' });
+      return;
+    }
+    const post = getServerSocialPostById(postId);
+    if (!post) {
+      res.status(404).json({ error: 'Post not found.' });
+      return;
+    }
+    if (post.isPrivate) {
+      const viewerUid = await resolveOptionalViewerUid(req);
+      if (!viewerUid || viewerUid !== post.authorUid) {
+        res.status(403).json({ error: 'Access denied to private post.' });
+        return;
+      }
+    }
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.json({ post });
   });
 
   app.post(
@@ -1296,6 +2109,16 @@ async function startServer() {
         mediaUrl?: string;
         posterUrl?: string;
         mediaType?: 'image' | 'video';
+        mediaId?: string;
+        storagePath?: string;
+        originalStoragePath?: string;
+        mimeType?: string;
+        videoCodec?: string;
+        audioCodec?: string;
+        durationSec?: number;
+        fileSizeBytes?: number;
+        videoStatus?: 'processing' | 'ready' | 'failed';
+        clientRequestId?: string;
         isPrivate?: boolean;
         category?: string;
         hashtags?: string[];
@@ -1306,21 +2129,25 @@ async function startServer() {
         res.status(400).json({ error: safety.reason });
         return;
       }
+      const isPrivate = Boolean(body.isPrivate);
+      const mediaType =
+        body.mediaType === 'video' || body.mediaType === 'image' ? body.mediaType : undefined;
       const cleanSoundId =
         typeof body.soundId === 'string' && body.soundId.trim()
           ? body.soundId.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64)
           : undefined;
-      if (cleanSoundId && !body.isPrivate) {
-        const useRes = incrementStoredSoundUses(cleanSoundId);
-        if (useRes.ok === false && useRes.status === 403) {
-          res.status(403).json({ error: useRes.error });
-          return;
-        }
-      }
-      const isSafeMediaRef = (val: unknown, maxLen: number): string | undefined => {
+      const isSafeMediaRef = (
+        val: unknown,
+        maxLen: number,
+        allowPrivatePath = false
+      ): string | undefined => {
         if (typeof val !== 'string') return undefined;
         const s = val.trim();
         if (!s || s.length > maxLen) return undefined;
+        if (s.startsWith('blob:') || s.startsWith('javascript:')) return undefined;
+        if (allowPrivatePath && /^\/api\/media\/private\/[a-zA-Z0-9_-]+$/.test(s)) {
+          return s;
+        }
         if (
           s.startsWith('/uploads/') ||
           s.startsWith('https://') ||
@@ -1332,6 +2159,59 @@ async function startServer() {
         }
         return undefined;
       };
+
+      const cleanMediaUrl = isSafeMediaRef(body.mediaUrl, 2000, isPrivate);
+      const cleanPosterUrl = isSafeMediaRef(body.posterUrl, 250_000, isPrivate);
+
+      // Enforce verified persistent backing for video posts
+      if (mediaType === 'video') {
+        if (!cleanMediaUrl) {
+          res.status(400).json({
+            error: 'Video upload must finish saving to persistent storage before publishing (temporary blob URLs are not accepted).',
+          });
+          return;
+        }
+      }
+
+      if (cleanMediaUrl?.startsWith('/api/media/private/')) {
+        if (!isPrivate) {
+          res.status(400).json({ error: 'Private encrypted media cannot be attached to a public post.' });
+          return;
+        }
+        const privId = cleanMediaUrl.slice('/api/media/private/'.length);
+        const privRec = getPrivateMediaFile(privId);
+        if (!privRec || privRec.ownerUid !== uid) {
+          res.status(403).json({ error: 'Private media file was not found or is not owned by your account.' });
+          return;
+        }
+        const privBytes = ensurePrivateUploadBytesOrRestore(privRec.storageFilename);
+        if (!privBytes) {
+          res.status(422).json({ error: 'Private video file is missing from persistent storage. Please re-upload.' });
+          return;
+        }
+      } else if (cleanMediaUrl?.startsWith('/uploads/')) {
+        const relPath = decodeURIComponent(cleanMediaUrl.slice('/uploads/'.length).split('?')[0]);
+        const verifiedDiskPath = ensurePublicUploadExistsOrRestore(relPath);
+        if (!verifiedDiskPath) {
+          res.status(422).json({ error: 'Uploaded media file could not be verified in persistent storage. Please re-upload.' });
+          return;
+        }
+      }
+
+      if (cleanSoundId && !isPrivate) {
+        const useRes = incrementStoredSoundUses(cleanSoundId);
+        if (useRes.ok === false && useRes.status === 403) {
+          res.status(403).json({ error: useRes.error });
+          return;
+        }
+      }
+
+      const linkedAsset =
+        (typeof body.mediaId === 'string' && body.mediaId.trim()
+          ? getMediaAssetById(body.mediaId.trim().slice(0, 80))
+          : null) || (cleanMediaUrl ? getMediaAssetByPlaybackUrl(cleanMediaUrl) : null);
+      const safeLinkedAsset = linkedAsset && linkedAsset.ownerUid === uid ? linkedAsset : null;
+
       const safeHashtags = Array.isArray(body.hashtags)
         ? body.hashtags
             .map((h) => String(h).trim().slice(0, 40))
@@ -1339,43 +2219,71 @@ async function startServer() {
             .slice(0, 10)
         : [];
       const acctRecord = getUserAccountByUid(uid);
-      const post = createServerSocialPost({
-        id: typeof body.id === 'string' && body.id ? body.id.slice(0, 64) : undefined,
-        authorUid: uid,
-        authorHandle:
-          typeof body.authorHandle === 'string' && body.authorHandle.trim()
-            ? body.authorHandle.trim().slice(0, 40)
-            : acct.handle,
-        authorName:
-          typeof body.authorName === 'string' && body.authorName.trim()
-            ? body.authorName.trim().slice(0, 50)
-            : 'Vybe Creator',
-        authorAvatarUrl:
-          isSafeMediaRef(body.authorAvatarUrl, 250_000) ?? acctRecord?.avatarUrl,
-        caption,
-        sound: typeof body.sound === 'string' ? body.sound.slice(0, 120) : undefined,
-        soundId: cleanSoundId,
-        soundStartSec: typeof body.soundStartSec === 'number' ? body.soundStartSec : undefined,
-        soundEndSec: typeof body.soundEndSec === 'number' ? body.soundEndSec : undefined,
-        videoVolume: typeof body.videoVolume === 'number' ? body.videoVolume : undefined,
-        musicVolume: typeof body.musicVolume === 'number' ? body.musicVolume : undefined,
-        visualTag: typeof body.visualTag === 'string' ? body.visualTag.slice(0, 60) : undefined,
-        themeIndex: typeof body.themeIndex === 'number' ? body.themeIndex : 0,
-        mediaUrl: isSafeMediaRef(body.mediaUrl, 400_000),
-        posterUrl: isSafeMediaRef(body.posterUrl, 250_000),
-        mediaType:
-          body.mediaType === 'video' || body.mediaType === 'image'
-            ? body.mediaType
-            : undefined,
-        isPrivate: Boolean(body.isPrivate),
-        category:
-          typeof body.category === 'string' && body.category.trim()
-            ? body.category.trim().slice(0, 40)
-            : 'Creators',
-        hashtags: safeHashtags,
-      });
-      invalidateUserRecommendationCache();
-      res.status(201).json({ post });
+      try {
+        const post = createServerSocialPost({
+          id: typeof body.id === 'string' && body.id ? body.id.slice(0, 64) : undefined,
+          authorUid: uid,
+          authorHandle:
+            typeof body.authorHandle === 'string' && body.authorHandle.trim()
+              ? body.authorHandle.trim().slice(0, 40)
+              : acct.handle,
+          authorName:
+            typeof body.authorName === 'string' && body.authorName.trim()
+              ? body.authorName.trim().slice(0, 50)
+              : 'Vybe Creator',
+          authorAvatarUrl:
+            isSafeMediaRef(body.authorAvatarUrl, 250_000, false) ?? acctRecord?.avatarUrl,
+          caption,
+          sound: typeof body.sound === 'string' ? body.sound.slice(0, 120) : undefined,
+          soundId: cleanSoundId,
+          soundStartSec: typeof body.soundStartSec === 'number' ? body.soundStartSec : undefined,
+          soundEndSec: typeof body.soundEndSec === 'number' ? body.soundEndSec : undefined,
+          videoVolume: typeof body.videoVolume === 'number' ? body.videoVolume : undefined,
+          musicVolume: typeof body.musicVolume === 'number' ? body.musicVolume : undefined,
+          visualTag: typeof body.visualTag === 'string' ? body.visualTag.slice(0, 60) : undefined,
+          themeIndex: typeof body.themeIndex === 'number' ? body.themeIndex : 0,
+          mediaUrl: cleanMediaUrl,
+          posterUrl: cleanPosterUrl ?? safeLinkedAsset?.thumbnailUrl,
+          mediaType,
+          mediaId: safeLinkedAsset?.id,
+          storagePath: safeLinkedAsset?.storagePath,
+          originalStoragePath: safeLinkedAsset?.originalStoragePath,
+          mimeType:
+            safeLinkedAsset?.mimeType ??
+            (typeof body.mimeType === 'string' ? body.mimeType.slice(0, 120) : undefined),
+          videoCodec:
+            safeLinkedAsset?.videoCodec ??
+            (typeof body.videoCodec === 'string' ? body.videoCodec.slice(0, 40) : undefined),
+          audioCodec:
+            safeLinkedAsset?.audioCodec ??
+            (typeof body.audioCodec === 'string' ? body.audioCodec.slice(0, 40) : undefined),
+          durationSec:
+            safeLinkedAsset?.durationSec ??
+            (typeof body.durationSec === 'number' ? body.durationSec : undefined),
+          fileSizeBytes:
+            safeLinkedAsset?.sizeBytes ??
+            (typeof body.fileSizeBytes === 'number' ? body.fileSizeBytes : undefined),
+          videoStatus: safeLinkedAsset?.status ?? 'ready',
+          clientRequestId:
+            typeof body.clientRequestId === 'string'
+              ? body.clientRequestId.trim().slice(0, 80)
+              : undefined,
+          isPrivate,
+          category:
+            typeof body.category === 'string' && body.category.trim()
+              ? body.category.trim().slice(0, 40)
+              : 'Creators',
+          hashtags: safeHashtags,
+        });
+        invalidateUserRecommendationCache();
+        res.status(201).json({ post, verified: true });
+      } catch (err) {
+        if (err instanceof Error && err.message === 'POST_OWNERSHIP_CONFLICT') {
+          res.status(403).json({ error: 'Cannot overwrite a post owned by another account.' });
+          return;
+        }
+        res.status(500).json({ error: 'Failed to persist post record.' });
+      }
     }
   );
 
@@ -1486,13 +2394,146 @@ async function startServer() {
         res.status(401).json({ error: 'Authentication required.' });
         return;
       }
-      const acct = ensureServerWallet(uid);
-      const handle =
-        typeof req.query.handle === 'string' && req.query.handle.trim()
-          ? req.query.handle.trim()
-          : acct.handle;
-      const messages = listAllServerDirectMessagesForUser(uid, handle).slice(0, 200);
+      const acct = ensureServerWallet(
+        uid,
+        req.authUser?.email ? `@${req.authUser.email.split('@')[0]}` : `@user_${uid.slice(0, 6)}`
+      );
+      const deliveredUpdates = markDirectMessagesDelivered({
+        recipientUid: uid,
+        recipientHandle: acct.handle,
+      });
+      if (deliveredUpdates.length > 0) {
+        dispatchMessageStatusWs?.(deliveredUpdates);
+      }
+      const messages = listAllServerDirectMessagesForUser(uid, acct.handle).slice(0, 400);
       res.json({ messages });
+    }
+  );
+
+  app.post(
+    '/api/social/messages/ack-delivered',
+    createRateLimiter(120, 60_000),
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const acct = ensureServerWallet(uid);
+      const messageIds = Array.isArray(req.body?.messageIds)
+        ? (req.body.messageIds as unknown[]).map((id) => String(id || '').trim()).filter(Boolean)
+        : undefined;
+      const updates = markDirectMessagesDelivered({
+        recipientUid: uid,
+        recipientHandle: acct.handle,
+        messageIds,
+      });
+      if (updates.length > 0) {
+        dispatchMessageStatusWs?.(updates);
+      }
+      res.json({ updates });
+    }
+  );
+
+  app.post(
+    '/api/social/messages/mark-read',
+    createRateLimiter(120, 60_000),
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const acct = ensureServerWallet(uid);
+      const threadId = typeof req.body?.threadId === 'string' ? req.body.threadId.trim().slice(0, 128) : undefined;
+      const senderUid = typeof req.body?.senderUid === 'string' ? req.body.senderUid.trim().slice(0, 128) : undefined;
+      const messageIds = Array.isArray(req.body?.messageIds)
+        ? (req.body.messageIds as unknown[]).map((id) => String(id || '').trim()).filter(Boolean)
+        : undefined;
+      const updates = markConversationMessagesRead({
+        recipientUid: uid,
+        recipientHandle: acct.handle,
+        threadId,
+        senderUid,
+        messageIds,
+      });
+      if (updates.length > 0) {
+        dispatchMessageStatusWs?.(updates);
+      }
+      res.json({ updates });
+    }
+  );
+
+  app.post(
+    '/api/chat/keys',
+    createRateLimiter(30, 60_000),
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const { publicKeyJwk, signingKeyJwk, fingerprint, handle } = (req.body || {}) as {
+        publicKeyJwk?: string;
+        signingKeyJwk?: string;
+        fingerprint?: string;
+        handle?: string;
+      };
+      if (!publicKeyJwk || !fingerprint) {
+        res.status(400).json({ error: 'publicKeyJwk and fingerprint are required.' });
+        return;
+      }
+      try {
+        const parsed = JSON.parse(publicKeyJwk) as Record<string, unknown>;
+        if (parsed.kty !== 'EC' || parsed.crv !== 'P-256' || 'd' in parsed) {
+          res.status(400).json({ error: 'Only public ECDH P-256 JWKs without private components may be registered.' });
+          return;
+        }
+        if (signingKeyJwk) {
+          const parsedSign = JSON.parse(signingKeyJwk) as Record<string, unknown>;
+          if (parsedSign.kty !== 'EC' || parsedSign.crv !== 'P-256' || 'd' in parsedSign) {
+            res.status(400).json({ error: 'Invalid public ECDSA signing key JWK.' });
+            return;
+          }
+        }
+      } catch {
+        res.status(400).json({ error: 'Malformed public key JWK JSON.' });
+        return;
+      }
+
+      const acct = ensureServerWallet(
+        uid,
+        req.authUser?.email ? `@${req.authUser.email.split('@')[0]}` : `@user_${uid.slice(0, 6)}`
+      );
+      const bundle = upsertUserE2eeKeyBundle({
+        uid,
+        handle: handle && String(handle).trim() ? String(handle).trim() : acct.handle,
+        publicKeyJwk,
+        signingKeyJwk,
+        fingerprint,
+      });
+      res.json({ keyBundle: bundle });
+    }
+  );
+
+  app.get(
+    '/api/chat/keys/:handle',
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const handleParam = decodeURIComponent(String(req.params.handle || '').trim());
+      const uidParam = typeof req.query.uid === 'string' ? req.query.uid.trim() : '';
+      if (!handleParam && !uidParam) {
+        res.status(400).json({ error: 'Target uid or handle is required.' });
+        return;
+      }
+      const keyBundle = getUserE2eePublicKeyBundle({
+        uid: uidParam || undefined,
+        handle: handleParam || undefined,
+      });
+      res.json({ keyBundle });
     }
   );
 
@@ -1508,6 +2549,8 @@ async function startServer() {
       }
       const body = (req.body || {}) as {
         threadId?: string;
+        conversationId?: string;
+        recipientUid?: string;
         recipientHandle?: string;
         senderHandle?: string;
         text?: string;
@@ -1518,10 +2561,20 @@ async function startServer() {
         fileSize?: number;
         durationSec?: number;
         clientRequestId?: string;
+        e2eeVersion?: string;
+        e2eeSenderPubJwk?: string;
+        e2eeIv?: string;
+        e2eeMac?: string;
       };
-      const threadId = String(body.threadId || '').trim().slice(0, 80);
+      const threadId = String(body.threadId || '').trim().slice(0, 128);
+      const conversationId = typeof body.conversationId === 'string' ? body.conversationId.trim().slice(0, 128) : undefined;
+      const recipientUid = typeof body.recipientUid === 'string' ? body.recipientUid.trim().slice(0, 128) : undefined;
       const recipientHandle = String(body.recipientHandle || '').trim().slice(0, 60);
-      const text = String(body.text || '').trim().slice(0, 1000);
+      const isE2eeEnvelope =
+        body.e2eeVersion === 'vybe-e2ee-v1' &&
+        typeof body.text === 'string' &&
+        body.text.startsWith('vybe:e2ee:');
+      const text = String(body.text || '').trim().slice(0, isE2eeEnvelope ? 4096 : 1000);
       const messageType: DirectMessageType =
         body.messageType === 'voice' ||
         body.messageType === 'image' ||
@@ -1530,19 +2583,24 @@ async function startServer() {
           ? body.messageType
           : 'text';
       const rawMediaUrl = typeof body.mediaUrl === 'string' ? body.mediaUrl.trim().slice(0, 1000) : '';
-      if (rawMediaUrl && !rawMediaUrl.startsWith('/uploads/') && !rawMediaUrl.startsWith('https://')) {
+      if (
+        rawMediaUrl &&
+        !rawMediaUrl.startsWith('/uploads/') &&
+        !rawMediaUrl.startsWith('/api/media/private/') &&
+        !rawMediaUrl.startsWith('https://')
+      ) {
         res.status(400).json({ error: 'Invalid mediaUrl scheme.' });
         return;
       }
-      if (!threadId || !recipientHandle) {
-        res.status(400).json({ error: 'threadId and recipientHandle are required.' });
+      if (!threadId || (!recipientHandle && !recipientUid)) {
+        res.status(400).json({ error: 'threadId and recipient identifier are required.' });
         return;
       }
       if (!text && !rawMediaUrl) {
         res.status(400).json({ error: 'Message text or media attachment is required.' });
         return;
       }
-      if (text) {
+      if (text && !isE2eeEnvelope) {
         const safety = checkSafetyFilter(text);
         if (!safety.allowed) {
           res.status(400).json({ error: safety.reason });
@@ -1564,13 +2622,16 @@ async function startServer() {
 
       const acct = ensureServerWallet(uid);
       const senderHandle =
-        typeof body.senderHandle === 'string' && body.senderHandle.trim()
+        acct.handle ||
+        (typeof body.senderHandle === 'string' && body.senderHandle.trim()
           ? body.senderHandle.trim().slice(0, 60)
-          : acct.handle;
+          : `@user_${uid.slice(0, 6)}`);
       const msg = createServerDirectMessage({
         threadId,
+        conversationId,
         senderUid: uid,
         senderHandle,
+        recipientUid,
         recipientHandle,
         text: text || (body.fileName ? String(body.fileName).slice(0, 120) : `[${messageType}]`),
         messageType,
@@ -1580,6 +2641,11 @@ async function startServer() {
         fileSize,
         durationSec,
         clientRequestId: typeof body.clientRequestId === 'string' ? body.clientRequestId : undefined,
+        e2eeVersion: isE2eeEnvelope || body.e2eeVersion ? String(body.e2eeVersion).slice(0, 32) : undefined,
+        e2eeSenderPubJwk:
+          typeof body.e2eeSenderPubJwk === 'string' ? body.e2eeSenderPubJwk.slice(0, 1024) : undefined,
+        e2eeIv: typeof body.e2eeIv === 'string' ? body.e2eeIv.slice(0, 128) : undefined,
+        e2eeMac: typeof body.e2eeMac === 'string' ? body.e2eeMac.slice(0, 256) : undefined,
       });
       dispatchDirectMessageWs?.(msg);
       res.status(201).json({ message: msg });
@@ -1607,6 +2673,25 @@ async function startServer() {
       res.json(getFriendsOverview(uid, preferredHandle));
     }
   );
+
+  app.get('/api/users/resolve', async (req: Request, res: Response) => {
+    const uid = typeof req.query.uid === 'string' ? req.query.uid.trim().slice(0, 128) : '';
+    const handle = typeof req.query.handle === 'string' ? req.query.handle.trim().slice(0, 60) : '';
+    const query = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 80) : '';
+    if (!uid && !handle && !query) {
+      res.status(400).json({ error: 'uid, handle, or q is required.' });
+      return;
+    }
+    const resolved = resolvePublicVybeUser({ uid, handle, query });
+    res.json({ user: resolved });
+  });
+
+  app.get('/api/users/search', async (req: Request, res: Response) => {
+    const uid = await resolveOptionalAuthUid(req);
+    const query = typeof req.query.q === 'string' ? req.query.q.slice(0, 100) : '';
+    const limit = Math.max(1, Math.min(40, Number(req.query.limit ?? 20)));
+    res.json({ users: searchPublicVybeUsers({ viewerUid: uid, query, limit }) });
+  });
 
   app.get(
     '/api/friends/search',
@@ -1822,10 +2907,16 @@ async function startServer() {
         return;
       }
       const raw = typeof req.query.username === 'string' ? req.query.username : '';
-      const result = checkServerHandleAvailability(uid, raw);
+      const result = checkServerHandleAvailability(uid, raw, {
+        isOfficialVerifiedEmail: isVerifiedAdmin(req.authUser),
+      });
       res.json(result);
     }
   );
+
+  app.get('/api/verification/official', (_req: Request, res: Response) => {
+    res.json(getPublicVerificationRegistry());
+  });
 
   app.post(
     '/api/economy/profile-sync',
@@ -1837,17 +2928,24 @@ async function startServer() {
         return;
       }
 
+      const isOfficialAdmin = isVerifiedAdmin(req.authUser);
       const existingAcct = getUserAccountByUid(uid);
       const explicitHandleChange = req.body?.explicitUsernameUpdate === true;
       const requestedRawHandle = String(
         req.body?.handle ||
           existingAcct?.handle ||
-          (req.authUser?.email ? `@${req.authUser.email.split('@')[0]}` : `@user_${uid.slice(0, 6)}`)
+          (isOfficialAdmin
+            ? '@vybeconnect01'
+            : req.authUser?.email
+            ? `@${req.authUser.email.split('@')[0]}`
+            : `@user_${uid.slice(0, 6)}`)
       );
 
       let finalHandle = existingAcct?.handle || requestedRawHandle;
       if (explicitHandleChange || !existingAcct) {
-        const availability = checkServerHandleAvailability(uid, requestedRawHandle);
+        const availability = checkServerHandleAvailability(uid, requestedRawHandle, {
+          isOfficialVerifiedEmail: isOfficialAdmin,
+        });
         if (!availability.available) {
           if (explicitHandleChange) {
             const isFormatError = !availability.error?.includes('already taken') && !availability.error?.includes('reserved');
@@ -1920,7 +3018,7 @@ async function startServer() {
         handle: finalHandle,
         displayName: typeof req.body?.displayName === 'string' ? req.body.displayName : undefined,
         email: req.authUser?.email || '',
-        role: isVerifiedAdmin(req.authUser) ? 'admin' : 'creator',
+        role: isOfficialAdmin ? 'admin' : 'creator',
         ageVerified: req.body?.ageVerified !== false,
         avatarUrl: safeAvatarUrl,
         coverUrl: safeCoverUrl,
@@ -1929,7 +3027,7 @@ async function startServer() {
         websiteUrl: safeWebsite.value,
         socialLink: safeSocial.value,
         interests: Array.isArray(req.body?.interests) ? req.body.interests : undefined,
-        verified: typeof req.body?.verified === 'boolean' ? req.body.verified : undefined,
+        isOfficialVerifiedEmail: isOfficialAdmin,
       });
       const wallet = ensureServerWallet(uid, acct.handle);
       res.json({ account: acct, wallet });
@@ -1953,16 +3051,83 @@ async function startServer() {
         uid,
         handle: wallet.handle,
         email: req.authUser?.email || '',
+        isOfficialVerifiedEmail: isVerifiedAdmin(req.authUser),
       });
       res.json({
         wallet,
         accountStatus: account.accountStatus,
+        verified: Boolean(account.verified),
+        isOfficialAccount: Boolean(account.isOfficialAccount),
+        vipDepositLimitUsd: account.vipDepositLimitUsd ?? 500,
         paymentTransactions: listUserPaymentTransactions(uid),
         walletTransactions: listUserWalletTransactions(uid),
+        walletLedger: listUserWalletLedger(uid),
+        vipLimitRequests: listVipLimitRequests(uid),
         giftTransactions: listGiftTransactionsForUser(uid, wallet.handle).slice(0, 100),
         payoutReceipts: listPayoutReceiptsForUid(uid, false),
         earningsSummary: getCreatorEarningsSummary(uid, wallet.handle),
       });
+    }
+  );
+
+  app.get(
+    '/api/wallet/ledger',
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const limit = Math.min(300, Math.max(1, Number(req.query.limit ?? 150) || 150));
+      res.json({ ledger: listUserWalletLedger(uid, limit) });
+    }
+  );
+
+  app.get(
+    '/api/wallet/vip-limit-requests',
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const acct = getUserAccountByUid(uid);
+      res.json({
+        vipDepositLimitUsd: acct?.vipDepositLimitUsd ?? 500,
+        requests: listVipLimitRequests(uid),
+      });
+    }
+  );
+
+  app.post(
+    '/api/wallet/vip-limit-request',
+    createRateLimiter(10, 60_000),
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const handle = req.authUser?.email
+        ? `@${req.authUser.email.split('@')[0]}`
+        : `@user_${uid.slice(0, 6)}`;
+      const wallet = ensureServerWallet(uid, handle);
+      const requestedMaxUsd = Number(req.body?.requestedMaxUsd ?? 0);
+      const reason = typeof req.body?.reason === 'string' ? req.body.reason : '';
+      const result = createVipLimitRequest({
+        uid,
+        handle: wallet.handle,
+        requestedMaxUsd,
+        reason,
+      });
+      if (!result.ok) {
+        res.status(400).json({ error: result.error });
+        return;
+      }
+      res.json({ ok: true, request: result.request });
     }
   );
 
@@ -1994,7 +3159,7 @@ async function startServer() {
         giftId?: string;
         quantity?: number;
         fundingSource?: GiftFundingSource;
-        contextType?: 'video' | 'live' | 'profile';
+        contextType?: 'video' | 'live' | 'profile' | 'chat';
         contextId?: string;
       };
 
@@ -2017,7 +3182,9 @@ async function startServer() {
         quantity: Number(quantity ?? 1),
         fundingSource: fundingSource === 'bonus' ? 'bonus' : 'purchased',
         contextType:
-          contextType === 'live' || contextType === 'profile' ? contextType : 'video',
+          contextType === 'live' || contextType === 'profile' || contextType === 'chat'
+            ? contextType
+            : 'video',
         contextId: String(contextId || 'feed'),
       });
 
@@ -2082,7 +3249,7 @@ async function startServer() {
         req.body?.handle ||
           (req.authUser?.email ? `@${req.authUser.email.split('@')[0]}` : `@user_${uid.slice(0, 6)}`)
       );
-      const costVc = Math.max(1, Math.min(100, Math.round(Number(req.body?.costVc ?? 5))));
+      const costVc = Math.max(0.1, Math.min(100, Number(req.body?.costVc ?? 2)));
       const callSeconds =
         req.body?.callSeconds !== undefined ? Math.max(0, Math.round(Number(req.body.callSeconds))) : undefined;
       const sessionId = typeof req.body?.sessionId === 'string' ? req.body.sessionId.slice(0, 64) : undefined;
@@ -2096,6 +3263,195 @@ async function startServer() {
         wallet: result.wallet,
         chargedVc: costVc,
       });
+    }
+  );
+
+  // Stage 4: Server-Authoritative Call & Discover Billing Lifecycle
+  app.get('/api/calls/rates', (_req: Request, res: Response) => {
+    res.json({ rates: getCallRatesSummary() });
+  });
+
+  app.get(
+    '/api/calls/history',
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const limit = Math.min(100, Math.max(1, Number(req.query.limit ?? 50) || 50));
+      res.json({ sessions: listUserCallSessions(uid, limit) });
+    }
+  );
+
+  app.post(
+    '/api/calls/start',
+    createRateLimiter(30, 60_000),
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const defaultHandle = req.authUser?.email
+        ? `@${req.authUser.email.split('@')[0]}`
+        : `@user_${uid.slice(0, 6)}`;
+      const wallet = ensureServerWallet(uid, defaultHandle);
+      const callType = String(req.body?.callType || 'video_standard') as CallMode;
+      const validModes: CallMode[] = [
+        'voice',
+        'discover_video',
+        'video_standard',
+        'video_premium',
+        'video_vip',
+      ];
+      if (!validModes.includes(callType)) {
+        res.status(400).json({ error: 'Invalid callType specified.' });
+        return;
+      }
+      const recipientHandle = String(req.body?.recipientHandle || '').trim();
+      if (!recipientHandle) {
+        res.status(400).json({ error: 'recipientHandle is required.' });
+        return;
+      }
+      const result = startCallSession({
+        callerUid: uid,
+        callerHandle: wallet.handle,
+        recipientUid: typeof req.body?.recipientUid === 'string' ? req.body.recipientUid : undefined,
+        recipientHandle,
+        callType,
+        autoConnect: Boolean(req.body?.autoConnect),
+        consentConfirmed: Boolean(req.body?.consentConfirmed),
+      });
+      if (!result.ok) {
+        res.status(result.statusCode || 400).json({
+          error: result.error,
+          wallet: result.wallet,
+        });
+        return;
+      }
+      res.json({ ok: true, session: result.session, wallet: result.wallet });
+    }
+  );
+
+  app.post(
+    '/api/calls/:id/accept',
+    createRateLimiter(30, 60_000),
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const result = acceptCallSession({
+        sessionId: String(req.params.id),
+        actorUid: uid,
+      });
+      if (!result.ok) {
+        res.status(result.statusCode || 400).json({ error: result.error });
+        return;
+      }
+      res.json({ ok: true, session: result.session });
+    }
+  );
+
+  app.post(
+    '/api/calls/:id/consent',
+    createRateLimiter(30, 60_000),
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const result = confirmCallConsent({
+        sessionId: String(req.params.id),
+        callerUid: uid,
+        consentConfirmed: req.body?.consentConfirmed !== false,
+      });
+      if (!result.ok) {
+        res.status(result.statusCode || 400).json({ error: result.error });
+        return;
+      }
+      res.json({ ok: true, session: result.session });
+    }
+  );
+
+  app.post(
+    '/api/calls/:id/heartbeat',
+    createRateLimiter(120, 60_000),
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const result = billCallHeartbeat({
+        sessionId: String(req.params.id),
+        actorUid: uid,
+        elapsedSeconds:
+          req.body?.elapsedSeconds !== undefined ? Number(req.body.elapsedSeconds) : undefined,
+        idempotencyKey:
+          typeof req.body?.idempotencyKey === 'string' ? req.body.idempotencyKey : undefined,
+      });
+      if (!result.ok) {
+        res.status(result.statusCode || 400).json({
+          ok: false,
+          error: result.error,
+          insufficientBalance: Boolean(result.insufficientBalance),
+          consentRequired: Boolean(result.consentRequired),
+          vcChargedNow: result.vcChargedNow ?? 0,
+          session: result.session,
+          wallet: result.wallet,
+        });
+        return;
+      }
+      res.json({
+        ok: true,
+        duplicate: Boolean(result.duplicate),
+        insufficientBalance: Boolean(result.insufficientBalance),
+        vcChargedNow: result.vcChargedNow ?? 0,
+        session: result.session,
+        wallet: result.wallet,
+      });
+    }
+  );
+
+  app.post(
+    '/api/calls/:id/end',
+    createRateLimiter(60, 60_000),
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const allowedStatuses = ['ended', 'rejected', 'unanswered', 'failed'] as const;
+      const requestedStatus = String(req.body?.status || 'ended');
+      const finalStatus = allowedStatuses.includes(requestedStatus as any)
+        ? (requestedStatus as 'ended' | 'rejected' | 'unanswered' | 'failed')
+        : 'ended';
+      const result = endCallSession({
+        sessionId: String(req.params.id),
+        actorUid: uid,
+        status: finalStatus,
+        reason: typeof req.body?.reason === 'string' ? req.body.reason : undefined,
+        elapsedSeconds:
+          req.body?.elapsedSeconds !== undefined ? Number(req.body.elapsedSeconds) : undefined,
+        idempotencyKey:
+          typeof req.body?.idempotencyKey === 'string' ? req.body.idempotencyKey : undefined,
+      });
+      if (!result.ok) {
+        res.status(result.statusCode || 400).json({ error: result.error });
+        return;
+      }
+      res.json({ ok: true, session: result.session, wallet: result.wallet });
     }
   );
 
@@ -2199,6 +3555,37 @@ async function startServer() {
     const offset = Number(req.query.offset ?? 0);
     const limit = Number(req.query.limit ?? 20);
     res.json(rankForYouFeed({ uid, userInterests, offset, limit }));
+  });
+
+  app.post('/api/recommendations/feed', async (req: Request, res: Response) => {
+    const uid = await resolveOptionalAuthUid(req);
+    const videos = Array.isArray(req.body?.videos) ? req.body.videos : [];
+    const userInterests: string[] = Array.isArray(req.body?.userInterests)
+      ? req.body.userInterests.map((x: unknown) => String(x))
+      : [];
+    const followedHandles: string[] = Array.isArray(req.body?.followedHandles)
+      ? req.body.followedHandles.map((x: unknown) => String(x))
+      : [];
+    const blockedHandles: string[] = Array.isArray(req.body?.blockedHandles)
+      ? req.body.blockedHandles.map((x: unknown) => String(x))
+      : [];
+    const searchHistory: string[] = Array.isArray(req.body?.searchHistory)
+      ? req.body.searchHistory.map((x: unknown) => String(x))
+      : [];
+    const offset = Number(req.body?.offset ?? 0);
+    const limit = Number(req.body?.limit ?? 20);
+    res.json(
+      rankForYouFeed({
+        uid,
+        videos,
+        userInterests,
+        followedHandles,
+        blockedHandles,
+        searchHistory,
+        offset,
+        limit,
+      })
+    );
   });
 
   app.get('/api/recommendations/creators', async (req: Request, res: Response) => {
@@ -3092,7 +4479,49 @@ async function startServer() {
         res.status(403).json({ error: 'Admin privileges required.' });
         return;
       }
-      res.json({ users: listServerUserAccounts() });
+      res.json({ users: listMaskedAdminUsers() });
+    }
+  );
+
+  app.get(
+    '/api/admin/security/integrity',
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      if (!isVerifiedAdmin(req.authUser)) {
+        res.status(403).json({ error: 'Admin privileges required.' });
+        return;
+      }
+      res.json(verifyLedgerAndAuditIntegrity());
+    }
+  );
+
+  app.get(
+    '/api/admin/security/backup',
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      if (!requireAdminStepUp(req, res)) return;
+      try {
+        const db = getSqlDb();
+        db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+        const rawDbBytes = fs.readFileSync(getSqlDbPath());
+        const envelope = createEncryptedBackupEnvelope(rawDbBytes);
+        appendAdminAuditLog({
+          actorUid: req.authUser?.uid || 'admin',
+          actorHandle: req.authUser?.email ? `@${req.authUser.email.split('@')[0]}` : '@vybe_admin',
+          action: 'encrypted_db_backup_exported',
+          targetType: 'database',
+          targetId: 'vybe.sqlite',
+          details: { sha256Plain: envelope.sha256Plain, alg: envelope.alg },
+        });
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        res.setHeader(
+          'Content-Disposition',
+          `attachment; filename="vybe-connect-backup-${Date.now()}.vybenc.json"`
+        );
+        res.status(200).send(JSON.stringify(envelope, null, 2));
+      } catch {
+        res.status(500).json({ error: 'Failed to create encrypted database backup.' });
+      }
     }
   );
 
@@ -3100,10 +4529,7 @@ async function startServer() {
     '/api/admin/users/:uid/status',
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
-      if (!isVerifiedAdmin(req.authUser)) {
-        res.status(403).json({ error: 'Admin privileges required.' });
-        return;
-      }
+      if (!requireAdminStepUp(req, res)) return;
       const status = req.body?.accountStatus;
       if (status !== 'active' && status !== 'suspended') {
         res.status(400).json({ error: 'accountStatus must be active or suspended.' });
@@ -3114,6 +4540,14 @@ async function startServer() {
         res.status(404).json({ error: 'User account not found on server ledger.' });
         return;
       }
+      appendAdminAuditLog({
+        actorUid: req.authUser?.uid || 'admin',
+        actorHandle: req.authUser?.email ? `@${req.authUser.email.split('@')[0]}` : '@vybe_admin',
+        action: `user_status_${status}`,
+        targetType: 'user_account',
+        targetId: String(req.params.uid),
+        details: { status },
+      });
       res.json({ user: updated });
     }
   );
@@ -3132,7 +4566,47 @@ async function startServer() {
         res.status(404).json({ error: 'User account not found on server ledger.' });
         return;
       }
+      appendAdminAuditLog({
+        actorUid: req.authUser?.uid || 'admin',
+        actorHandle: req.authUser?.email ? `@${req.authUser.email.split('@')[0]}` : '@vybe_admin',
+        action: 'user_age_verification_updated',
+        targetType: 'user_account',
+        targetId: String(req.params.uid),
+        details: { ageVerified },
+      });
       res.json({ user: updated });
+    }
+  );
+
+  app.patch(
+    '/api/admin/users/:uid/verified',
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      if (!requireAdminStepUp(req, res)) return;
+      if (typeof req.body?.verified !== 'boolean') {
+        res.status(400).json({ error: 'verified boolean flag is required.' });
+        return;
+      }
+      const targetUid = String(req.params.uid || '').trim();
+      const nextVerified = req.body.verified;
+      const result = setUserVerifiedByAdmin(targetUid, nextVerified);
+      if (!result.ok) {
+        const failure = result as { ok: false; status: number; error: string };
+        res.status(failure.status).json({ error: failure.error });
+        return;
+      }
+      appendAdminAuditLog({
+        actorUid: req.authUser?.uid || 'admin',
+        actorHandle: req.authUser?.email ? `@${req.authUser.email.split('@')[0]}` : '@vybeconnect01',
+        action: nextVerified ? 'user_verified_badge_granted' : 'user_verified_badge_revoked',
+        targetType: 'user_account',
+        targetId: targetUid,
+        details: {
+          verified: nextVerified,
+          targetHandle: result.user.handle,
+        },
+      });
+      res.json({ user: result.user });
     }
   );
 
@@ -3140,10 +4614,7 @@ async function startServer() {
     '/api/admin/users/:uid/kyc',
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
-      if (!isVerifiedAdmin(req.authUser)) {
-        res.status(403).json({ error: 'Admin privileges required.' });
-        return;
-      }
+      if (!requireAdminStepUp(req, res)) return;
       const status = req.body?.status;
       if (status !== 'verified' && status !== 'rejected') {
         res.status(400).json({ error: 'KYC review status must be verified or rejected.' });
@@ -3158,6 +4629,14 @@ async function startServer() {
         res.status(404).json({ error: 'User account not found on server ledger.' });
         return;
       }
+      appendAdminAuditLog({
+        actorUid: req.authUser?.uid || 'admin',
+        actorHandle: req.authUser?.email ? `@${req.authUser.email.split('@')[0]}` : '@vybe_admin',
+        action: `creator_kyc_${status}`,
+        targetType: 'user_account',
+        targetId: String(req.params.uid),
+        details: { status, reason: req.body?.reason || '' },
+      });
       res.json({ user: updated });
     }
   );
@@ -3166,15 +4645,20 @@ async function startServer() {
     '/api/admin/coin-packages',
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
-      if (!isVerifiedAdmin(req.authUser)) {
-        res.status(403).json({ error: 'Admin privileges required.' });
-        return;
-      }
+      if (!requireAdminStepUp(req, res)) return;
       if (!Array.isArray(req.body?.coinPackages)) {
         res.status(400).json({ error: 'coinPackages array is required.' });
         return;
       }
       const updated = setCoinPackages(req.body.coinPackages as CoinPackage[]);
+      appendAdminAuditLog({
+        actorUid: req.authUser?.uid || 'admin',
+        actorHandle: req.authUser?.email ? `@${req.authUser.email.split('@')[0]}` : '@vybe_admin',
+        action: 'coin_packages_updated',
+        targetType: 'coin_packages',
+        targetId: 'global',
+        details: { count: updated.length },
+      });
       res.json({ coinPackages: updated });
     }
   );
@@ -3183,11 +4667,16 @@ async function startServer() {
     '/api/admin/economy-config',
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
-      if (!isVerifiedAdmin(req.authUser)) {
-        res.status(403).json({ error: 'Admin privileges required.' });
-        return;
-      }
+      if (!requireAdminStepUp(req, res)) return;
       const updated = updateEconomyConfig((req.body || {}) as Partial<EconomyConfig>);
+      appendAdminAuditLog({
+        actorUid: req.authUser?.uid || 'admin',
+        actorHandle: req.authUser?.email ? `@${req.authUser.email.split('@')[0]}` : '@vybe_admin',
+        action: 'economy_config_updated',
+        targetType: 'economy_config',
+        targetId: 'global',
+        details: (req.body || {}) as Record<string, unknown>,
+      });
       res.json({ economyConfig: updated });
     }
   );
@@ -3205,6 +4694,17 @@ async function startServer() {
         return;
       }
       const updated = upsertGiftCatalogOverride(req.body.gift as GiftTier);
+      appendAdminAuditLog({
+        actorUid: req.authUser?.uid || 'admin',
+        actorHandle: req.authUser?.email ? `@${req.authUser.email.split('@')[0]}` : '@vybe_admin',
+        action: 'gift_catalog_override_updated',
+        targetType: 'gift_tier',
+        targetId: String((req.body.gift as GiftTier).id),
+        details: {
+          name: (req.body.gift as GiftTier).name,
+          costVc: (req.body.gift as GiftTier).costVc,
+        },
+      });
       res.json({ gift: updated });
     }
   );
@@ -3329,10 +4829,7 @@ async function startServer() {
     '/api/admin/payouts/:reference',
     requireFirebaseAuth,
     async (req: AuthenticatedRequest, res: Response) => {
-      if (!isVerifiedAdmin(req.authUser)) {
-        res.status(403).json({ error: 'Admin privileges required.' });
-        return;
-      }
+      if (!requireAdminStepUp(req, res)) return;
       const refOrId = String(req.params.reference);
       const receipt = getPayoutReceiptByRefOrId(refOrId);
       if (!receipt) {
@@ -3526,6 +5023,95 @@ async function startServer() {
     }
   );
 
+  app.post(
+    '/api/admin/deposits/:reference/review',
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      if (!requireAdminStepUp(req, res)) return;
+      const decision = req.body?.decision;
+      if (decision !== 'approved' && decision !== 'rejected') {
+        res.status(400).json({ error: 'decision must be approved or rejected.' });
+        return;
+      }
+      const actorUid = req.authUser?.uid || 'admin';
+      const actorHandle = req.authUser?.email
+        ? `@${req.authUser.email.split('@')[0]}`
+        : '@vybe_admin';
+      const result = reviewPendingDepositTransaction({
+        reference: String(req.params.reference),
+        decision,
+        actorUid,
+        actorHandle,
+        reason: typeof req.body?.reason === 'string' ? req.body.reason : undefined,
+      });
+      if (!result.ok) {
+        res.status(result.statusCode || 400).json({ error: result.error });
+        return;
+      }
+      res.json({
+        ok: true,
+        transaction: result.transaction,
+        wallet: result.wallet,
+      });
+    }
+  );
+
+  app.get(
+    '/api/admin/vip-limit-requests',
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      if (!isVerifiedAdmin(req.authUser)) {
+        res.status(403).json({ error: 'Admin privileges required.' });
+        return;
+      }
+      res.json({ requests: listVipLimitRequests() });
+    }
+  );
+
+  app.post(
+    '/api/admin/vip-limit-requests/:id/review',
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      if (!isVerifiedAdmin(req.authUser)) {
+        res.status(403).json({ error: 'Admin privileges required.' });
+        return;
+      }
+      const decision = req.body?.decision;
+      if (decision !== 'approved' && decision !== 'rejected') {
+        res.status(400).json({ error: 'decision must be approved or rejected.' });
+        return;
+      }
+      const actorUid = req.authUser?.uid || 'admin';
+      const actorHandle = req.authUser?.email
+        ? `@${req.authUser.email.split('@')[0]}`
+        : '@vybe_admin';
+      const result = reviewVipLimitRequest({
+        id: String(req.params.id),
+        decision,
+        actorUid,
+        actorHandle,
+      });
+      if (!result.ok) {
+        res.status(400).json({ error: result.error });
+        return;
+      }
+      res.json({ ok: true, request: result.request });
+    }
+  );
+
+  app.get(
+    '/api/admin/audit-logs',
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      if (!isVerifiedAdmin(req.authUser)) {
+        res.status(403).json({ error: 'Admin privileges required.' });
+        return;
+      }
+      const limit = Math.min(300, Math.max(1, Number(req.query.limit ?? 150) || 150));
+      res.json({ auditLogs: listAdminAuditLogs(limit) });
+    }
+  );
+
   app.get(
     '/api/admin/financial-report',
     requireFirebaseAuth,
@@ -3534,10 +5120,44 @@ async function startServer() {
         res.status(403).json({ error: 'Admin privileges required.' });
         return;
       }
+      const rawRange = String(req.query.range || '30d');
+      const allowedRanges: AdminFinancialRangePreset[] = ['today', 'yesterday', '7d', '30d', 'custom'];
+      const range = allowedRanges.includes(rawRange as AdminFinancialRangePreset)
+        ? (rawRange as AdminFinancialRangePreset)
+        : '30d';
+      const from = typeof req.query.from === 'string' ? req.query.from : undefined;
+      const to = typeof req.query.to === 'string' ? req.query.to : undefined;
       res.json({
         summary: getAdminFinancialSummary(),
+        report: getAdminFinancialReport({ range, from, to }),
         generatedAt: new Date().toISOString(),
       });
+    }
+  );
+
+  app.get(
+    '/api/admin/financial-report.csv',
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      if (!isVerifiedAdmin(req.authUser)) {
+        res.status(403).json({ error: 'Admin privileges required.' });
+        return;
+      }
+      const rawRange = String(req.query.range || '30d');
+      const allowedRanges: AdminFinancialRangePreset[] = ['today', 'yesterday', '7d', '30d', 'custom'];
+      const range = allowedRanges.includes(rawRange as AdminFinancialRangePreset)
+        ? (rawRange as AdminFinancialRangePreset)
+        : '30d';
+      const from = typeof req.query.from === 'string' ? req.query.from : undefined;
+      const to = typeof req.query.to === 'string' ? req.query.to : undefined;
+      const report = getAdminFinancialReport({ range, from, to });
+      const csv = formatAdminFinancialReportCsv(report);
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="vybe-connect-financial-report-${range}.csv"`
+      );
+      res.status(200).send(csv);
     }
   );
 
@@ -3609,6 +5229,8 @@ async function startServer() {
         credentialId,
         credentialLabel,
         clientDataJSON,
+        publicKeySpki,
+        publicKeyAlg,
         rpId,
         pin,
         protectLogin = true,
@@ -3618,6 +5240,8 @@ async function startServer() {
         credentialId?: string;
         credentialLabel?: string;
         clientDataJSON?: string;
+        publicKeySpki?: string;
+        publicKeyAlg?: number;
         rpId?: string;
         pin?: string;
         protectLogin?: boolean;
@@ -3640,11 +5264,19 @@ async function startServer() {
       let nextCredentialId = existing?.credentialId;
       let nextCredentialLabel = existing?.credentialLabel;
       let nextRpId = existing?.rpId;
+      let nextPublicKeySpki = existing?.publicKeySpki;
+      let nextPublicKeyAlg = existing?.publicKeyAlg;
 
       if (credentialId && clientDataJSON) {
         const challengeRec = biometricChallenges.get(`${uid}:enroll`);
         if (!challengeRec || challengeRec.expiresAt < Date.now()) {
           res.status(400).json({ error: 'Enrollment challenge expired. Please try again.' });
+          return;
+        }
+        if (!publicKeySpki || typeof publicKeySpki !== 'string') {
+          res.status(400).json({
+            error: 'Device public key (SPKI) is required for cryptographic passkey verification. Please update your browser or set a 6-digit Security PIN.',
+          });
           return;
         }
         try {
@@ -3658,12 +5290,20 @@ async function startServer() {
             res.status(400).json({ error: 'Invalid biometric registration challenge.' });
             return;
           }
+          // Validate publicKeySpki parses cleanly as SPKI DER key
+          crypto.createPublicKey({
+            key: Buffer.from(publicKeySpki, 'base64'),
+            format: 'der',
+            type: 'spki',
+          });
           biometricChallenges.delete(`${uid}:enroll`);
           nextCredentialId = String(credentialId).slice(0, 512);
           nextCredentialLabel = String(credentialLabel || 'Device Biometrics').slice(0, 80);
           nextRpId = rpId ? String(rpId).slice(0, 120) : undefined;
+          nextPublicKeySpki = publicKeySpki.slice(0, 1024);
+          nextPublicKeyAlg = typeof publicKeyAlg === 'number' ? publicKeyAlg : -7;
         } catch {
-          res.status(400).json({ error: 'Malformed biometric registration payload.' });
+          res.status(400).json({ error: 'Malformed biometric registration or public key payload.' });
           return;
         }
       }
@@ -3689,6 +5329,8 @@ async function startServer() {
         credentialId: nextCredentialId,
         credentialLabel: nextCredentialLabel,
         rpId: nextRpId,
+        publicKeySpki: nextPublicKeySpki,
+        publicKeyAlg: nextPublicKeyAlg,
         pinHash: nextPinHash,
         protectLogin: Boolean(protectLogin),
         protectDeposit: Boolean(protectDeposit),
@@ -3713,11 +5355,32 @@ async function startServer() {
         return;
       }
 
-      const { purpose, credentialId, clientDataJSON, pin } = req.body as {
+      const lockCheck = isSecurityAccountLocked(uid);
+      if (lockCheck.locked) {
+        const minsLeft = Math.max(1, Math.ceil((lockCheck.retryAfterSec ?? 60) / 60));
+        res.status(429).json({
+          code: 'ACCOUNT_LOCKED',
+          error: `Too many failed security attempts. Try again in ${minsLeft} minute(s).`,
+        });
+        return;
+      }
+
+      const {
+        purpose,
+        credentialId,
+        clientDataJSON,
+        authenticatorData,
+        signature,
+        pin,
+        totpCode,
+      } = req.body as {
         purpose?: BiometricPurpose;
         credentialId?: string;
         clientDataJSON?: string;
+        authenticatorData?: string;
+        signature?: string;
         pin?: string;
+        totpCode?: string;
       };
 
       const allowedPurposes: BiometricPurpose[] = ['login', 'deposit', 'withdrawal', 'manage'];
@@ -3732,15 +5395,44 @@ async function startServer() {
         return;
       }
 
+      if (typeof totpCode === 'string' && totpCode.trim().length > 0) {
+        if (!record.totpEnabled) {
+          res.status(400).json({ error: 'Authenticator 2FA is not enabled on this account.' });
+          return;
+        }
+        if (!verifyUserTotpOrRecovery(uid, totpCode.trim())) {
+          const failState = recordSecurityVerifyFailure(uid);
+          res.status(failState.lockedUntil ? 429 : 403).json({
+            error: failState.lockedUntil
+              ? 'Too many failed attempts. Security verification temporarily locked.'
+              : 'Incorrect 2FA or recovery code.',
+          });
+          return;
+        }
+        clearSecurityVerifyFailures(uid);
+        res.json({
+          verified: true,
+          method: 'totp',
+          biometricProof: issueBiometricProofToken(uid, purpose),
+        });
+        return;
+      }
+
       if (typeof pin === 'string' && pin.trim().length > 0) {
         if (!record.pinHash) {
           res.status(400).json({ error: 'No backup Security PIN is set on this account.' });
           return;
         }
         if (!verifySecurityPinHash(pin.trim(), record.pinHash)) {
-          res.status(403).json({ error: 'Incorrect 6-digit Security PIN.' });
+          const failState = recordSecurityVerifyFailure(uid);
+          res.status(failState.lockedUntil ? 429 : 403).json({
+            error: failState.lockedUntil
+              ? 'Too many failed PIN attempts. Security verification temporarily locked.'
+              : 'Incorrect 6-digit Security PIN.',
+          });
           return;
         }
+        clearSecurityVerifyFailures(uid);
         res.json({
           verified: true,
           method: 'pin',
@@ -3749,12 +5441,19 @@ async function startServer() {
         return;
       }
 
-      if (!credentialId || !clientDataJSON) {
-        res.status(400).json({ error: 'Biometric assertion payload is required.' });
+      if (!credentialId || !clientDataJSON || !authenticatorData || !signature) {
+        res.status(400).json({ error: 'Complete WebAuthn passkey assertion payload (signature & authenticatorData) is required.' });
         return;
       }
       if (!record.credentialId || record.credentialId !== credentialId) {
+        recordSecurityVerifyFailure(uid);
         res.status(403).json({ error: 'Biometric passkey does not match this account.' });
+        return;
+      }
+      if (!record.publicKeySpki) {
+        res.status(400).json({
+          error: 'Legacy passkey lacks a stored public key. Verify with your PIN/2FA and re-register your passkey.',
+        });
         return;
       }
 
@@ -3772,10 +5471,25 @@ async function startServer() {
           parsedClientData.type !== 'webauthn.get' ||
           parsedClientData.challenge !== challengeRec.challenge
         ) {
+          recordSecurityVerifyFailure(uid);
           res.status(403).json({ error: 'Biometric challenge verification failed.' });
           return;
         }
+        const sigCheck = verifyWebAuthnAssertionSignature({
+          publicKeySpkiB64: record.publicKeySpki,
+          publicKeyAlg: record.publicKeyAlg,
+          authenticatorDataB64u: authenticatorData,
+          clientDataJsonB64u: clientDataJSON,
+          signatureB64u: signature,
+          expectedRpId: record.rpId,
+        });
+        if (!sigCheck.ok) {
+          recordSecurityVerifyFailure(uid);
+          res.status(403).json({ error: sigCheck.error || 'Passkey signature verification failed.' });
+          return;
+        }
         biometricChallenges.delete(`${uid}:${purpose}`);
+        clearSecurityVerifyFailures(uid);
         res.json({
           verified: true,
           method: 'passkey',
@@ -3784,6 +5498,135 @@ async function startServer() {
       } catch {
         res.status(400).json({ error: 'Malformed biometric assertion data.' });
       }
+    }
+  );
+
+  // TOTP Authenticator 2FA Setup, Enable & Disable
+  app.post(
+    '/api/security/2fa/setup',
+    createRateLimiter(12, 60_000),
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authenticated account required.' });
+        return;
+      }
+      const existing = getBiometricProfileRecord(uid);
+      if (existing?.enabled && existing.totpEnabled) {
+        const proof = req.header('X-Biometric-Proof');
+        if (!verifyBiometricProofToken(proof, uid, 'manage')) {
+          res.status(403).json({
+            code: 'BIOMETRIC_REQUIRED',
+            error: 'Verify your current security lock before rotating 2FA.',
+          });
+          return;
+        }
+      }
+      const { secret, recoveryCodes } = setupUserTotp2fa(uid);
+      const label = req.authUser?.email || uid;
+      const otpauthUri = buildTotpUri(secret, label);
+      res.json({ secret, otpauthUri, recoveryCodes });
+    }
+  );
+
+  app.post(
+    '/api/security/2fa/enable',
+    createRateLimiter(15, 60_000),
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authenticated account required.' });
+        return;
+      }
+      const code = String(req.body?.code || '').trim();
+      const result = enableUserTotp2fa(uid, code);
+      if (!result.ok) {
+        res.status(400).json({ error: result.error || 'Invalid 2FA verification code.' });
+        return;
+      }
+      res.json({
+        status: getPublicBiometricStatus(uid),
+        loginProof: issueBiometricProofToken(uid, 'login'),
+      });
+    }
+  );
+
+  app.post(
+    '/api/security/2fa/disable',
+    createRateLimiter(12, 60_000),
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authenticated account required.' });
+        return;
+      }
+      const proof = req.header('X-Biometric-Proof');
+      const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
+      const validProof = verifyBiometricProofToken(proof, uid, 'manage');
+      const validCode = code ? verifyUserTotpOrRecovery(uid, code) : false;
+      if (!validProof && !validCode) {
+        res.status(403).json({
+          code: 'BIOMETRIC_REQUIRED',
+          error: 'Verify a 2FA code or security proof before disabling 2FA.',
+        });
+        return;
+      }
+      const status = disableUserTotp2fa(uid);
+      res.json({ status });
+    }
+  );
+
+  // User Privacy Export & Real Account Deletion / Anonymization
+  app.get(
+    '/api/account/privacy-export',
+    createRateLimiter(6, 60_000),
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      res.json({ exportData: exportUserPrivacySnapshot(uid) });
+    }
+  );
+
+  app.delete(
+    '/api/account',
+    createRateLimiter(5, 60_000),
+    requireFirebaseAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const uid = req.authUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      const bioStatus = getPublicBiometricStatus(uid);
+      if (bioStatus.enabled) {
+        const proof = req.header('X-Biometric-Proof');
+        if (!verifyBiometricProofToken(proof, uid, 'manage')) {
+          res.status(403).json({
+            code: 'BIOMETRIC_REQUIRED',
+            error: 'Verify your security lock / 2FA before deleting your account.',
+          });
+          return;
+        }
+      }
+      const result = deleteAndAnonymizeUserAccount(uid);
+      for (const fname of result.privateMediaFilenames) {
+        const p = path.resolve(privateUploadsDir, path.basename(fname));
+        if (p.startsWith(privateUploadsDir + path.sep) && fs.existsSync(p)) {
+          try {
+            fs.unlinkSync(p);
+          } catch {
+            // ignore unlink race
+          }
+        }
+      }
+      res.json({ deleted: result.deleted, anonymizedHandle: result.anonymizedHandle });
     }
   );
 
@@ -3825,7 +5668,12 @@ async function startServer() {
           credentialId: undefined,
           credentialLabel: undefined,
           rpId: undefined,
+          publicKeySpki: undefined,
+          publicKeyAlg: undefined,
           pinHash: undefined,
+          totpEnabled: false,
+          totpSecretEnc: undefined,
+          totpRecoveryHashesJson: undefined,
         });
         res.json({ status });
         return;
@@ -4139,7 +5987,12 @@ async function startServer() {
         channelDetails = { paypalEmail: normalizedDestination };
       } else {
         const digitsOrAcct = rawDest.replace(/\s+/g, '');
-        if (digitsOrAcct.length < 6 || !String(bankCode || '').trim() || !String(accountName || '').trim()) {
+        if (
+          digitsOrAcct.length < 6 ||
+          digitsOrAcct.length > 32 ||
+          !String(bankCode || '').trim() ||
+          String(accountName || '').trim().length < 3
+        ) {
           res.status(400).json({
             error: 'Select a Kenyan bank and enter your bank account number and account holder name.',
           });
@@ -4166,8 +6019,9 @@ async function startServer() {
         channel,
         destination: normalizedDestination,
         channelDetails,
-        clientRequestId,
-        ageVerifiedConfirmed: ageVerified ?? true,
+        clientRequestId:
+          typeof clientRequestId === 'string' ? clientRequestId.trim().slice(0, 120) : undefined,
+        ageVerifiedConfirmed: ageVerified === true,
         providerMode:
           channel === 'paypal'
             ? isPayPalPayoutsEnabled()
@@ -4205,14 +6059,14 @@ async function startServer() {
           if (dispatch.ok && dispatch.nextStatus) {
             const moved = transitionWithdrawalStatus({
               idOrRef: finalReceipt.reference,
-              nextStatus: dispatch.nextStatus,
+              nextStatus: 'processing',
               actorUid: 'paystack_auto_dispatch',
               actorRole: 'system',
               providerMode: 'paystack_transfer',
               providerReference: dispatch.providerReference,
               providerStatus: dispatch.providerStatus,
-              verifiedProviderConfirmation: dispatch.nextStatus === 'completed',
-              note: `Auto-dispatched via Paystack Transfers (${dispatch.providerReference})`,
+              verifiedProviderConfirmation: false,
+              note: `Auto-dispatched via Paystack Transfers (${dispatch.providerReference}); awaiting verified settlement confirmation`,
             });
             if (moved.ok && moved.receipt) {
               finalReceipt = moved.receipt;
@@ -4572,16 +6426,36 @@ async function startServer() {
       serverTime: record.createdAt,
     });
     for (const [client, meta] of wsChatMeta.entries()) {
-      if (client.readyState !== WebSocket.OPEN) continue;
+      if (client.readyState !== WebSocket.OPEN || !meta.uid) continue;
       const authorizedForThread = isGroupThread
-        ? meta.threads.has(record.threadId) || Boolean(meta.uid || meta.handle)
+        ? record.threadId === 'grp-builders' || meta.threads.has(record.threadId)
         : Boolean(
-            (meta.uid && meta.uid === record.senderUid) ||
-              (meta.handle && (meta.handle === senderNorm || meta.handle === recipientNorm))
+            meta.uid === record.senderUid ||
+              (record.recipientUid && meta.uid === record.recipientUid) ||
+              (!record.recipientUid &&
+                meta.handle &&
+                (meta.handle === senderNorm || meta.handle === recipientNorm))
           );
       if (authorizedForThread) {
         client.send(eventRaw);
       }
+    }
+  };
+
+  dispatchMessageStatusWs = (updates: DirectMessageStatusUpdate[]) => {
+    if (!updates || updates.length === 0) return;
+    for (const [client, meta] of wsChatMeta.entries()) {
+      if (client.readyState !== WebSocket.OPEN || !meta.uid) continue;
+      const relevant = updates.filter(
+        (u) => meta.uid === u.senderUid || (u.recipientUid && meta.uid === u.recipientUid)
+      );
+      if (relevant.length === 0) continue;
+      client.send(
+        JSON.stringify({
+          type: 'chat:status',
+          payload: { updates: relevant },
+        })
+      );
     }
   };
 
@@ -4650,9 +6524,6 @@ async function startServer() {
 
         if (msg.type === 'chat:register' && msg.payload) {
           const meta = wsChatMeta.get(ws) ?? { threads: new Set<string>() };
-          if (typeof msg.payload.handle === 'string' && msg.payload.handle.trim()) {
-            meta.handle = msg.payload.handle.trim().toLowerCase().slice(0, 60);
-          }
           if (Array.isArray(msg.payload.threadIds)) {
             for (const tid of msg.payload.threadIds.slice(0, 100)) {
               if (typeof tid === 'string' && tid.trim()) {
@@ -4668,10 +6539,22 @@ async function startServer() {
                 const cur = wsChatMeta.get(ws);
                 if (cur) {
                   cur.uid = decoded.uid;
+                  const acct = getUserAccountByUid(decoded.uid);
+                  const authHandle = acct?.handle?.trim().toLowerCase()
+                    || (decoded.email ? `@${decoded.email.split('@')[0].toLowerCase()}` : undefined);
+                  if (authHandle) cur.handle = authHandle;
+                  if (ws.readyState === WebSocket.OPEN) {
+                    ws.send(JSON.stringify({ type: 'chat:registered', ok: true, uid: decoded.uid, handle: authHandle }));
+                  }
                 }
               })
               .catch(() => {
-                // Keep thread subscription without uid verification
+                // Reject spoofed handles when Firebase token verification fails
+                const cur = wsChatMeta.get(ws);
+                if (cur) {
+                  cur.uid = undefined;
+                  cur.handle = undefined;
+                }
               });
           }
           return;
@@ -5127,6 +7010,11 @@ async function startServer() {
 
         // Host Moderation (Mute / Unmute / Kick Viewer)
         if (msg.type === 'live:moderate' && msg.payload) {
+          const hostPeerId = roomHostPeer.get(targetRoom);
+          const callerMeta = wsChatMeta.get(ws);
+          if (hostPeerId && hostPeerId !== peerId && !callerMeta?.uid) {
+            return;
+          }
           const action = String(msg.payload.action || '');
           const targetHandle = String(msg.payload.targetHandle || '').toLowerCase();
           if (!targetHandle) return;
@@ -5161,7 +7049,11 @@ async function startServer() {
         }
 
         if (msg.type === 'live:end') {
-          if (roomHostPeer.get(targetRoom) === peerId) {
+          const hostPeerId = roomHostPeer.get(targetRoom);
+          if (hostPeerId && hostPeerId !== peerId) {
+            return;
+          }
+          if (hostPeerId === peerId) {
             roomHostPeer.delete(targetRoom);
           }
           const activeRoom = gameRooms.get(targetRoom);
@@ -5210,35 +7102,46 @@ async function startServer() {
           }
 
           const text = String(msg.payload?.text || '');
-          const safety = checkSafetyFilter(text);
-          if (!safety.allowed) {
-            addModerationReport({
-              id: `auto_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-              reporterUid: 'system_auto_filter',
-              reporterHandle: '@vybe_safety_bot',
-              targetType: 'comment',
-              targetId: senderHandle || targetRoom,
-              reason: `Auto-flagged message: "${text.slice(0, 90)}"`,
-              status: 'open',
-              source: 'auto_filter',
-              createdAt: new Date().toISOString(),
-            });
-            ws.send(
-              JSON.stringify({
-                type: 'live:system',
-                roomId: targetRoom,
-                payload: { message: safety.reason || 'Message blocked by safety filter.' },
-              })
-            );
-            return;
+          const isE2eeWsMsg =
+            msg.type === 'chat:message' &&
+            msg.payload?.e2eeVersion === 'vybe-e2ee-v1' &&
+            text.startsWith('vybe:e2ee:');
+          if (!isE2eeWsMsg) {
+            const safety = checkSafetyFilter(text);
+            if (!safety.allowed) {
+              addModerationReport({
+                id: `auto_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                reporterUid: 'system_auto_filter',
+                reporterHandle: '@vybe_safety_bot',
+                targetType: 'comment',
+                targetId: senderHandle || targetRoom,
+                reason: `Auto-flagged message: "${text.slice(0, 90)}"`,
+                status: 'open',
+                source: 'auto_filter',
+                createdAt: new Date().toISOString(),
+              });
+              ws.send(
+                JSON.stringify({
+                  type: 'live:system',
+                  roomId: targetRoom,
+                  payload: { message: safety.reason || 'Message blocked by safety filter.' },
+                })
+              );
+              return;
+            }
           }
 
           if (msg.type === 'chat:message') {
+            const callerMeta = wsChatMeta.get(ws);
+            if (!callerMeta?.uid) {
+              return;
+            }
             const payload = msg.payload ?? {};
             const threadId = targetRoom;
-            const senderHandle = String(payload.senderHandle || payload.sender || '@member').trim().slice(0, 60);
+            const resolvedSenderHandle =
+              callerMeta.handle || String(payload.senderHandle || payload.sender || '@member').trim().slice(0, 60);
             const recipientHandle = String(payload.recipientHandle || '').trim().slice(0, 60);
-            const senderNorm = senderHandle.toLowerCase();
+            const senderNorm = resolvedSenderHandle.toLowerCase();
             const recipientNorm = recipientHandle.toLowerCase();
             const isGroupThread = threadId.startsWith('grp-');
             const eventRaw = JSON.stringify({
@@ -5247,17 +7150,19 @@ async function startServer() {
               payload: {
                 ...payload,
                 threadId,
-                senderHandle,
+                senderHandle: resolvedSenderHandle,
                 recipientHandle,
               },
               serverTime: new Date().toISOString(),
             });
             for (const [client, meta] of wsChatMeta.entries()) {
-              if (client.readyState !== WebSocket.OPEN) continue;
-              const match =
-                meta.threads.has(threadId) ||
-                (meta.handle && (meta.handle === senderNorm || meta.handle === recipientNorm)) ||
-                isGroupThread;
+              if (client.readyState !== WebSocket.OPEN || !meta.uid) continue;
+              const match = isGroupThread
+                ? threadId === 'grp-builders' || meta.threads.has(threadId)
+                : Boolean(
+                    meta.uid === callerMeta.uid ||
+                      (meta.handle && (meta.handle === senderNorm || meta.handle === recipientNorm))
+                  );
               if (match) {
                 client.send(eventRaw);
               }
@@ -5615,10 +7520,7 @@ async function startServer() {
     '/api/admin/premium/config',
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
-      if (!isVerifiedAdmin(req.authUser)) {
-        res.status(403).json({ error: 'Admin privileges required.' });
-        return;
-      }
+      if (!requireAdminStepUp(req, res)) return;
       const actorUid = req.authUser?.uid || ADMIN_EMAIL;
       const updated = updatePremiumPlanConfig((req.body || {}) as Record<string, unknown>, actorUid);
       res.json({
@@ -5633,10 +7535,7 @@ async function startServer() {
     '/api/admin/premium/refund',
     requireFirebaseAuth,
     (req: AuthenticatedRequest, res: Response) => {
-      if (!isVerifiedAdmin(req.authUser)) {
-        res.status(403).json({ error: 'Admin privileges required.' });
-        return;
-      }
+      if (!requireAdminStepUp(req, res)) return;
       const reference = String(req.body?.reference || '').trim();
       const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : undefined;
       if (!reference) {

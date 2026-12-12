@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
+import { X } from 'lucide-react';
 import { GiftAnimationLevel, GiftAnimationType, GiftRarity } from '../types/vybe';
 import { buildGift3DStage } from './Gift3DSceneBuilder';
 
@@ -24,6 +25,7 @@ export interface GiftCelebrationState {
 interface GiftCelebrationOverlayProps {
   celebration: GiftCelebrationState | null;
   queueCount?: number;
+  onDismiss?: () => void;
 }
 
 function detectSoftwareWebGL(): boolean {
@@ -44,6 +46,7 @@ function detectSoftwareWebGL(): boolean {
 export function GiftCelebrationOverlay({
   celebration,
   queueCount = 0,
+  onDismiss,
 }: GiftCelebrationOverlayProps) {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const [webglFailed, setWebglFailed] = useState(false);
@@ -59,7 +62,7 @@ export function GiftCelebrationOverlay({
     setWebglFailed(false);
 
     const isSoftwareGl = detectSoftwareWebGL();
-    const durationMs = celebration.durationMs ?? 3600;
+    const durationMs = celebration.durationMs ?? 3000;
 
     let renderer: THREE.WebGLRenderer | null = null;
     let scene: THREE.Scene | null = null;
@@ -114,12 +117,16 @@ export function GiftCelebrationOverlay({
       container.innerHTML = '';
       container.appendChild(renderer.domElement);
 
-      const pmremGenerator = new THREE.PMREMGenerator(renderer);
-      const roomEnv = new RoomEnvironment();
-      envRT = pmremGenerator.fromScene(roomEnv, 0.04);
-      scene.environment = envRT.texture;
-      roomEnv.dispose();
-      pmremGenerator.dispose();
+      if (!isSoftwareGl) {
+        const pmremGenerator = new THREE.PMREMGenerator(renderer);
+        const roomEnv = new RoomEnvironment();
+        envRT = pmremGenerator.fromScene(roomEnv, 0.04);
+        scene.environment = envRT.texture;
+        roomEnv.dispose();
+        pmremGenerator.dispose();
+      } else {
+        scene.add(new THREE.HemisphereLight(0xffffff, 0x222244, 1.35));
+      }
 
       const stage = buildGift3DStage(
         scene,
@@ -274,15 +281,26 @@ export function GiftCelebrationOverlay({
         </div>
       )}
 
-      {/* Clean Broadcast Banner Beneath the 3D Animal Gift */}
-      <div className="absolute bottom-24 sm:bottom-16 left-1/2 -translate-x-1/2 w-[90vw] max-w-md pointer-events-none select-none">
-        <div className="mx-auto w-fit max-w-full rounded-2xl bg-black/78 border border-white/15 px-5 py-3 text-center shadow-2xl">
+      {/* Clean Dismissible Broadcast Banner Beneath the 3D Gift */}
+      <div className="absolute bottom-20 sm:bottom-14 left-1/2 -translate-x-1/2 w-[88vw] max-w-sm pointer-events-auto select-none z-20">
+        <div className="relative mx-auto w-full rounded-2xl bg-black/82 backdrop-blur-md border border-white/15 px-4 py-3 pr-10 text-center shadow-2xl">
+          {onDismiss && (
+            <button
+              type="button"
+              onClick={onDismiss}
+              aria-label="Close gift animation"
+              title="Close gift animation"
+              className="absolute top-2.5 right-2.5 w-7 h-7 rounded-full bg-white/10 hover:bg-white/20 text-zinc-200 hover:text-white flex items-center justify-center transition cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
           <div className="flex items-center justify-center gap-2 text-[11px] font-semibold text-amber-300">
             <span>{celebration.category}</span>
             {celebration.animationLevel ? (
               <>
                 <span aria-hidden="true">·</span>
-                <span>3D Tier L{celebration.animationLevel}</span>
+                <span>{celebration.rarity} · L{celebration.animationLevel}</span>
               </>
             ) : null}
             {queueCount > 0 ? (
@@ -292,7 +310,7 @@ export function GiftCelebrationOverlay({
               </>
             ) : null}
           </div>
-          <div className="font-display font-extrabold text-xl sm:text-2xl tracking-tight text-white mt-0.5">
+          <div className="font-display font-extrabold text-lg sm:text-xl tracking-tight text-white mt-0.5">
             {celebration.title}
             {celebration.quantity && celebration.quantity > 1
               ? ` ×${celebration.quantity}`

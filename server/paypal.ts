@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import type { DecodedIdToken } from 'firebase-admin/auth';
-import { COIN_PACKAGES } from '../src/data/giftCatalogue';
+import { COIN_PACKAGES, roundCurrency2, usdToVc } from '../src/data/giftCatalogue';
 import { getSafeAppOrigin, isPaystackAnyKeyValue } from './paystack';
 import {
   appendWebhookLog,
@@ -12,6 +12,7 @@ import {
   getPaymentTransactionByReference,
   getPayoutReceiptByRefOrId,
   getPremiumPlanConfig,
+  getUserAccountByUid,
   getUserPremiumState,
   listCoinPackages,
   markPaymentTransactionStatus,
@@ -345,12 +346,19 @@ export async function createPayPalCheckoutOrder(
   }
 
   const { packageId, kind, customAmountUsd, customAmountKes } = params.body;
-  const kesPerUsd = Math.max(1, getEconomyConfig().kesPerUsd || 130);
+  const econCfg = getEconomyConfig();
+  const kesPerUsd = Math.max(1, econCfg.kesPerUsd || 130);
+  const minDepositUsd = Math.max(1, Number(econCfg.minDepositUsd ?? 1));
+  const standardMaxUsd = Math.max(minDepositUsd, Number(econCfg.standardMaxDepositUsd ?? 500));
+  const highValueThresholdUsd = Math.max(1, Number(econCfg.highValueDepositReviewUsd ?? 500));
+  const userAccount = getUserAccountByUid(uid);
+  const effectiveMaxUsd = Math.max(standardMaxUsd, Number(userAccount?.vipDepositLimitUsd ?? 0));
 
   let amountKes = 0;
   let amountUsd = 0;
   let baseCoins = 0;
   let bonusCoins = 0;
+  let requiresReview = false;
   let resolvedPackageId = packageId;
   let description = 'VYBE CONNECT Purchase';
   let customPayload: Record<string, unknown> = { uid };
@@ -380,28 +388,40 @@ export async function createPayPalCheckoutOrder(
       priceKes: sub.priceKes,
     };
   } else if (packageId === 'custom') {
-    const parsedKes =
-      customAmountKes !== undefined
-        ? Math.round(Number(customAmountKes))
-        : Math.round(Number(customAmountUsd ?? 0) * kesPerUsd);
-    if (!Number.isFinite(parsedKes) || parsedKes < 100 || parsedKes > 500000) {
+    const rawUsd =
+      customAmountUsd !== undefined && customAmountUsd !== null && String(customAmountUsd).trim() !== ''
+        ? Number(customAmountUsd)
+        : Number(customAmountKes ?? 0) / kesPerUsd;
+    const parsedUsd = roundCurrency2(rawUsd);
+    if (!Number.isFinite(parsedUsd) || parsedUsd < minDepositUsd) {
       return {
         httpStatus: 400,
-        body: { error: 'Custom top-up amount must be between KES 100 and KES 500,000.' },
+        body: { error: `Minimum coin deposit is $${minDepositUsd.toFixed(2)} USD.` },
       };
     }
-    amountKes = parsedKes;
-    amountUsd = Math.max(0.5, Math.round((amountKes / kesPerUsd) * 100) / 100);
-    baseCoins = Math.max(1, Math.round(amountKes * 0.8));
+    if (parsedUsd > effectiveMaxUsd) {
+      return {
+        httpStatus: 400,
+        body: {
+          error: `Maximum coin deposit is $${effectiveMaxUsd.toFixed(2)} USD. Request a VIP Higher Limit to deposit more.`,
+          requiresVipLimit: true,
+        },
+      };
+    }
+    amountUsd = parsedUsd;
+    amountKes = Math.max(1, Math.round(amountUsd * kesPerUsd));
+    baseCoins = usdToVc(amountUsd, econCfg);
     bonusCoins = 0;
+    requiresReview = amountUsd > highValueThresholdUsd;
     resolvedPackageId = 'custom';
-    description = `Custom Purchase: ${baseCoins.toLocaleString()} Coins (KES ${amountKes.toLocaleString()}) via PayPal`;
+    description = `Custom Deposit: ${baseCoins.toLocaleString()} VC ($${amountUsd.toFixed(2)} USD) via PayPal`;
     customPayload = {
       uid,
       kind: 'coin_package',
       pkg: 'custom',
       coinsVc: baseCoins,
       bonusVc: 0,
+      usd: amountUsd,
       kes: amountKes,
     };
   } else {
@@ -411,23 +431,35 @@ export async function createPayPalCheckoutOrder(
     if (!pkg) {
       return { httpStatus: 400, body: { error: 'Invalid Vybe Coins package.' } };
     }
-    amountKes = Math.max(1, Math.round(pkg.kes));
-    amountUsd =
-      pkg.usd > 0
-        ? Math.max(0.5, Math.round(pkg.usd * 100) / 100)
-        : Math.max(0.5, Math.round((amountKes / kesPerUsd) * 100) / 100);
+    amountUsd = roundCurrency2(pkg.usd > 0 ? pkg.usd : pkg.kes / kesPerUsd);
+    if (amountUsd < minDepositUsd) {
+      return {
+        httpStatus: 400,
+        body: { error: `Minimum coin deposit is $${minDepositUsd.toFixed(2)} USD.` },
+      };
+    }
+    if (amountUsd > effectiveMaxUsd) {
+      return {
+        httpStatus: 400,
+        body: {
+          error: `Maximum coin deposit is $${effectiveMaxUsd.toFixed(2)} USD. Request a VIP Higher Limit to deposit more.`,
+          requiresVipLimit: true,
+        },
+      };
+    }
+    amountKes = Math.max(1, Math.round(pkg.kes > 0 ? pkg.kes : amountUsd * kesPerUsd));
     baseCoins = pkg.vc;
-    bonusCoins = pkg.bonusVc ?? 0;
+    bonusCoins = Math.max(0, pkg.bonusVc ?? 0);
+    requiresReview = amountUsd > highValueThresholdUsd;
     resolvedPackageId = pkg.id;
-    description = `Purchased ${pkg.name} (${baseCoins.toLocaleString()} coins${
-      bonusCoins > 0 ? ` + ${bonusCoins.toLocaleString()} bonus` : ''
-    }) via PayPal`;
+    description = `Purchased ${pkg.name} (${baseCoins.toLocaleString()} VC · $${amountUsd.toFixed(2)} USD) via PayPal`;
     customPayload = {
       uid,
       kind: 'coin_package',
       pkg: pkg.id,
       coinsVc: baseCoins,
       bonusVc: bonusCoins,
+      usd: amountUsd,
       kes: amountKes,
     };
   }
@@ -582,6 +614,7 @@ export async function createPayPalCheckoutOrder(
       bonusCoins,
       amountKes,
       usdAmount: amountUsd,
+      requiresReview,
       description,
     });
 
@@ -600,6 +633,7 @@ export async function createPayPalCheckoutOrder(
         currency: PAYPAL_CURRENCY,
         coinsVc: baseCoins,
         bonusVc: bonusCoins,
+        requiresReview,
       },
     };
   } catch (err) {
@@ -872,7 +906,7 @@ export async function captureAndSettlePayPalOrder(
     : matchedPkg
     ? matchedPkg.vc
     : pkgId === 'custom'
-    ? Math.max(0, Math.round(amountKes * 0.8))
+    ? Math.max(0, usdToVc(usdAmount, getEconomyConfig()))
     : Math.max(0, Number(metadata.v ?? metadata.coinsVc ?? 0));
   const bonusVc = isSubscription
     ? 0
@@ -907,12 +941,16 @@ export async function captureAndSettlePayPalOrder(
     body: {
       verified: true,
       alreadyCredited: settled.duplicate,
+      pendingReview: Boolean((settled as { pendingReview?: boolean }).pendingReview),
+      requiresReview: Boolean(settled.transaction.requiresReview),
+      reviewStatus: settled.transaction.reviewStatus ?? 'none',
       paymentStatus: 'successful',
       reference: verifiedRef,
       orderId: String(captureData?.id || cleanOrderId),
       amountKes,
       usdAmount,
-      purchasedVc,
+      purchasedVc: (settled as { pendingReview?: boolean }).pendingReview ? 0 : purchasedVc,
+      pendingVc: (settled as { pendingReview?: boolean }).pendingReview ? purchasedVc : 0,
       bonusVc,
       currency: settledCurrency,
       wallet: settled.wallet,
@@ -1140,7 +1178,7 @@ export async function processPayPalWebhook(
           : matchedPkg
           ? matchedPkg.vc
           : pkgId === 'custom'
-          ? Math.max(0, Math.round(resolvedKes * 0.8))
+          ? Math.max(0, usdToVc(webhookAmountUsd, getEconomyConfig()))
           : Math.max(0, Number(metadata.v ?? 0));
         const bonusVc = isSubscription
           ? 0

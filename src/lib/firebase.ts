@@ -7,14 +7,18 @@ import {
   User,
 } from 'firebase/auth';
 import {
+  disableNetwork,
   doc,
+  enableNetwork,
   type Firestore,
   getDocFromServer,
   getFirestore,
   initializeFirestore,
+  setLogLevel,
 } from 'firebase/firestore';
 import { getStorage } from 'firebase/storage';
 import firebaseConfig from '../../firebase-applet-config.json';
+import { isFirestoreOfflineError } from './firestoreError';
 
 const app = initializeApp(firebaseConfig);
 const firestoreDatabaseId = (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId;
@@ -31,6 +35,8 @@ function createResilientFirestore(): Firestore {
 }
 
 export const db = createResilientFirestore();
+// Keep internal SDK stream retry warnings quiet so structured handleFirestoreError logs stay clear.
+setLogLevel('silent');
 export const auth = getAuth(app);
 export const storage = getStorage(app);
 
@@ -137,32 +143,97 @@ export async function connectGoogleWorkspace(): Promise<{
 }
 
 let firestoreReachable = true;
+let firestoreNetworkPaused = false;
+let connectionProbePromise: Promise<boolean> | null = null;
 
 export function isFirestoreReachable(): boolean {
   return firestoreReachable;
 }
 
-export async function testFirestoreConnection(): Promise<boolean> {
+async function pauseFirestoreNetwork(): Promise<void> {
+  firestoreReachable = false;
+  if (firestoreNetworkPaused) return;
+  firestoreNetworkPaused = true;
   try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
-    firestoreReachable = true;
-    return true;
-  } catch (error) {
-    const msg = error instanceof Error ? error.message.toLowerCase() : String(error ?? '').toLowerCase();
-    if (
-      msg.includes('client is offline') ||
-      msg.includes('could not reach cloud firestore backend') ||
-      msg.includes('unavailable')
-    ) {
-      firestoreReachable = false;
-      console.warn(
-        'Firestore client is temporarily offline; continuing with local state and backend API sync.'
-      );
-      return false;
-    }
-    firestoreReachable = true;
+    await disableNetwork(db);
+  } catch {
+    // Ignore disableNetwork race
+  }
+}
+
+async function resumeFirestoreNetwork(): Promise<void> {
+  if (!firestoreNetworkPaused) return;
+  firestoreNetworkPaused = false;
+  try {
+    await enableNetwork(db);
+  } catch {
+    // Ignore enableNetwork race
+  }
+}
+
+export async function ensureFirestoreAuthTokenReady(
+  targetUser: User | null = auth.currentUser
+): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    await pauseFirestoreNetwork();
+    return false;
+  }
+  try {
+    await auth.authStateReady();
+  } catch {
+    // Continue to active user check
+  }
+  const activeUser = targetUser ?? auth.currentUser;
+  if (!activeUser) {
     return true;
   }
+  try {
+    await activeUser.getIdToken();
+    return true;
+  } catch (error) {
+    if (isFirestoreOfflineError(error)) {
+      await pauseFirestoreNetwork();
+      return false;
+    }
+    return true;
+  }
+}
+
+export async function testFirestoreConnection(): Promise<boolean> {
+  if (connectionProbePromise) {
+    return connectionProbePromise;
+  }
+  connectionProbePromise = (async () => {
+    try {
+      const authReadyForNet = await ensureFirestoreAuthTokenReady();
+      if (!authReadyForNet) {
+        return false;
+      }
+      await resumeFirestoreNetwork();
+      await getDocFromServer(doc(db, 'test', 'connection'));
+      firestoreReachable = true;
+      return true;
+    } catch (error) {
+      if (isFirestoreOfflineError(error)) {
+        await pauseFirestoreNetwork();
+        return false;
+      }
+      firestoreReachable = true;
+      return true;
+    } finally {
+      connectionProbePromise = null;
+    }
+  })();
+  return connectionProbePromise;
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('offline', () => {
+    void pauseFirestoreNetwork();
+  });
+  window.addEventListener('online', () => {
+    void testFirestoreConnection();
+  });
 }
 
 void testFirestoreConnection();

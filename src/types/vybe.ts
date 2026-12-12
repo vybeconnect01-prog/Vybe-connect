@@ -29,7 +29,10 @@ export type ProfileTab = 'posted' | 'videos' | 'private' | 'reposts' | 'saved' |
 
 export interface VybeComment {
   id: string;
+  uid?: string;
   user: string;
+  verified?: boolean;
+  isOfficialAccount?: boolean;
   text: string;
   time: string;
 }
@@ -47,6 +50,7 @@ export interface VybePost {
   caption: string;
   sound: string;
   soundId?: string;
+  soundUrl?: string;
   soundStartSec?: number;
   soundEndSec?: number;
   videoVolume?: number;
@@ -56,6 +60,15 @@ export interface VybePost {
   mediaUrl?: string;
   posterUrl?: string;
   mediaType?: 'image' | 'video';
+  mediaId?: string;
+  storagePath?: string;
+  originalStoragePath?: string;
+  mimeType?: string;
+  videoCodec?: string;
+  audioCodec?: string;
+  durationSec?: number;
+  fileSizeBytes?: number;
+  videoStatus?: 'processing' | 'ready' | 'failed';
   visualTag: string;
   themeIndex: number;
   likes: number;
@@ -126,10 +139,12 @@ export interface VibeTheme {
 
 export type GiftRarity =
   | 'Starter'
+  | 'Silver'
+  | 'Gold'
   | 'Premium'
-  | 'VIP'
-  | 'Luxury'
-  | 'Ultra-Exclusive';
+  | 'Elite'
+  | 'Royal'
+  | 'Legendary';
 
 export type GiftAnimationType =
   | 'lightweight'
@@ -228,6 +243,7 @@ export interface CoinPackage {
 
 export interface EconomyConfig {
   kesPerUsd: number;
+  vcPerUsd?: number;
   coinToKesRate: number;
   creatorSharePercent: number;
   platformSharePercent: number;
@@ -245,6 +261,17 @@ export interface EconomyConfig {
   autoPayoutsEnabled?: boolean;
   requireAdminApprovalAboveKes?: number;
   requireKycForWithdrawal?: boolean;
+  // Discover & Voice/Video Call Monetization
+  voiceCallRateVcPerMin?: number;
+  discoverVideoRateVcPerMin?: number;
+  discoverFreeSeconds?: number;
+  standardVideoRateVcPerMin?: number;
+  premiumVideoRateVcPerMin?: number;
+  vipVideoRateVcPerMin?: number;
+  // USD Deposit Rules & VIP Limits
+  minDepositUsd?: number;
+  standardMaxDepositUsd?: number;
+  highValueDepositReviewUsd?: number;
 }
 
 export interface ReceivedGiftRecord {
@@ -260,7 +287,7 @@ export interface ReceivedGiftRecord {
   creatorShareKes: number;
   platformShareKes: number;
   fundingSource?: GiftFundingSource;
-  contextType: 'video' | 'live' | 'profile';
+  contextType: 'video' | 'live' | 'profile' | 'chat';
   createdAt: string;
 }
 
@@ -530,6 +557,7 @@ export interface SubscriptionPlan {
 }
 
 export interface CreatorSummary {
+  uid?: string;
   name: string;
   handle: string;
   diamonds: string;
@@ -537,6 +565,8 @@ export interface CreatorSummary {
   specialty: string;
   views: string;
   engagementRate: string;
+  verified?: boolean;
+  isOfficialAccount?: boolean;
 }
 
 export interface CreatorProfileData {
@@ -570,6 +600,7 @@ export interface TrendingHashtag {
 
 export interface MatchCandidate {
   id: string;
+  uid?: string;
   name: string;
   handle: string;
   initials: string;
@@ -579,6 +610,8 @@ export interface MatchCandidate {
   language: string;
   bio: string;
   interests: string[];
+  verified?: boolean;
+  isOfficialAccount?: boolean;
   status: 'none' | 'pending' | 'accepted' | 'blocked';
 }
 
@@ -605,13 +638,25 @@ export interface InboxNotification {
   unread: boolean;
 }
 
+export type DirectMessageDeliveryStatus = 'sent' | 'delivered' | 'read';
+
 export interface DirectMessageItem {
   id: string;
+  conversationId?: string;
+  senderUid?: string;
+  recipientUid?: string;
   sender: string;
+  senderVerified?: boolean;
   text: string;
   time: string;
+  createdAtIso?: string;
+  createdAtMs?: number;
   isMe: boolean;
   messageType?: 'text' | 'voice' | 'image' | 'video' | 'file';
+  deliveryStatus?: DirectMessageDeliveryStatus;
+  readStatus?: boolean;
+  deliveredAt?: string;
+  readAt?: string;
   mediaUrl?: string;
   mimeType?: string;
   fileName?: string;
@@ -620,35 +665,53 @@ export interface DirectMessageItem {
   clientRequestId?: string;
   uploadStatus?: 'uploading' | 'sent' | 'failed';
   uploadProgress?: number;
+  e2eeEncrypted?: boolean;
+  e2eeVersion?: string;
+  e2eeSenderPubJwk?: string;
+  e2eeIv?: string;
+  e2eeMac?: string;
+  e2eeDecryptFailed?: boolean;
 }
 
 export interface DirectMessageThread {
   id: string;
+  peerUid?: string;
   handle: string;
   name: string;
   initials: string;
   avatarUrl?: string;
+  verified?: boolean;
+  isOfficialAccount?: boolean;
   isGroup?: boolean;
   isOnline?: boolean;
   needsWave?: boolean;
   preview: string;
   time: string;
+  lastActivityMs?: number;
   unread: boolean;
   isRequest?: boolean;
+  e2eeActive?: boolean;
+  e2eeSafetyNumber?: string;
   messages: DirectMessageItem[];
 }
 
 export interface LiveChatMessage {
   id: string;
+  uid?: string;
   user: string;
+  verified?: boolean;
+  isOfficialAccount?: boolean;
   text: string;
   highlight?: boolean;
 }
 
 export interface ActiveLiveBroadcast {
   id: string;
+  hostUid?: string;
   hostHandle: string;
   hostInitials: string;
+  hostVerified?: boolean;
+  isOfficialAccount?: boolean;
   title: string;
   category: string;
   allowGifts: boolean;
@@ -799,6 +862,10 @@ export interface ServerPaymentTransactionRecord {
   paymentStatus: 'pending' | 'successful' | 'failed' | 'cancelled';
   verificationStatus: 'unverified' | 'verified' | 'failed' | 'cancelled';
   processed: boolean;
+  requiresReview?: boolean;
+  reviewStatus?: 'none' | 'pending_review' | 'approved' | 'rejected';
+  reviewedByUid?: string;
+  reviewedAt?: string;
   failureReason?: string;
   createdAt: string;
   updatedAt: string;
@@ -834,12 +901,15 @@ export interface EarningsSummary {
   pendingEarningsKes: number;
   withdrawnKes: number;
   giftIncomeKes: number;
+  paidCallIncomeKes?: number;
   totalEarningsUsd: number;
   availableEarningsUsd: number;
   pendingEarningsUsd: number;
   withdrawnUsd: number;
   giftIncomeUsd: number;
+  paidCallIncomeUsd?: number;
   giftsReceivedCount: number;
+  paidCallMinutes?: number;
   pendingWithdrawalsCount: number;
 }
 
@@ -926,7 +996,7 @@ export interface CreatorEarningsLedgerEntry {
   id: string;
   uid: string;
   handle: string;
-  sourceType: 'gift' | 'creator_reward' | 'shop_sale' | 'fan_subscription' | 'brand_deal';
+  sourceType: 'gift' | 'paid_call' | 'creator_reward' | 'shop_sale' | 'fan_subscription' | 'brand_deal';
   sourceRefId: string;
   giftId?: string;
   giftName?: string;
@@ -1131,6 +1201,8 @@ export interface AdminUserRecord {
   email: string;
   role: 'user' | 'creator' | 'admin';
   accountStatus: 'active' | 'suspended';
+  verified?: boolean;
+  isOfficialAccount?: boolean;
   ageVerified?: boolean;
   kycStatus?: 'unverified' | 'pending' | 'verified' | 'rejected';
   kycLegalName?: string;
@@ -1139,6 +1211,7 @@ export interface AdminUserRecord {
   purchasedCoins: number;
   bonusCoins: number;
   availableEarningsKes: number;
+  vipDepositLimitUsd?: number;
   suspiciousFlags?: string[];
   lastSeenAt?: string;
 }
@@ -1154,11 +1227,15 @@ export interface FriendUserSummary {
   handle: string;
   name: string;
   initials: string;
+  avatarUrl?: string;
   city?: string;
   bio?: string;
   interests?: string[];
   mutualCount?: number;
+  followersCount?: number;
   verified?: boolean;
+  isOfficialAccount?: boolean;
+  isFollowed?: boolean;
   relationStatus: FriendRelationStatus;
   requestId?: string;
   reasonTag?: string;
@@ -1172,9 +1249,12 @@ export interface FriendRequestRecord {
   handle: string;
   name: string;
   initials: string;
+  avatarUrl?: string;
   city?: string;
   bio?: string;
   mutualCount?: number;
+  verified?: boolean;
+  isOfficialAccount?: boolean;
   status: 'pending' | 'accepted' | 'declined';
   createdAt: string;
 }
@@ -1402,4 +1482,112 @@ export interface AdminDiscoveryAnalytics {
     }>;
   };
 }
+
+export type CallMode =
+  | 'discover_video'
+  | 'voice'
+  | 'video_standard'
+  | 'video_premium'
+  | 'video_vip';
+
+export type CallSessionStatus =
+  | 'ringing'
+  | 'active'
+  | 'ended'
+  | 'rejected'
+  | 'unanswered'
+  | 'failed';
+
+export interface CallSessionRecord {
+  id: string;
+  callerUid: string;
+  callerHandle: string;
+  recipientUid: string;
+  recipientHandle: string;
+  callType: CallMode;
+  rateVcPerMin: number;
+  freeTrialSec: number;
+  consentConfirmed: boolean;
+  status: CallSessionStatus;
+  startedAt: string;
+  connectedAt?: string;
+  lastBilledAt?: string;
+  endedAt?: string;
+  billedSeconds: number;
+  totalChargedVc: number;
+  creatorShareVc: number;
+  platformShareVc: number;
+  endReason?: string;
+}
+
+export interface WalletLedgerEntry {
+  id: string;
+  uid: string;
+  walletBucket: 'purchased_vc' | 'bonus_vc' | 'creator_earnings';
+  entryType: string;
+  deltaAmount: number;
+  balanceAfter: number;
+  usdEquivalent: number;
+  reference: string;
+  idempotencyKey: string;
+  createdAt: string;
+}
+
+export interface VipLimitRequestRecord {
+  id: string;
+  uid: string;
+  handle: string;
+  requestedMaxUsd: number;
+  reason: string;
+  status: 'pending' | 'approved' | 'rejected';
+  reviewedByUid?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AdminAuditLogRecord {
+  id: string;
+  actorUid: string;
+  actorHandle: string;
+  action: string;
+  targetType: string;
+  targetId: string;
+  details: Record<string, unknown>;
+  createdAt: string;
+}
+
+export type AdminFinancialRangePreset = 'today' | 'yesterday' | '7d' | '30d' | 'custom';
+
+export interface AdminFinancialReport {
+  range: AdminFinancialRangePreset;
+  fromIso: string;
+  toIso: string;
+  kpis: {
+    grossRevenueUsd: number;
+    grossRevenueKes: number;
+    platformShareUsd: number;
+    platformShareKes: number;
+    creatorShareUsd: number;
+    creatorShareKes: number;
+    creatorPayoutsUsd: number;
+    creatorPayoutsKes: number;
+    vcPurchasedTotal: number;
+    vcSpentTotal: number;
+    vcSpentGifts: number;
+    vcSpentCalls: number;
+    dailyActiveUsers: number;
+    dailyPayingUsers: number;
+    discoverConnectionsCount: number;
+    paidCallMinutes: number;
+    refundsAndChargebacksCount: number;
+    refundsAndChargebacksUsd: number;
+    suspiciousAlertsCount: number;
+    pendingHighValueDepositsCount: number;
+    pendingVipRequestsCount: number;
+  };
+  pendingDepositReviews: ServerPaymentTransactionRecord[];
+  vipLimitRequests: VipLimitRequestRecord[];
+  auditLogs: AdminAuditLogRecord[];
+}
+
 

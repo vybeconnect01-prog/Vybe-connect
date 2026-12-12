@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   Clock,
   ExternalLink,
+  EyeOff,
   Film,
   Flag,
   Gift,
@@ -15,11 +16,13 @@ import {
   MessageCircle,
   Play,
   Repeat2,
-  ShieldCheck,
+  ShieldBan,
   Sparkles,
   UserCheck,
   UserPlus,
 } from 'lucide-react';
+import { VerifiedBadge } from './VerifiedBadge';
+import { isOfficialVybeAccount } from '../utils/verification';
 import { VIBE_THEMES } from '../data/seedData';
 import { CreatorProfileData, VybePost } from '../types/vybe';
 import { formatNumber, getInitials } from '../utils/formatters';
@@ -58,9 +61,12 @@ interface CreatorProfileViewProps {
     handle: string;
     name: string;
     avatarUrl?: string;
+    verified?: boolean;
   }) => void;
   onSendGift?: (handle: string) => void;
   onReportCreator: (handle: string) => void;
+  onHideCreator?: (handle: string, name?: string) => void;
+  onBlockCreator?: (handle: string, name?: string) => void;
   onJumpToPost: (postId: string) => void;
 }
 
@@ -79,6 +85,8 @@ export function CreatorProfileView({
   onMessageCreator,
   onSendGift,
   onReportCreator,
+  onHideCreator,
+  onBlockCreator,
   onJumpToPost,
 }: CreatorProfileViewProps) {
   const [avatarFailed, setAvatarFailed] = useState(false);
@@ -192,22 +200,46 @@ export function CreatorProfileView({
             {creator.name}
           </span>
           {creator.verified && (
-            <ShieldCheck
-              className="w-4 h-4 text-vybeCyan shrink-0"
-              aria-label="Verified creator"
+            <VerifiedBadge
+              size="sm"
+              isOfficial={isOfficialVybeAccount({ uid: creator.uid })}
             />
           )}
         </div>
 
-        <button
-          type="button"
-          onClick={() => onReportCreator(creator.handle)}
-          aria-label={`Report ${creator.handle}`}
-          title="Report creator"
-          className="w-9 h-9 rounded-xl glass border border-white/10 hover:border-rose-400/50 flex items-center justify-center text-zinc-300 hover:text-rose-400 transition cursor-pointer shrink-0"
-        >
-          <Flag className="w-4 h-4" />
-        </button>
+        <div className="flex items-center gap-1.5 shrink-0">
+          {onHideCreator && (
+            <button
+              type="button"
+              onClick={() => onHideCreator(creator.handle, creator.name)}
+              aria-label={`Hide ${creator.handle}`}
+              title="Hide creator from feeds"
+              className="w-9 h-9 rounded-xl glass border border-white/10 hover:border-amber-400/50 flex items-center justify-center text-zinc-300 hover:text-amber-300 transition cursor-pointer shrink-0"
+            >
+              <EyeOff className="w-4 h-4" />
+            </button>
+          )}
+          {onBlockCreator && (
+            <button
+              type="button"
+              onClick={() => onBlockCreator(creator.handle, creator.name)}
+              aria-label={`Block ${creator.handle}`}
+              title="Block user"
+              className="w-9 h-9 rounded-xl glass border border-white/10 hover:border-rose-400/50 flex items-center justify-center text-zinc-300 hover:text-rose-400 transition cursor-pointer shrink-0"
+            >
+              <ShieldBan className="w-4 h-4" />
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => onReportCreator(creator.handle)}
+            aria-label={`Report ${creator.handle}`}
+            title="Report creator"
+            className="w-9 h-9 rounded-xl glass border border-white/10 hover:border-rose-400/50 flex items-center justify-center text-zinc-300 hover:text-rose-400 transition cursor-pointer shrink-0"
+          >
+            <Flag className="w-4 h-4" />
+          </button>
+        </div>
       </header>
 
       <div className="max-w-4xl mx-auto">
@@ -308,6 +340,7 @@ export function CreatorProfileView({
                     handle: creator.handle,
                     name: creator.name,
                     avatarUrl: creator.avatarUrl,
+                    verified: Boolean(creator.verified),
                   })
                 }
                 className="min-h-[38px] px-4 py-1.5 rounded-xl glass border border-white/12 hover:border-vybeCyan/50 text-xs font-bold text-zinc-100 hover:text-vybeCyan inline-flex items-center gap-1.5 cursor-pointer transition"
@@ -337,14 +370,17 @@ export function CreatorProfileView({
                   {creator.name}
                 </h1>
                 {creator.verified && (
-                  <ShieldCheck
-                    className="w-4.5 h-4.5 text-vybeCyan shrink-0"
-                    aria-label="Verified creator"
+                  <VerifiedBadge
+                    size="lg"
+                    isOfficial={isOfficialVybeAccount({ uid: creator.uid })}
                   />
                 )}
               </div>
-              <div className="text-xs font-bold text-vybeCyan mt-0.5">
-                {creator.handle}
+              <div className="inline-flex items-center gap-1 text-xs font-bold text-vybeCyan mt-0.5">
+                <span>{creator.handle}</span>
+                {creator.verified && isOfficialVybeAccount({ uid: creator.uid }) && (
+                  <VerifiedBadge size="xs" isOfficial />
+                )}
               </div>
             </div>
 

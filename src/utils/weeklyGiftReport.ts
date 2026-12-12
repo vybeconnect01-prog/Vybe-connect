@@ -26,7 +26,7 @@ export interface WeeklyGiftBreakdownItem {
   estimatedEarningsKes: number;
   estimatedEarningsUsd: number;
   shareOfWeeklyVcPct: number;
-  topContext: 'video' | 'live' | 'profile';
+  topContext: 'video' | 'live' | 'profile' | 'chat';
 }
 
 export interface WeeklyGiftReport {
@@ -118,14 +118,15 @@ export function buildWeeklyGiftReport(params: {
       paidVc: number;
       bonusVc: number;
       estimatedEarningsKes: number;
-      contextCounts: Record<'video' | 'live' | 'profile', number>;
+      contextCounts: Record<'video' | 'live' | 'profile' | 'chat', number>;
     }
   >();
 
-  const globalContextCounts: Record<'video' | 'live' | 'profile', number> = {
+  const globalContextCounts: Record<'video' | 'live' | 'profile' | 'chat', number> = {
     video: 0,
     live: 0,
     profile: 0,
+    chat: 0,
   };
 
   for (const rg of weeklyRecords) {
@@ -153,7 +154,7 @@ export function buildWeeklyGiftReport(params: {
     const existing = grouped.get(key) ?? {
       giftId: catalogMatch?.id || rg.giftId || key,
       giftName: catalogMatch?.name || rg.giftName || 'Virtual Gift',
-      category: catalogMatch?.category || 'Animal Kingdom',
+      category: catalogMatch?.category || 'Love & Romance',
       rarity: catalogMatch?.rarity || 'Starter',
       emoji: catalogMatch?.emoji || rg.emoji || '🎁',
       artworkUrl: catalogMatch?.artworkUrl,
@@ -164,7 +165,7 @@ export function buildWeeklyGiftReport(params: {
       paidVc: 0,
       bonusVc: 0,
       estimatedEarningsKes: 0,
-      contextCounts: { video: 0, live: 0, profile: 0 },
+      contextCounts: { video: 0, live: 0, profile: 0, chat: 0 },
     };
 
     existing.giftEventsCount += 1;
@@ -179,7 +180,10 @@ export function buildWeeklyGiftReport(params: {
       existing.estimatedEarningsKes + resolvedEarningsKes
     );
 
-    const ctx = rg.contextType === 'video' || rg.contextType === 'profile' ? rg.contextType : 'live';
+    const ctx =
+      rg.contextType === 'video' || rg.contextType === 'profile' || rg.contextType === 'chat'
+        ? rg.contextType
+        : 'live';
     existing.contextCounts[ctx] += vc || qty;
     globalContextCounts[ctx] += vc || qty;
 
@@ -221,7 +225,7 @@ export function buildWeeklyGiftReport(params: {
       const topContext = (
         Object.entries(entry.contextCounts).sort((a, b) => b[1] - a[1])[0]?.[0] ||
         'live'
-      ) as 'video' | 'live' | 'profile';
+      ) as 'video' | 'live' | 'profile' | 'chat';
       return {
         giftId: entry.giftId,
         giftName: entry.giftName,
@@ -258,6 +262,8 @@ export function buildWeeklyGiftReport(params: {
       ? 'Live Streams'
       : topCtxKey[0] === 'video'
       ? 'Video Feed'
+      : topCtxKey[0] === 'chat'
+      ? 'Direct Messages'
       : 'Creator Profile';
 
   const startDate = new Date(now.getTime() - (days - 1) * 86_400_000);

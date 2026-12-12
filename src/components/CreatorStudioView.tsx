@@ -17,6 +17,7 @@ import { CreatorInsightsView } from './CreatorInsightsView';
 import {
   KycSubmitPayload,
   WithdrawalSubmitPayload,
+  WithdrawalSubmitResult,
 } from './CreatorEarningsWithdrawalPanel';
 import { CreatorCentreView } from './EconomyAndCreatorViews';
 
@@ -46,7 +47,9 @@ interface CreatorStudioViewProps {
   onPurchaseShopItem?: (itemId: string) => Promise<boolean | void> | void;
   onSubscribeFanClub?: (creatorHandle: string) => Promise<boolean | void> | void;
   onSubmitBrandDeal?: (campaignId: string, postId: string) => Promise<boolean | void> | void;
-  onRequestWithdrawal: (payload: WithdrawalSubmitPayload) => Promise<boolean | void> | void;
+  onRequestWithdrawal: (
+    payload: WithdrawalSubmitPayload
+  ) => Promise<WithdrawalSubmitResult | boolean | void> | void;
   onSubmitKyc?: (payload: KycSubmitPayload) => Promise<{ ok: boolean; error?: string } | void>;
   onReconcileWithdrawal?: (reference: string) => Promise<void> | void;
   onOpenCreate: () => void;

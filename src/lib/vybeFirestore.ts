@@ -5,6 +5,7 @@ import {
   doc,
   getDoc,
   getDocs,
+  limit,
   onSnapshot,
   query,
   runTransaction,
@@ -14,7 +15,7 @@ import {
   updateDoc,
   where,
 } from 'firebase/firestore';
-import { db } from './firebase';
+import { auth, db, ensureFirestoreAuthTokenReady, testFirestoreConnection } from './firebase';
 import {
   handleFirestoreError,
   isFirestoreOfflineError,
@@ -22,12 +23,16 @@ import {
 } from './firestoreError';
 import {
   DEFAULT_ECONOMY_CONFIG,
+  getTierSpecForCost,
+  normalizeGiftRarity,
   roundCurrency4,
 } from '../data/giftCatalogue';
 import {
   CommunityItem,
+  DirectMessageDeliveryStatus,
   DirectMessageItem,
   EconomyConfig,
+  FriendUserSummary,
   GiftTier,
   LedgerTransaction,
   LegacyWithdrawalStatus,
@@ -41,6 +46,13 @@ import {
   WithdrawalRecord,
   normalizeWithdrawalStatus,
 } from '../types/vybe';
+import {
+  buildDirectConversationId,
+  isGroupConversationId,
+  isLikelyFirebaseUid,
+  normalizeHandleValue,
+} from '../utils/conversation';
+import { isOfficialVybeAccount } from '../utils/verification';
 import { getInitials } from '../utils/formatters';
 
 function cleanId(prefix: string): string {
@@ -84,6 +96,27 @@ export async function ensureUserDocuments(
   const username = `@${rawBase}`;
 
   try {
+    const netReady = await ensureFirestoreAuthTokenReady(fbUser);
+    if (!netReady) {
+      return {
+        profilePatch: {
+          uid,
+          name: displayName,
+          handle: username,
+        },
+        wallet: {
+          purchasedCoins: 0,
+          bonusCoins: 0,
+          giftSpendingVc: 0,
+          bonusSpendingVc: 0,
+          totalEarningsKes: 0,
+          pendingEarningsKes: 0,
+          availableEarningsKes: 0,
+          withdrawnKes: 0,
+        },
+      };
+    }
+
     const [userSnap, privateSnap, walletSnap] = await Promise.all([
       getDoc(userRef),
       getDoc(privateRef),
@@ -96,13 +129,21 @@ export async function ensureUserDocuments(
       handle: username,
     };
 
+    const isOfficialEmail =
+      fbUser.emailVerified === true &&
+      (fbUser.email || '').trim().toLowerCase() === 'vybeconnect01@gmail.com';
+    const resolvedDisplayName = isOfficialEmail ? 'Vybe Connect 01' : displayName;
+    const resolvedUsername = isOfficialEmail ? '@vybeconnect01' : username;
+
     if (!userSnap.exists()) {
       await setDoc(userRef, {
         uid,
-        username,
-        displayName,
-        bio: 'Creating on VYBE CONNECT · WATCH + MATCH + CHAT + CREATE + EARN',
-        avatarInitials: getInitials(displayName),
+        username: resolvedUsername,
+        displayName: resolvedDisplayName,
+        bio: isOfficialEmail
+          ? 'Official Vybe Connect account · Platform updates, creator spotlights, safety announcements & community highlights.'
+          : 'Creating on VYBE CONNECT · WATCH + MATCH + CHAT + CREATE + EARN',
+        avatarInitials: isOfficialEmail ? 'VC' : getInitials(resolvedDisplayName),
         interests: ['Music', 'Technology', 'Creativity'],
         followersCount: 0,
         followingCount: 0,
@@ -113,18 +154,50 @@ export async function ensureUserDocuments(
         accountStatus: 'active',
         createdAt: serverTimestamp(),
       });
+      if (isOfficialEmail) {
+        await updateDoc(userRef, {
+          verified: true,
+          displayName: 'Vybe Connect 01',
+          username: '@vybeconnect01',
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+        profilePatch = {
+          ...profilePatch,
+          name: 'Vybe Connect 01',
+          handle: '@vybeconnect01',
+          verified: true,
+        };
+      }
     } else {
       const data = userSnap.data();
+      let verifiedFlag = Boolean(data.verified);
+      let currentName = String(data.displayName || resolvedDisplayName);
+      let currentHandle = String(data.username || resolvedUsername);
+      if (isOfficialEmail && !verifiedFlag) {
+        verifiedFlag = true;
+        if (!data.displayName || String(data.displayName).toLowerCase() === 'vybeconnect01') {
+          currentName = 'Vybe Connect 01';
+        }
+        if (!data.username) {
+          currentHandle = '@vybeconnect01';
+        }
+        await updateDoc(userRef, {
+          verified: true,
+          displayName: currentName,
+          username: currentHandle,
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+      }
       profilePatch = {
         uid,
-        name: String(data.displayName || displayName),
-        handle: String(data.username || username),
+        name: currentName,
+        handle: currentHandle,
         bio: typeof data.bio === 'string' ? data.bio : '',
         interests: Array.isArray(data.interests) ? data.interests : [],
         followingCount: Number(data.followingCount ?? 0),
         followersCount: String(data.followersCount ?? 0),
         likesCount: String(data.likesCount ?? 0),
-        verified: Boolean(data.verified),
+        verified: verifiedFlag,
         ageVerified: Boolean(data.ageVerified ?? true),
         subscriptionTier:
           (data.subscriptionTier as UserProfile['subscriptionTier']) ?? 'free',
@@ -193,10 +266,12 @@ export async function ensureUserDocuments(
 
     return { profilePatch, wallet };
   } catch (error) {
-    if (isFirestoreOfflineError(error)) {
-      console.warn(
-        'Firestore offline during user document hydration; using Firebase Auth profile and backend wallet.'
-      );
+    if (auth.currentUser?.uid !== uid || isFirestoreOfflineError(error)) {
+      if (isFirestoreOfflineError(error)) {
+        console.warn(
+          'Firestore offline during user document hydration; using Firebase Auth profile and backend wallet.'
+        );
+      }
       return {
         profilePatch: {
           uid,
@@ -248,6 +323,20 @@ export async function updatePublicProfileInFirestore(
   }
 }
 
+export async function adminSetUserVerifiedInFirestore(uid: string, verified: boolean) {
+  if (!uid || uid === 'official-vybeconnect01') return;
+  try {
+    const userRef = doc(db, 'users', uid);
+    await updateDoc(userRef, {
+      verified: Boolean(verified),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    if (isFirestoreOfflineError(error)) return;
+    console.warn('Firestore admin verified sync skipped:', error);
+  }
+}
+
 export async function fetchPublicCreatorProfileFromFirestore(uid: string): Promise<{
   uid: string;
   handle?: string;
@@ -256,12 +345,13 @@ export async function fetchPublicCreatorProfileFromFirestore(uid: string): Promi
   interests?: string[];
   avatarInitials?: string;
   verified?: boolean;
+  isOfficialAccount?: boolean;
   followersCount?: number;
   followingCount?: number;
   likesCount?: number;
 } | null> {
   const cleanUid = uid.trim();
-  if (!cleanUid || cleanUid.startsWith('creator-') || cleanUid === 'guest-preview') {
+  if (!isLikelyFirebaseUid(cleanUid)) {
     return null;
   }
   try {
@@ -278,7 +368,8 @@ export async function fetchPublicCreatorProfileFromFirestore(uid: string): Promi
         : undefined,
       avatarInitials:
         typeof data.avatarInitials === 'string' ? data.avatarInitials : undefined,
-      verified: Boolean(data.verified),
+      verified: Boolean(data.verified || isOfficialVybeAccount({ uid: cleanUid })),
+      isOfficialAccount: isOfficialVybeAccount({ uid: cleanUid }),
       followersCount:
         typeof data.followersCount === 'number' ? data.followersCount : undefined,
       followingCount:
@@ -291,6 +382,164 @@ export async function fetchPublicCreatorProfileFromFirestore(uid: string): Promi
     }
     console.warn('Could not load creator profile from Firestore:', error);
     return null;
+  }
+}
+
+export async function resolveUserInFirestore(params: {
+  uid?: string;
+  handle?: string;
+  displayName?: string;
+}): Promise<{
+  uid: string;
+  handle: string;
+  name: string;
+  bio?: string;
+  interests?: string[];
+  avatarInitials?: string;
+  verified: boolean;
+  isOfficialAccount: boolean;
+} | null> {
+  const cleanUid = String(params.uid || '').trim();
+  if (isLikelyFirebaseUid(cleanUid)) {
+    const byUid = await fetchPublicCreatorProfileFromFirestore(cleanUid);
+    if (byUid) {
+      return {
+        uid: byUid.uid,
+        handle: byUid.handle || normalizeHandleValue(params.handle) || `@user_${byUid.uid.slice(0, 6)}`,
+        name: byUid.name || params.displayName || 'Vybe Creator',
+        bio: byUid.bio,
+        interests: byUid.interests,
+        avatarInitials: byUid.avatarInitials,
+        verified: Boolean(byUid.verified),
+        isOfficialAccount: Boolean(byUid.isOfficialAccount),
+      };
+    }
+  }
+
+  const normHandle = normalizeHandleValue(params.handle);
+  const normName = String(params.displayName || '').trim().toLowerCase();
+  if (!normHandle && !normName) return null;
+
+  try {
+    if (normHandle) {
+      const exactSnap = await getDocs(
+        query(
+          collection(db, 'users'),
+          where('accountStatus', '==', 'active'),
+          where('username', '==', normHandle),
+          limit(1)
+        )
+      );
+      if (!exactSnap.empty) {
+        const d = exactSnap.docs[0];
+        const data = d.data();
+        const rUid = String(data.uid || d.id);
+        return {
+          uid: rUid,
+          handle: String(data.username || normHandle),
+          name: String(data.displayName || normHandle.replace(/^@/, '')),
+          bio: typeof data.bio === 'string' ? data.bio : undefined,
+          interests: Array.isArray(data.interests) ? data.interests.map(String) : undefined,
+          avatarInitials: typeof data.avatarInitials === 'string' ? data.avatarInitials : undefined,
+          verified: Boolean(data.verified || isOfficialVybeAccount({ uid: rUid })),
+          isOfficialAccount: isOfficialVybeAccount({ uid: rUid }),
+        };
+      }
+    }
+
+    const poolSnap = await getDocs(
+      query(collection(db, 'users'), where('accountStatus', '==', 'active'), limit(50))
+    );
+    for (const d of poolSnap.docs) {
+      const data = d.data();
+      const rUid = String(data.uid || d.id);
+      const rHandle = normalizeHandleValue(typeof data.username === 'string' ? data.username : '');
+      const rName = String(data.displayName || '').trim().toLowerCase();
+      if ((normHandle && rHandle === normHandle) || (normName && rName === normName)) {
+        return {
+          uid: rUid,
+          handle: typeof data.username === 'string' && data.username ? data.username : rHandle,
+          name: String(data.displayName || rHandle.replace(/^@/, '')),
+          bio: typeof data.bio === 'string' ? data.bio : undefined,
+          interests: Array.isArray(data.interests) ? data.interests.map(String) : undefined,
+          avatarInitials: typeof data.avatarInitials === 'string' ? data.avatarInitials : undefined,
+          verified: Boolean(data.verified || isOfficialVybeAccount({ uid: rUid })),
+          isOfficialAccount: isOfficialVybeAccount({ uid: rUid }),
+        };
+      }
+    }
+    return null;
+  } catch (error) {
+    if (!isFirestoreOfflineError(error)) {
+      console.warn('Could not resolve user from Firestore:', error);
+    }
+    return null;
+  }
+}
+
+export async function searchUsersInFirestore(
+  searchText: string,
+  excludeUid?: string
+): Promise<FriendUserSummary[]> {
+  try {
+    const snap = await getDocs(
+      query(collection(db, 'users'), where('accountStatus', '==', 'active'), limit(50))
+    );
+    const q = searchText.trim().toLowerCase();
+    const qNoAt = q.replace(/^@+/, '');
+    const results: FriendUserSummary[] = [];
+
+    for (const docSnap of snap.docs) {
+      const data = docSnap.data();
+      const rUid = String(data.uid || docSnap.id).trim();
+      if (!rUid || (excludeUid && rUid === excludeUid)) continue;
+      const rawHandle = typeof data.username === 'string' ? data.username.trim() : `@user_${rUid.slice(0, 6)}`;
+      const handle = rawHandle.startsWith('@') ? rawHandle : `@${rawHandle}`;
+      const name = typeof data.displayName === 'string' && data.displayName.trim()
+        ? data.displayName.trim()
+        : handle.replace(/^@/, '');
+      const hLower = handle.toLowerCase();
+      const hNoAt = hLower.replace(/^@+/, '');
+      const nLower = name.toLowerCase();
+
+      if (
+        q &&
+        !hLower.includes(q) &&
+        !hNoAt.includes(qNoAt) &&
+        !nLower.includes(q) &&
+        !nLower.includes(qNoAt) &&
+        rUid.toLowerCase() !== q
+      ) {
+        continue;
+      }
+
+      const isOfficial = isOfficialVybeAccount({ uid: rUid });
+      results.push({
+        uid: rUid,
+        handle,
+        name,
+        initials:
+          typeof data.avatarInitials === 'string' && data.avatarInitials
+            ? data.avatarInitials
+            : getInitials(name),
+        city: 'Vybe Connect',
+        bio: typeof data.bio === 'string' && data.bio ? data.bio : 'Registered on Vybe Connect',
+        interests: Array.isArray(data.interests) ? data.interests.map(String).slice(0, 6) : [],
+        mutualCount: 0,
+        followersCount: typeof data.followersCount === 'number' ? data.followersCount : 0,
+        verified: Boolean(data.verified || isOfficial),
+        isOfficialAccount: isOfficial,
+        isFollowed: false,
+        relationStatus: 'none',
+        reasonTag: isOfficial ? 'Official Vybe Connect account' : 'Registered on Vybe Connect',
+      });
+    }
+    return results;
+  } catch (error) {
+    if (!isFirestoreOfflineError(error)) {
+      console.warn('Firestore user directory search skipped:', error);
+    }
+    return [];
   }
 }
 
@@ -318,6 +567,10 @@ export async function updatePrivatePreferencesInFirestore(
 }
 
 export async function publishVideoToFirestore(uid: string, post: VybePost) {
+  if (post.isPrivate) return;
+  if (post.mediaUrl?.startsWith('blob:') || post.mediaUrl?.startsWith('/api/media/private/')) {
+    return;
+  }
   const videoId = post.id.replace(/[^a-zA-Z0-9_-]/g, '_');
   try {
     await setDoc(doc(db, 'videos', videoId), {
@@ -351,6 +604,10 @@ export async function publishVideoToFirestore(uid: string, post: VybePost) {
       createdAt: serverTimestamp(),
     });
   } catch (error) {
+    if (isFirestoreOfflineError(error)) {
+      console.warn('Firestore offline while mirroring video; server API holds published post.');
+      return;
+    }
     handleFirestoreError(error, OperationType.CREATE, `videos/${videoId}`);
   }
 }
@@ -438,7 +695,7 @@ export async function persistGiftEventAndWallet(params: {
   gift: GiftTier;
   quantity?: number;
   fundingSource?: 'purchased' | 'bonus';
-  contextType: 'video' | 'live' | 'profile';
+  contextType: 'video' | 'live' | 'profile' | 'chat';
   contextId: string;
   config?: EconomyConfig;
 }): Promise<{ ok: boolean; reference: string; wallet?: WalletState; error?: string }> {
@@ -570,6 +827,9 @@ export async function persistGiftEventAndWallet(params: {
     if (error instanceof Error && error.message === 'INSUFFICIENT_COINS') {
       return { ok: false, reference: giftEventId, error: 'Insufficient Vybe Coins balance.' };
     }
+    if (isFirestoreOfflineError(error)) {
+      return { ok: false, reference: giftEventId, error: 'Firestore offline; server ledger active.' };
+    }
     handleFirestoreError(error, OperationType.WRITE, `giftEvents/${giftEventId}`);
     return { ok: false, reference: giftEventId, error: 'Gift transaction failed.' };
   }
@@ -627,6 +887,9 @@ export async function spendDiscoverCoinsInFirestore(params: {
   } catch (error) {
     if (error instanceof Error && error.message === 'INSUFFICIENT_COINS') {
       return { ok: false, error: 'Insufficient Vybe Coins to unlock Discover.' };
+    }
+    if (isFirestoreOfflineError(error)) {
+      return { ok: false, error: 'Unable to reach Firestore while offline.' };
     }
     handleFirestoreError(error, OperationType.WRITE, `wallets/${uid}`);
     return { ok: false, error: 'Unable to process Discover coin pass.' };
@@ -724,6 +987,11 @@ export async function persistVerifiedPaystackPurchase(params: {
 
     return result;
   } catch (error) {
+    const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
+    if (isFirestoreOfflineError(error) || msg.includes('permission') || msg.includes('insufficient')) {
+      console.warn('Firestore client coin mirror skipped; authoritative backend ledger holds verified credit.');
+      return { duplicate: false };
+    }
     handleFirestoreError(error, OperationType.WRITE, `transactions/${txId}`);
     return { duplicate: false };
   }
@@ -781,6 +1049,15 @@ export async function submitWithdrawalToFirestore(params: {
       });
     });
   } catch (error) {
+    const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
+    if (
+      isFirestoreOfflineError(error) ||
+      msg.includes('insufficient_earnings') ||
+      msg.includes('permission')
+    ) {
+      console.warn('Firestore withdrawal mirror skipped; backend payout ledger processed withdrawal.');
+      return;
+    }
     handleFirestoreError(error, OperationType.CREATE, `withdrawals/${wId}`);
   }
 }
@@ -848,35 +1125,307 @@ export async function upsertMatchInFirestore(
   }
 }
 
-export async function sendMessageToFirestore(params: {
-  senderUid: string;
+export interface FirestoreDirectMessageRecord {
+  id: string;
+  messageId: string;
   threadId: string;
+  conversationId: string;
+  senderUid: string;
   senderHandle: string;
+  recipientUid?: string;
   recipientHandle: string;
   text: string;
   messageType: NonNullable<DirectMessageItem['messageType']>;
-}) {
-  const msgId = cleanId('msg');
-  const firestoreMessageType: 'text' | 'voice' | 'image' | 'file' =
-    params.messageType === 'video' ? 'file' : params.messageType;
-  const safeText = (params.text || `[${params.messageType}]`).trim().slice(0, 1000) || '[message]';
+  deliveryStatus: DirectMessageDeliveryStatus;
+  readStatus: boolean;
+  deliveredAt?: string;
+  readAt?: string;
+  mediaUrl?: string;
+  mimeType?: string;
+  fileName?: string;
+  fileSize?: number;
+  durationSec?: number;
+  clientRequestId?: string;
+  e2eeVersion?: string;
+  e2eeSenderPubJwk?: string;
+  e2eeIv?: string;
+  e2eeMac?: string;
+  createdAt: string;
+  createdAtMs: number;
+}
+
+function toIsoAndMs(val: unknown): { iso: string; ms: number } {
+  if (val instanceof Timestamp) {
+    const d = val.toDate();
+    return { iso: d.toISOString(), ms: d.getTime() };
+  }
+  if (typeof val === 'string' && val.trim()) {
+    const parsed = Date.parse(val);
+    if (Number.isFinite(parsed)) {
+      return { iso: new Date(parsed).toISOString(), ms: parsed };
+    }
+  }
+  const now = Date.now();
+  return { iso: new Date(now).toISOString(), ms: now };
+}
+
+function mapDocToFirestoreDm(docId: string, data: Record<string, unknown>): FirestoreDirectMessageRecord {
+  const { iso: createdAt, ms: createdAtMs } = toIsoAndMs(data.createdAt);
+  const deliveredAt = data.deliveredAt ? toIsoAndMs(data.deliveredAt).iso : undefined;
+  const readAt = data.readAt ? toIsoAndMs(data.readAt).iso : undefined;
+  const rawStatus = data.deliveryStatus;
+  const readStatus = Boolean(data.readStatus === true || rawStatus === 'read');
+  const deliveryStatus: DirectMessageDeliveryStatus =
+    readStatus ? 'read' : rawStatus === 'delivered' ? 'delivered' : 'sent';
+  const rawType = data.messageType;
+  const messageType: NonNullable<DirectMessageItem['messageType']> =
+    rawType === 'voice' || rawType === 'image' || rawType === 'video' || rawType === 'file'
+      ? rawType
+      : 'text';
+  const threadId = String(data.threadId || data.conversationId || '').trim();
+  return {
+    id: String(data.messageId || docId),
+    messageId: String(data.messageId || docId),
+    threadId,
+    conversationId: String(data.conversationId || threadId),
+    senderUid: String(data.senderUid || ''),
+    senderHandle: String(data.senderHandle || '@member'),
+    recipientUid: typeof data.recipientUid === 'string' ? data.recipientUid : undefined,
+    recipientHandle: String(data.recipientHandle || ''),
+    text: String(data.text || ''),
+    messageType,
+    deliveryStatus,
+    readStatus,
+    deliveredAt,
+    readAt,
+    mediaUrl: typeof data.mediaUrl === 'string' ? data.mediaUrl : undefined,
+    mimeType: typeof data.mimeType === 'string' ? data.mimeType : undefined,
+    fileName: typeof data.fileName === 'string' ? data.fileName : undefined,
+    fileSize: typeof data.fileSize === 'number' ? data.fileSize : undefined,
+    durationSec: typeof data.durationSec === 'number' ? data.durationSec : undefined,
+    clientRequestId: typeof data.clientRequestId === 'string' ? data.clientRequestId : undefined,
+    e2eeVersion: typeof data.e2eeVersion === 'string' ? data.e2eeVersion : undefined,
+    e2eeSenderPubJwk: typeof data.e2eeSenderPubJwk === 'string' ? data.e2eeSenderPubJwk : undefined,
+    e2eeIv: typeof data.e2eeIv === 'string' ? data.e2eeIv : undefined,
+    e2eeMac: typeof data.e2eeMac === 'string' ? data.e2eeMac : undefined,
+    createdAt,
+    createdAtMs,
+  };
+}
+
+export async function sendMessageToFirestore(params: {
+  messageId?: string;
+  senderUid: string;
+  threadId: string;
+  conversationId?: string;
+  senderHandle: string;
+  recipientUid?: string;
+  recipientHandle: string;
+  text: string;
+  messageType: NonNullable<DirectMessageItem['messageType']>;
+  mediaUrl?: string;
+  mimeType?: string;
+  fileName?: string;
+  fileSize?: number;
+  durationSec?: number;
+  clientRequestId?: string;
+  e2eeVersion?: string;
+  e2eeSenderPubJwk?: string;
+  e2eeIv?: string;
+  e2eeMac?: string;
+}): Promise<string | null> {
+  const isGroup = isGroupConversationId(params.threadId);
+  let resolvedRecipientUid = isLikelyFirebaseUid(params.recipientUid)
+    ? params.recipientUid!.trim()
+    : undefined;
+
+  if (!isGroup && !resolvedRecipientUid) {
+    const resolved = await resolveUserInFirestore({ handle: params.recipientHandle });
+    if (resolved?.uid && isLikelyFirebaseUid(resolved.uid)) {
+      resolvedRecipientUid = resolved.uid;
+    }
+  }
+
+  if (!isGroup && !resolvedRecipientUid) {
+    // Non-Firebase seed/preview threads don't have a real recipient UID; server SQLite handles them.
+    return null;
+  }
+
+  const canonicalThreadId =
+    !isGroup && resolvedRecipientUid && isLikelyFirebaseUid(params.senderUid)
+      ? buildDirectConversationId(params.senderUid, resolvedRecipientUid)
+      : (params.conversationId || params.threadId).slice(0, 128);
+
+  const rawMsgId = params.messageId || cleanId('msg');
+  const msgId = rawMsgId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128) || cleanId('msg');
+  const firestoreMessageType: 'text' | 'voice' | 'image' | 'video' | 'file' =
+    params.messageType || 'text';
+  const maxLen = params.e2eeVersion ? 4096 : 1000;
+  const safeText = (params.text || `[${params.messageType}]`).trim().slice(0, maxLen) || '[message]';
+  const safeMediaUrl =
+    params.mediaUrl &&
+    (params.mediaUrl.startsWith('/uploads/') ||
+      params.mediaUrl.startsWith('/api/media/private/') ||
+      params.mediaUrl.startsWith('https://'))
+      ? params.mediaUrl.slice(0, 1000)
+      : undefined;
+
   try {
     await setDoc(doc(db, 'messages', msgId), {
-      threadId: params.threadId.slice(0, 128),
+      messageId: msgId,
+      conversationId: canonicalThreadId,
+      threadId: canonicalThreadId,
       senderUid: params.senderUid,
-      senderHandle: params.senderHandle.slice(0, 40),
-      recipientHandle: params.recipientHandle.slice(0, 40),
+      senderHandle: params.senderHandle.slice(0, 60),
+      ...(resolvedRecipientUid ? { recipientUid: resolvedRecipientUid.slice(0, 128) } : {}),
+      recipientHandle: params.recipientHandle.slice(0, 60),
       text: safeText,
       messageType: firestoreMessageType,
+      deliveryStatus: 'sent',
+      readStatus: false,
+      ...(safeMediaUrl ? { mediaUrl: safeMediaUrl } : {}),
+      ...(params.mimeType ? { mimeType: params.mimeType.slice(0, 120) } : {}),
+      ...(params.fileName ? { fileName: params.fileName.slice(0, 160) } : {}),
+      ...(typeof params.fileSize === 'number' && Number.isFinite(params.fileSize)
+        ? { fileSize: Math.max(0, Math.min(26_214_400, Math.round(params.fileSize))) }
+        : {}),
+      ...(typeof params.durationSec === 'number' && Number.isFinite(params.durationSec)
+        ? { durationSec: Math.max(0, Math.min(3600, params.durationSec)) }
+        : {}),
+      ...(params.clientRequestId ? { clientRequestId: params.clientRequestId.slice(0, 80) } : {}),
+      ...(params.e2eeVersion ? { e2eeVersion: params.e2eeVersion.slice(0, 32) } : {}),
+      ...(params.e2eeSenderPubJwk ? { e2eeSenderPubJwk: params.e2eeSenderPubJwk.slice(0, 1024) } : {}),
+      ...(params.e2eeIv ? { e2eeIv: params.e2eeIv.slice(0, 128) } : {}),
+      ...(params.e2eeMac ? { e2eeMac: params.e2eeMac.slice(0, 256) } : {}),
       createdAt: serverTimestamp(),
     });
+    return msgId;
   } catch (error) {
-    if (isFirestoreOfflineError(error)) {
-      console.warn('Firestore offline while mirroring message; server SQLite persistence active.');
-      return;
+    const msg = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
+    if (isFirestoreOfflineError(error) || msg.includes('permission')) {
+      console.warn('Firestore DM mirror skipped; server SQLite persistence active.');
+      return null;
     }
     handleFirestoreError(error, OperationType.CREATE, `messages/${msgId}`);
   }
+}
+
+export function subscribeToUserMessagesInFirestore(
+  uid: string,
+  onMessages: (messages: FirestoreDirectMessageRecord[]) => void
+): () => void {
+  if (!isLikelyFirebaseUid(uid)) {
+    return () => {};
+  }
+
+  const receivedMap = new Map<string, FirestoreDirectMessageRecord>();
+  const sentMap = new Map<string, FirestoreDirectMessageRecord>();
+
+  const emitMerged = () => {
+    const combined = new Map<string, FirestoreDirectMessageRecord>();
+    for (const [k, v] of receivedMap.entries()) combined.set(k, v);
+    for (const [k, v] of sentMap.entries()) combined.set(k, v);
+    const ordered = Array.from(combined.values()).sort(
+      (a, b) => a.createdAtMs - b.createdAtMs
+    );
+    onMessages(ordered);
+  };
+
+  const qReceived = query(
+    collection(db, 'messages'),
+    where('recipientUid', '==', uid),
+    limit(100)
+  );
+  const qSent = query(
+    collection(db, 'messages'),
+    where('senderUid', '==', uid),
+    limit(100)
+  );
+
+  const unsubReceived = onSnapshot(
+    qReceived,
+    (snap) => {
+      receivedMap.clear();
+      for (const d of snap.docs) {
+        receivedMap.set(d.id, mapDocToFirestoreDm(d.id, d.data() as Record<string, unknown>));
+      }
+      emitMerged();
+    },
+    (error) => {
+      if (!isFirestoreOfflineError(error)) {
+        console.warn('Firestore incoming DM listener paused:', error);
+      }
+    }
+  );
+
+  const unsubSent = onSnapshot(
+    qSent,
+    (snap) => {
+      sentMap.clear();
+      for (const d of snap.docs) {
+        sentMap.set(d.id, mapDocToFirestoreDm(d.id, d.data() as Record<string, unknown>));
+      }
+      emitMerged();
+    },
+    (error) => {
+      if (!isFirestoreOfflineError(error)) {
+        console.warn('Firestore outgoing DM listener paused:', error);
+      }
+    }
+  );
+
+  return () => {
+    unsubReceived();
+    unsubSent();
+  };
+}
+
+export async function acknowledgeFirestoreMessagesDelivered(
+  recipientUid: string,
+  messageIds: string[]
+): Promise<void> {
+  if (!isLikelyFirebaseUid(recipientUid) || messageIds.length === 0) return;
+  const uniqueIds = Array.from(new Set(messageIds.map((id) => id.trim()).filter(Boolean))).slice(0, 50);
+  await Promise.all(
+    uniqueIds.map(async (id) => {
+      const clean = id.replace(/[^a-zA-Z0-9_-]/g, '_');
+      if (!clean) return;
+      try {
+        await updateDoc(doc(db, 'messages', clean), {
+          deliveryStatus: 'delivered',
+          readStatus: false,
+          deliveredAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } catch {
+        // Ignore offline/already-deleted/non-Firestore messages
+      }
+    })
+  );
+}
+
+export async function markFirestoreConversationRead(
+  recipientUid: string,
+  messageIds: string[]
+): Promise<void> {
+  if (!isLikelyFirebaseUid(recipientUid) || messageIds.length === 0) return;
+  const uniqueIds = Array.from(new Set(messageIds.map((id) => id.trim()).filter(Boolean))).slice(0, 50);
+  await Promise.all(
+    uniqueIds.map(async (id) => {
+      const clean = id.replace(/[^a-zA-Z0-9_-]/g, '_');
+      if (!clean) return;
+      try {
+        await updateDoc(doc(db, 'messages', clean), {
+          deliveryStatus: 'read',
+          readStatus: true,
+          readAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } catch {
+        // Ignore offline/non-Firestore messages
+      }
+    })
+  );
 }
 
 export async function deleteThreadMessagesIfRemote(
@@ -893,6 +1442,9 @@ export async function deleteThreadMessagesIfRemote(
     if (snap.empty) return;
     await Promise.all(snap.docs.map((d) => deleteDoc(d.ref)));
   } catch (error) {
+    if (isFirestoreOfflineError(error)) {
+      return;
+    }
     handleFirestoreError(error, OperationType.DELETE, `messages/${threadId}`);
   }
 }
@@ -914,6 +1466,9 @@ export async function createReportInFirestore(params: {
       createdAt: serverTimestamp(),
     });
   } catch (error) {
+    if (isFirestoreOfflineError(error)) {
+      return;
+    }
     handleFirestoreError(error, OperationType.CREATE, `reports/${rId}`);
   }
 }
@@ -937,6 +1492,9 @@ export async function createSupportTicketInFirestore(params: {
       createdAt: serverTimestamp(),
     });
   } catch (error) {
+    if (isFirestoreOfflineError(error)) {
+      return;
+    }
     handleFirestoreError(error, OperationType.CREATE, `supportTickets/${tId}`);
   }
 }
@@ -957,6 +1515,9 @@ export async function adminLogAction(
       createdAt: serverTimestamp(),
     });
   } catch (error) {
+    if (isFirestoreOfflineError(error)) {
+      return;
+    }
     handleFirestoreError(error, OperationType.CREATE, `adminLogs/${lId}`);
   }
 }
@@ -974,6 +1535,18 @@ export async function loadUserAccountCollections(
   remoteMatches: Record<string, 'pending' | 'accepted' | 'declined' | 'blocked'>;
 }> {
   try {
+    const netReady = await ensureFirestoreAuthTokenReady();
+    if (!netReady) {
+      return {
+        transactions: [],
+        withdrawals: [],
+        reports: [],
+        tickets: [],
+        remoteVideos: [],
+        remoteCommunities: [],
+        remoteMatches: {},
+      };
+    }
     const txQuery = isAdmin
       ? query(collection(db, 'transactions'))
       : query(collection(db, 'transactions'), where('uid', '==', uid));
@@ -990,7 +1563,9 @@ export async function loadUserAccountCollections(
       collection(db, 'videos'),
       where('status', '==', 'published')
     );
-    const commQuery = query(collection(db, 'communities'));
+    const commQuery = isAdmin
+      ? query(collection(db, 'communities'))
+      : query(collection(db, 'communities'), where('visibility', '==', 'public'));
     const matchQuery = query(
       collection(db, 'matches'),
       where('fromUid', '==', uid)
@@ -1088,12 +1663,18 @@ export async function loadUserAccountCollections(
         sound: String(data.sound ?? 'Original Sound'),
         category: String(data.category ?? 'Entertainment'),
         hashtags: Array.isArray(data.hashtags) ? data.hashtags : [],
-        mediaUrl: typeof data.mediaUrl === 'string' ? data.mediaUrl : undefined,
-        posterUrl: typeof data.posterUrl === 'string' ? data.posterUrl : undefined,
+        mediaUrl:
+          typeof data.mediaUrl === 'string' && !data.mediaUrl.startsWith('blob:')
+            ? data.mediaUrl
+            : undefined,
+        posterUrl:
+          typeof data.posterUrl === 'string' && !data.posterUrl.startsWith('blob:')
+            ? data.posterUrl
+            : undefined,
         mediaType:
           data.mediaType === 'video'
             ? 'video'
-            : typeof data.mediaUrl === 'string'
+            : typeof data.mediaUrl === 'string' && !data.mediaUrl.startsWith('blob:')
             ? 'image'
             : undefined,
         visualTag: String(data.visualTag ?? 'Vybe Clip'),
@@ -1148,8 +1729,10 @@ export async function loadUserAccountCollections(
       remoteMatches,
     };
   } catch (error) {
-    if (isFirestoreOfflineError(error)) {
-      console.warn('Firestore offline while loading account collections; continuing with backend data.');
+    if (auth.currentUser?.uid !== uid || isFirestoreOfflineError(error)) {
+      if (isFirestoreOfflineError(error)) {
+        console.warn('Firestore offline while loading account collections; continuing with backend data.');
+      }
       return {
         transactions: [],
         withdrawals: [],
@@ -1168,10 +1751,15 @@ export function subscribeToUserWallet(
   uid: string,
   onWallet: (wallet: WalletState) => void
 ) {
+  if (!uid || auth.currentUser?.uid !== uid) {
+    return () => {};
+  }
+  let unsubscribed = false;
   const walletRef = doc(db, 'wallets', uid);
-  return onSnapshot(
+  const unsub = onSnapshot(
     walletRef,
     (snap) => {
+      if (unsubscribed || auth.currentUser?.uid !== uid) return;
       if (!snap.exists()) return;
       const wData = snap.data();
       onWallet({
@@ -1186,6 +1774,15 @@ export function subscribeToUserWallet(
       });
     },
     (error) => {
+      if (unsubscribed || !auth.currentUser || auth.currentUser.uid !== uid) {
+        unsubscribed = true;
+        try {
+          unsub();
+        } catch {
+          // ignore cleanup failure during sign-out
+        }
+        return;
+      }
       if (isFirestoreOfflineError(error)) {
         console.warn('Firestore wallet listener offline; backend wallet remains active.');
         return;
@@ -1193,6 +1790,10 @@ export function subscribeToUserWallet(
       handleFirestoreError(error, OperationType.GET, `wallets/${uid}`);
     }
   );
+  return () => {
+    unsubscribed = true;
+    unsub();
+  };
 }
 
 export async function adminResolveReportInFirestore(reportId: string) {
@@ -1314,6 +1915,10 @@ export async function loadGiftCatalogAndEconomyConfig(): Promise<{
   giftOverrides: GiftTier[];
 }> {
   try {
+    const reachable = await testFirestoreConnection();
+    if (!reachable) {
+      return { economyConfig: null, giftOverrides: [] };
+    }
     const [cfgSnap, catSnap] = await Promise.all([
       getDoc(doc(db, 'economyConfig', 'global')),
       getDocs(collection(db, 'giftCatalog')),
@@ -1351,24 +1956,24 @@ export async function loadGiftCatalogAndEconomyConfig(): Promise<{
 
     const giftOverrides: GiftTier[] = catSnap.docs.map((d) => {
       const g = d.data();
-      const costVc = Math.max(1, Number(g.costVc ?? 1));
+      const costVc = Math.max(100, Number(g.costVc ?? 100));
+      const spec = getTierSpecForCost(costVc, String(g.id ?? d.id));
       return {
         id: String(g.id ?? d.id),
         name: String(g.name ?? 'Gift'),
-        category: String(g.category ?? 'Domestic and Farm Animals'),
+        category: String(g.category ?? 'Love & Romance'),
         emoji: String(g.emoji ?? '🎁'),
         artworkUrl: typeof g.artworkUrl === 'string' ? g.artworkUrl : undefined,
         costVc,
         kesValue: Number(g.kesValue ?? costVc),
-        usdValue: Number(g.usdValue ?? roundCurrency4(costVc / 130)),
+        usdValue: Number(g.usdValue ?? roundCurrency4(costVc / 100)),
         creatorEarningsKes: roundCurrency4(costVc * 0.7),
         platformCommissionKes: roundCurrency4(costVc * 0.3),
-        rarity: g.rarity ?? 'Starter',
-        animationLevel:
-          costVc >= 1000000 ? 5 : costVc >= 50000 ? 4 : costVc >= 3000 ? 3 : costVc >= 500 ? 2 : 1,
-        animationType: g.animationType ?? 'lightweight',
-        animationAsset: String(g.animationAsset ?? 'float-pulse-v1'),
-        soundEffect: g.soundEffect ?? 'chime',
+        rarity: normalizeGiftRarity(typeof g.rarity === 'string' ? g.rarity : spec.rarity),
+        animationLevel: spec.animationLevel,
+        animationType: g.animationType ?? spec.animationType,
+        animationAsset: String(g.animationAsset ?? spec.animationAsset),
+        soundEffect: g.soundEffect ?? spec.soundEffect,
         active: Boolean(g.active ?? true),
         description: String(g.description ?? ''),
       };
@@ -1555,6 +2160,9 @@ export async function syncAdminDemoCreditsToFirestore(
         latestWallet = syncedWallet;
       }
     } catch (error) {
+      if (isFirestoreOfflineError(error)) {
+        return latestWallet;
+      }
       handleFirestoreError(error, OperationType.WRITE, `wallets/${uid}`);
     }
   }

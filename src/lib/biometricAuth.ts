@@ -6,6 +6,9 @@ export interface BiometricSecurityStatus {
   enabled: boolean;
   hasPasskey: boolean;
   hasPin: boolean;
+  totpEnabled?: boolean;
+  failedAttempts?: number;
+  lockedUntil?: string;
   credentialId?: string;
   credentialLabel?: string;
   protectLogin: boolean;
@@ -18,6 +21,7 @@ export const DEFAULT_BIOMETRIC_STATUS: BiometricSecurityStatus = {
   enabled: false,
   hasPasskey: false,
   hasPin: false,
+  totpEnabled: false,
   protectLogin: false,
   protectDeposit: false,
   protectWithdrawal: false,
@@ -121,6 +125,8 @@ export async function enrollDeviceBiometrics(params: {
 
   let credentialId: string | undefined;
   let clientDataJSON: string | undefined;
+  let publicKeySpki: string | undefined;
+  let publicKeyAlg: number | undefined;
   let credentialLabel: string | undefined;
   let usedPinOnly = false;
 
@@ -159,6 +165,19 @@ export async function enrollDeviceBiometrics(params: {
         const resp = cred.response as AuthenticatorAttestationResponse;
         credentialId = cred.id || bufferToBase64Url(cred.rawId);
         clientDataJSON = bufferToBase64Url(resp.clientDataJSON);
+        const spkiBuf = typeof resp.getPublicKey === 'function' ? resp.getPublicKey() : null;
+        if (spkiBuf) {
+          const spkiBytes = new Uint8Array(spkiBuf);
+          let spkiBin = '';
+          for (let i = 0; i < spkiBytes.byteLength; i += 1) {
+            spkiBin += String.fromCharCode(spkiBytes[i]);
+          }
+          publicKeySpki = btoa(spkiBin);
+          publicKeyAlg =
+            typeof resp.getPublicKeyAlgorithm === 'function'
+              ? resp.getPublicKeyAlgorithm()
+              : -7;
+        }
         const ua = navigator.userAgent || '';
         credentialLabel = /iPhone|iPad|Mac/i.test(ua)
           ? 'Face ID / Touch ID'
@@ -197,6 +216,8 @@ export async function enrollDeviceBiometrics(params: {
       credentialId,
       credentialLabel,
       clientDataJSON,
+      publicKeySpki,
+      publicKeyAlg,
       rpId: window.location.hostname,
       pin: pin?.trim() || undefined,
       protectLogin,
@@ -257,6 +278,8 @@ export async function verifyWithDevicePasskey(
       purpose,
       credentialId: assertion.id || bufferToBase64Url(assertion.rawId),
       clientDataJSON: bufferToBase64Url(resp.clientDataJSON),
+      authenticatorData: bufferToBase64Url(resp.authenticatorData),
+      signature: bufferToBase64Url(resp.signature),
     }),
   });
   const data = (await res.json()) as { biometricProof?: string; error?: string };
@@ -284,6 +307,97 @@ export async function verifyWithBackupPin(
     throw new Error(data.error || 'Incorrect 6-digit Security PIN.');
   }
   return data.biometricProof;
+}
+
+export async function verifyWithTotpCode(
+  idToken: string,
+  purpose: BiometricPurpose,
+  totpCode: string
+): Promise<string> {
+  const res = await fetch('/api/security/biometric/verify', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify({ purpose, totpCode: totpCode.trim() }),
+  });
+  const data = (await res.json()) as { biometricProof?: string; error?: string };
+  if (!res.ok || !data.biometricProof) {
+    throw new Error(data.error || 'Incorrect 2FA or recovery code.');
+  }
+  return data.biometricProof;
+}
+
+export async function setupTotp2fa(
+  idToken: string,
+  manageProof?: string
+): Promise<{ secret: string; otpauthUri: string; recoveryCodes: string[] }> {
+  const res = await fetch('/api/security/2fa/setup', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+      ...(manageProof ? { 'X-Biometric-Proof': manageProof } : {}),
+    },
+  });
+  const data = (await res.json()) as {
+    secret?: string;
+    otpauthUri?: string;
+    recoveryCodes?: string[];
+    error?: string;
+  };
+  if (!res.ok || !data.secret || !data.otpauthUri) {
+    throw new Error(data.error || 'Unable to start 2FA setup.');
+  }
+  return {
+    secret: data.secret,
+    otpauthUri: data.otpauthUri,
+    recoveryCodes: data.recoveryCodes || [],
+  };
+}
+
+export async function enableTotp2fa(
+  idToken: string,
+  code: string
+): Promise<{ status: BiometricSecurityStatus; loginProof?: string }> {
+  const res = await fetch('/api/security/2fa/enable', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify({ code: code.trim() }),
+  });
+  const data = (await res.json()) as {
+    status?: BiometricSecurityStatus;
+    loginProof?: string;
+    error?: string;
+  };
+  if (!res.ok || !data.status) {
+    throw new Error(data.error || 'Invalid 2FA verification code.');
+  }
+  return { status: data.status, loginProof: data.loginProof };
+}
+
+export async function disableTotp2fa(
+  idToken: string,
+  options: { manageProof?: string; code?: string }
+): Promise<BiometricSecurityStatus> {
+  const res = await fetch('/api/security/2fa/disable', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+      ...(options.manageProof ? { 'X-Biometric-Proof': options.manageProof } : {}),
+    },
+    body: JSON.stringify({ code: options.code?.trim() }),
+  });
+  const data = (await res.json()) as { status?: BiometricSecurityStatus; error?: string };
+  if (!res.ok || !data.status) {
+    throw new Error(data.error || 'Failed to disable 2FA.');
+  }
+  return data.status;
 }
 
 export async function updateBiometricPreferences(

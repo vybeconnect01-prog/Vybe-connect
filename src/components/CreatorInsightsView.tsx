@@ -421,67 +421,67 @@ export function CreatorInsightsView({
     const now = Date.now();
     return [
       {
-        id: 'sample_lion_1',
+        id: 'sample_watch_1',
         senderHandle: '@amani_vibes',
         recipientHandle: user.handle,
-        giftId: 'afr_lion',
-        giftName: 'Lion',
-        emoji: '🦁',
-        quantity: 3,
-        costVc: 2700,
-        grossKes: 2700,
-        creatorShareKes: 1890,
-        platformShareKes: 810,
+        giftId: 'lux_emerald_watch',
+        giftName: 'Emerald Chronograph',
+        emoji: '⌚',
+        quantity: 2,
+        costVc: 12000,
+        grossKes: 15600,
+        creatorShareKes: 10920,
+        platformShareKes: 4680,
         fundingSource: 'purchased',
         contextType: 'live',
         createdAt: new Date(now - 1 * 86_400_000).toISOString(),
       },
       {
-        id: 'sample_cheetah_2',
+        id: 'sample_champagne_2',
         senderHandle: '@zuri_beats',
         recipientHandle: user.handle,
-        giftId: 'afr_cheetah',
-        giftName: 'Cheetah',
-        emoji: '🐆',
-        quantity: 2,
-        costVc: 1400,
-        grossKes: 1400,
-        creatorShareKes: 980,
-        platformShareKes: 420,
+        giftId: 'cel_champagne_toast',
+        giftName: 'Champagne Toast',
+        emoji: '🍾',
+        quantity: 3,
+        costVc: 6000,
+        grossKes: 7800,
+        creatorShareKes: 5460,
+        platformShareKes: 2340,
         fundingSource: 'purchased',
         contextType: 'video',
         createdAt: new Date(now - 2 * 86_400_000).toISOString(),
       },
       {
-        id: 'sample_peacock_3',
+        id: 'sample_lion_3',
         senderHandle: '@kairo_nbo',
         recipientHandle: user.handle,
-        giftId: 'dom_peacock',
-        giftName: 'Peacock',
-        emoji: '🦚',
-        quantity: 6,
-        costVc: 600,
-        grossKes: 600,
-        creatorShareKes: 420,
-        platformShareKes: 180,
+        giftId: 'ani_savanna_lion',
+        giftName: 'Savanna Crown Lion',
+        emoji: '🦁',
+        quantity: 1,
+        costVc: 26000,
+        grossKes: 33800,
+        creatorShareKes: 23660,
+        platformShareKes: 10140,
         fundingSource: 'purchased',
         contextType: 'live',
         createdAt: new Date(now - 3 * 86_400_000).toISOString(),
       },
       {
-        id: 'sample_cat_4',
+        id: 'sample_rose_4',
         senderHandle: '@mombasa_wave',
         recipientHandle: user.handle,
-        giftId: 'dom_cat',
-        giftName: 'Cat',
-        emoji: '🐱',
-        quantity: 12,
-        costVc: 12,
-        grossKes: 12,
-        creatorShareKes: 8.4,
-        platformShareKes: 3.6,
+        giftId: 'lov_velvet_rose',
+        giftName: 'Velvet Rose',
+        emoji: '🌹',
+        quantity: 10,
+        costVc: 1000,
+        grossKes: 1300,
+        creatorShareKes: 910,
+        platformShareKes: 390,
         fundingSource: 'purchased',
-        contextType: 'video',
+        contextType: 'chat',
         createdAt: new Date(now - 4 * 86_400_000).toISOString(),
       },
     ];
@@ -1119,7 +1119,7 @@ export function CreatorInsightsView({
                   No virtual gifts received in the last 7 days
                 </div>
                 <p className="text-xs text-zinc-400 leading-relaxed">
-                  Host live streams or publish clips in The Vybe Animal Kingdom to generate weekly gift performance counts, VC volume, and {economyConfig.creatorSharePercent}% creator earnings.
+                  Host live streams or publish clips on VYBE CONNECT to generate weekly gift performance counts, VC volume, and {economyConfig.creatorSharePercent}% creator earnings.
                 </p>
               </div>
               <button
@@ -1135,7 +1135,7 @@ export function CreatorInsightsView({
               {previewWeeklySample && mergedReceivedGifts.length === 0 && (
                 <div className="bg-surface border border-amber-400/25 rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
                   <span className="text-amber-200">
-                    Showing illustrative Animal Kingdom sample data while your 7-day gift ledger has 0 entries.
+                    Showing illustrative sample gift data while your 7-day gift ledger has 0 entries.
                   </span>
                   <button
                     type="button"
@@ -1158,7 +1158,7 @@ export function CreatorInsightsView({
                     {weeklyGiftReport.totalGiftUnits.toLocaleString()}
                   </div>
                   <div className="text-[11px] text-zinc-400 mt-0.5 font-mono tabular-nums">
-                    {weeklyGiftReport.uniqueGiftTypes} unique animal{weeklyGiftReport.uniqueGiftTypes === 1 ? '' : 's'} · {weeklyGiftReport.totalGiftEvents} tx
+                    {weeklyGiftReport.uniqueGiftTypes} unique gift{weeklyGiftReport.uniqueGiftTypes === 1 ? '' : 's'} · {weeklyGiftReport.totalGiftEvents} tx
                   </div>
                 </div>
 
